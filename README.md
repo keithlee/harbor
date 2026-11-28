@@ -511,8 +511,9 @@ permission_mode = "dontAsk"
 ```
 
 This pair restores the previous defaults. `permission_mode` accepts `auto` or
-`dontAsk`. Restart Harbor after changing these settings and use
-`harbor doctor PROJECT` to see the requested mode and sandbox setting.
+`dontAsk`. Harbor rereads them for every builder turn, so a change applies from
+the next turn; use `harbor doctor PROJECT` to see the requested mode and
+sandbox setting.
 
 Two sandbox widenings apply when `sandbox = true`:
 

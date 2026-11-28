@@ -387,7 +387,8 @@ sandbox = true
 permission_mode = "dontAsk"
 ```
 
-Restart Harbor to apply settings to cached runners. `harbor doctor PROJECT`
+Harbor rereads these settings for every builder turn, so a change applies from
+the next turn without a restart. `harbor doctor PROJECT`
 reports the sandbox setting and requested permission mode. Claude Code controls
 availability of `auto` for its account, model, and CLI version. Harbor's mode
 setting does not change Codex or First Mate.
@@ -1042,8 +1043,13 @@ Verified on macOS with Claude Code 2.1.332 by running the generated command
 against a throwaway repository and worktree; not run on Linux.
 
 **Builder access to git metadata.** A ticket worktree's commits are stored in
-the project repository's git directory, outside the worktree. Builders of both
-providers can write only the parts a commit, fetch and push need: `objects/`,
+the project repository's git directory, outside the worktree. This boundary
+holds for Codex builders and for Claude builders with `[builder] sandbox = true`.
+A default Claude builder (sandbox off) runs Bash with the operator account's
+access and can write all of it, including `hooks/` and `config`, so with the
+default only Claude's auto-mode classifier stands between a builder and code
+that git later runs in the main checkout. Sandboxed builders can write only the
+parts a commit, fetch and push need: `objects/`,
 `refs/`, `logs/`, `packed-refs` (and `shallow`), and the worktree's own
 `worktrees/<name>/` directory. The shared `config`, `hooks/`, `info/` and
 `modules/` stay read-only, because Harbor and you run git in that repository
