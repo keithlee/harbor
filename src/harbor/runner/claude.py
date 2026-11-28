@@ -113,9 +113,11 @@ def sandbox_domains(*extra: str) -> list[str]:
     return list(dict.fromkeys((*DEFAULT_SANDBOX_DOMAINS, *(_domain(host) for host in extra))))
 
 
-# Opt-in device and browser proof (``[builder] device_proof``). Each platform
-# adds only the sandbox keys its tools were seen to need on a live builder.
-# None of them is harmless: each gives Bash a path out of the sandbox (see
+# Opt-in device and browser proof (``[builder] device_proof``). With
+# ``[builder] sandbox = true`` each platform adds only the sandbox keys its
+# tools were seen to need on a live builder; with the sandbox off (the default)
+# no keys are added and Bash already runs with the operator account's access.
+# None of them is harmless: each gives sandboxed Bash a path out of the sandbox (see
 # DEVICE_PROOF_GRANTS and docs/configurable-workflows.md). Keys are merged, so
 # "android" plus "web" still asks for local binding once.
 def ios_mach_services(machine: str | None = None) -> tuple[str, ...]:
@@ -244,7 +246,10 @@ def workflow_permissions(invocation: str, package: str | Path | None, helper: st
 def builder_shell_note(
     helper: str = "", *, permission_mode: str = "dontAsk", sandbox_enabled: bool = True,
 ) -> str:
-    """What a dontAsk Claude builder's Bash may and may not run, appended to every turn.
+    """What a dontAsk Claude builder's Bash may and may not run, appended to every dontAsk turn.
+
+    In ``auto`` mode no shell note is sent; only the GitHub helper line (when
+    there is a helper) is.
 
     Found live with ``ClaudeRunner.command`` (Claude Code 2.1.332): sandboxed
     Bash is auto-allowed, but every command that sets an environment variable
@@ -306,8 +311,11 @@ def worktree_permissions(worktree: str | Path) -> list[str]:
     Under ``dontAsk`` an edit is refused unless a rule allows it, and so is a
     Bash command whose output redirection or ``mkdir`` target is a path no rule
     allows (live: ``mkdir -p tests && printf ... > tests/x.py`` was refused).
-    The worktree is the builder's cwd and is already writable to sandboxed
-    Bash, so this rule makes nothing writable that was not before.
+    With ``[builder] sandbox = true`` the worktree is the builder's cwd and is
+    already writable to sandboxed Bash, so this rule makes nothing writable
+    that was not before. With the default (sandbox off) unsandboxed Bash can
+    already write anything the operator account can, and under ``auto`` the
+    classifier, not this rule, decides edits elsewhere.
     """
 
     resolved = Path(worktree).expanduser().resolve()
@@ -404,7 +412,7 @@ class ClaudeRunner(CodexRunner):
         allow = self._workflow_permissions()
         mcp = github_mcp_config(getattr(self, "github_mcp", None))
         if mcp:
-            # Pre-approve only the GitHub server's tools; dontAsk refuses everything else.
+            # Pre-approve only the GitHub server's tools; dontAsk refuses everything else (auto asks its classifier).
             allow.append("mcp__github")
         if allow:
             settings["permissions"] = {"allow": allow}
