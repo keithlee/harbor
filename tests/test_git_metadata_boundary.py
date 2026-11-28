@@ -62,6 +62,7 @@ def builder_roots(worktree: Path) -> dict[str, list[str]]:
     profile = next(item for item in playwright.command("x", run_id="r") if item.startswith("permissions.harbor-playwright.filesystem="))
     granted = [part.split('"="write"')[0].lstrip('{ "') for part in profile.partition("=")[2].strip("{}").split(", ")]
     claude = ClaudeRunner(worktree, ticket="SAMPLE-1", model="claude-test", reasoning_effort="high")
+    claude.sandbox_enabled = True
     settings = json.loads(claude.command("x", run_id="r")[claude.command("x", run_id="r").index("--settings") + 1])
     return {
         "codex": json.loads(legacy),

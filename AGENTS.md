@@ -28,13 +28,11 @@ questions in the PR:
   same change (or a linked docs PR that merges right after). A requirement you
   only discovered on the maintainer's machine is not documented until it is
   written down.
-- **Does it still work if they configure nothing?** New capability is opt-in.
-  With the new config absent, behaviour is unchanged, and Harbor says so instead
-  of guessing. Defaults stay on the safe side: the builder sandbox stays on,
-  `merge_mode` stays `human`, and nothing is auto-merged, auto-installed, or
-  given more privilege (wider sandbox, network or permissions) without explicit
-  config. Operator escalations for blockers are normal Harbor behaviour and are
-  not affected by this rule.
+- **Does it still work if they configure nothing?** Claude builders default to
+  `auto` permission mode with the Claude Bash sandbox off. Projects can enable
+  the sandbox and choose `dontAsk` independently. Preserve the Codex sandbox,
+  the human merge default and existing opt-in requirements for other grants.
+  Operator escalations for blockers remain part of Harbor's normal workflow.
 - **Which environments does it cover?** State which of these the change was
   run on, and which it was not:
   - macOS and Linux
@@ -108,7 +106,7 @@ domain_rules:
   - project configuration is explicit and never inherits product-specific defaults
   - same-ticket re-engagement resumes the retained builder session (First Mate recovery may start one fresh session)
   - protected-path or project-custody changes require review even when within the size budget
-  - every new user-facing requirement is opt-in, doctor-checked and documented; defaults stay safe with no maintainer-specific values
+  - document new defaults and report effective runner settings in doctor without maintainer-specific values
   - state the platforms (macOS/Linux), providers (Codex/Claude) and GitHub hosts a change was verified on
 spec_approval: auto
 ```

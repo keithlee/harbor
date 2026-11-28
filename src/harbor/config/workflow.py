@@ -27,9 +27,23 @@ SECTIONS = {
     "evidence": {"feedback", "ci"},
     "states": {"ready", "paused", "terminal"},
     "github": {"transport", "mcp_url"},
-    "builder": {"device_proof", "allowed_domains", "allow_tmp"},
+    "builder": {"sandbox", "permission_mode", "device_proof", "allowed_domains", "allow_tmp"},
 }
 DEVICE_PROOF_PLATFORMS = ("android", "ios", "web")
+CLAUDE_SANDBOX_DEFAULT = False
+CLAUDE_PERMISSION_MODE_DEFAULT = "auto"
+
+
+def claude_builder_settings(data) -> tuple[bool, str]:
+    """Resolve the independent Bash sandbox and tool permission mode."""
+    section = (data or {}).get("builder") or {}
+    sandbox = section.get("sandbox", CLAUDE_SANDBOX_DEFAULT)
+    if type(sandbox) is not bool:
+        raise ValueError("builder.sandbox must be true or false")
+    mode = section.get("permission_mode", CLAUDE_PERMISSION_MODE_DEFAULT)
+    if mode not in ("auto", "dontAsk"):
+        raise ValueError('builder.permission_mode must be "auto" or "dontAsk"')
+    return sandbox, mode
 
 
 def device_proof_settings(data) -> tuple[str, ...]:
@@ -367,6 +381,7 @@ def load_workflow(path: Path) -> Workflow:
     if any(state_groups[i] & state_groups[j] for i in range(3) for j in range(i+1,3)):
         raise ValueError("ready, paused and terminal states must not overlap")
     github_settings(data)
+    claude_builder_settings(data)
     device_proof_settings(data)
     builder_allowed_domains(data)
     builder_allow_tmp(data)

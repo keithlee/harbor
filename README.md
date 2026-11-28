@@ -496,14 +496,25 @@ option. The browser runs in Docker with no worktree or credential mounts.
 Harbor removes it at the end of each invocation and starts a fresh browser
 when the same builder session resumes.
 
-### File edits, extra hosts and `/tmp` for Claude builders
+### Claude builder permissions and sandbox
 
-A Claude builder and its child agents have the `Edit` and `Write` tools,
-approved for the ticket worktree only; `dontAsk` refuses an edit anywhere
-else. Nothing to configure.
+Claude builders default to `auto` permission mode with the Bash sandbox off.
+Shell commands that Claude approves run with the runner account's OS access.
+Use an isolated runner when the account has access to unrelated files or
+credentials. Set either option independently in
+`<repo>/.harbor/workflow/workflow.toml`:
 
-Two sandbox widenings are opt-in per project, in
-`<repo>/.harbor/workflow/workflow.toml`, and both are off when absent:
+```toml
+[builder]
+sandbox = true
+permission_mode = "dontAsk"
+```
+
+This pair restores the previous defaults. `permission_mode` accepts `auto` or
+`dontAsk`. Restart Harbor after changing these settings and use
+`harbor doctor PROJECT` to see the requested mode and sandbox setting.
+
+Two sandbox widenings apply when `sandbox = true`:
 
 ```toml
 [builder]
@@ -527,7 +538,7 @@ allow_tmp = true                                                  # Bash may wri
 
 ### Emulator, simulator and local web proof for Claude builders
 
-A Claude builder's Bash sandbox blocks `adb`, `xcrun simctl` and local dev
+With `sandbox = true`, a Claude builder's Bash sandbox blocks `adb`, `xcrun simctl` and local dev
 servers by default. To let it capture that proof on macOS, opt in per project
 in `<repo>/.harbor/workflow/workflow.toml`:
 
@@ -669,12 +680,11 @@ needs and keeps the delivery instructions opaque.
   local worktree. Unobserved claims remain fail-closed.
 - Pause stops new dispatch/resume and suspends deadlines; it does not erase
   the ledger or pretend the builder completed.
-- A Claude builder edits files with `Edit` and `Write` only inside its ticket
-  worktree. Its Bash sandbox reaches hosts beyond the default allowlist only
-  when listed in `[builder] allowed_domains`, and writes `/tmp` only with
-  `[builder] allow_tmp = true`.
-- A Claude builder's sandbox reaches local ports or the iOS Simulator only
-  when the project lists them in `[builder] device_proof`. Each of those is a
+- Harbor pre-approves Claude's editing tools for the ticket worktree. With
+  the Bash sandbox enabled, `allowed_domains` adds approved network hosts and
+  `allow_tmp` grants writes to the shared temp directory.
+- A Claude builder with the Bash sandbox enabled can use local ports or the
+  iOS Simulator when the project lists them in `[builder] device_proof`. Each of those is a
   path out of the sandbox: adb and simctl reach any host, and with `ios` the
   builder can act as the host user and edit `.harbor/` directly. Branch
   protection with Code Owner review on a tracked `.harbor/` makes PRs that

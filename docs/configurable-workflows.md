@@ -154,7 +154,7 @@ model = "gpt-6-luna"
 | `[hooks.*]` | readiness at `pre_handoff`/`pre_merge`, decision policy at `blocker` | script or skill hooks |
 | `[checks.*]` | none | optional repository commands the skill runs with `harbor workflow checks` |
 | `[github]` | `transport = "rest"` | how the builder reads and writes GitHub: `rest` (built-in helper) or opt-in `mcp` |
-| `[builder]` | absent (off) | Claude builder sandbox opt-ins: `device_proof` platforms (paths out of the sandbox for emulator, simulator and local web proof), extra `allowed_domains`, and `allow_tmp` writes to the shared `/tmp`; protect `.harbor/` with Code Owner review on GitHub before enabling any |
+| `[builder]` | `sandbox = false`, `permission_mode = "auto"` | Claude Bash sandbox and tool approval mode, plus optional `device_proof`, `allowed_domains`, and `allow_tmp` |
 
 Readiness gates only on facts Harbor can verify itself: fresh evidence, hold
 state, PR identity, mergeability and CI (plus feedback when set to `required`).
@@ -303,15 +303,14 @@ implementor and reviewer children. A Claude builder does this with Claude
 Code's `Agent` tool, which Harbor always enables; there is nothing to
 configure. Children run inside the builder's own Claude Code process, so they
 get exactly the builder's tools (`Bash`, `Read`, `Glob`, `Grep`, `Edit`,
-`Write`, `Skill`, `Agent`, `TaskStop`), its permission rules and `dontAsk` mode, and the
-same Bash sandbox: the same writable paths and the same network allowlist
-below. They cannot use a tool, edit a file or reach a host the builder cannot.
+`Write`, `Skill`, `Agent`, `TaskStop`), permission mode, and Bash sandbox
+settings.
 Verified on macOS with Claude Code 2.1.332: a child created and edited files in
 the worktree with `Write` and `Edit`, ran `cd sub && npm test`, and was refused
 a `Write` outside the worktree.
 
-**Claude builder sandbox network.** A Claude builder's Bash commands (the REST
-helper, `git push`, `curl`) can reach only an allowlist of hosts:
+**Claude builder sandbox network.** With `[builder] sandbox = true`, Claude's
+Bash commands (the REST helper, `git push`, `curl`) use a host allowlist:
 `github.com`, `api.github.com`, `api.linear.app` and `registry.npmjs.org`, plus
 the hosts your project configures. Harbor adds the host of `github_api_url`
 (on GitHub Enterprise Server, `https://ghe.example.com/api/graphql` adds
@@ -370,7 +369,32 @@ it can still verify the merge on GitHub and remove the worktree. This read
 happens at most 3 times per run in each supervisor process, at least 60 seconds
 apart. The builder's `pr_url` counts only if Linear lists it as an attachment.
 
+### Claude builder permissions (`[builder]`)
+
+Claude builders default to `sandbox = false` and `permission_mode = "auto"`.
+These options are independent and apply to fresh and resumed Claude builders.
+`auto` lets Claude Code classify additional tool calls for approval.
+`dontAsk` refuses calls that would require approval. With the sandbox off, an
+approved shell command has the filesystem and network access of the runner
+account. The ticket worktree is a working directory, not an isolation boundary.
+
+To restore the old defaults, set both options in
+`<repo>/.harbor/workflow/workflow.toml`:
+
+```toml
+[builder]
+sandbox = true
+permission_mode = "dontAsk"
+```
+
+Restart Harbor to apply settings to cached runners. `harbor doctor PROJECT`
+reports the sandbox setting and requested permission mode. Claude Code controls
+availability of `auto` for its account, model, and CLI version. Harbor's mode
+setting does not change Codex or First Mate.
+
 ### Claude builder file tools, extra hosts and `/tmp` (`[builder]`)
+
+The host and temporary-directory settings below apply with `sandbox = true`.
 
 **File tools.** A Claude builder has Claude Code's `Edit` and `Write` tools,
 approved for the ticket worktree only (`Edit(//<worktree>/**)`, which covers
@@ -473,10 +497,11 @@ macOS with Claude Code 2.1.332.
 ### Device and browser proof (`[builder]`)
 
 A project's own rules often require screenshots from an Android emulator, an
-iOS Simulator or a local web server. A Claude builder's Bash sandbox blocks all
-three by default:
+iOS Simulator or a local web server. With the Bash sandbox enabled and no
+device-proof grants, access to all three can fail. With the sandbox off,
+`device_proof` still controls Harbor's preparation and instructions.
 
-| Tool | Failure inside the default sandbox |
+| Tool | Failure inside the sandbox |
 | --- | --- |
 | `adb start-server`, `adb devices` | `could not install *smartsocket* listener: Operation not permitted` (the adb server cannot bind 127.0.0.1:5037) |
 | `xcrun simctl list`, `simctl io booted screenshot` | `CoreSimulatorService connection became invalid` (the XPC lookup is denied) |
@@ -546,8 +571,8 @@ allows looking services up but not registering them. In single-process mode,
 use one page and resize it: a second browser context crashed the browser.
 Harbor puts these instructions in the builder's prompt when `web` is enabled.
 
-**What you are trusting the builder with.** Every platform gives the builder's
-commands a path out of the sandbox. The sandbox flags stay set
+**What you are trusting the builder with.** With the sandbox enabled, each
+platform gives approved commands a path outside that boundary. The sandbox flags stay set
 (`failIfUnavailable`, `allowUnsandboxedCommands = false`), and the host
 allowlist and writable paths do not change. Even so, a builder with these
 rules can reach hosts and files the sandbox would otherwise block:
@@ -600,8 +625,8 @@ platforms. Only enable them where that is acceptable (see "Who should enable
 it").
 
 **Changes that come through a PR.** A builder could also open a PR that grants
-itself `device_proof`, or widens which builders get it through
-`[quota_fallback]`. Harbor's own checks (below) are best effort: the builder
+itself different `[builder]` settings, or widens which builders get those
+settings through `[quota_fallback]`. Harbor's own checks (below) are best effort: the builder
 holds a GitHub token and can write its worktree's git directory, so it can get
 around any check that runs on the builder's machine. What GitHub can enforce
 depends on whether the project tracks `.harbor/`:
@@ -1000,27 +1025,10 @@ the Harbor import path. Workflow commands and child agents use that invocation
 with the supplied project and ticket. The native sandbox includes the ledger
 directory for operational receipts; the registry remains read-only.
 
-**Claude builder permissions.** Claude builders run in Claude Code's
-`dontAsk` permission mode, which refuses any tool call that is not
-pre-approved. Sandboxed Bash is approved automatically, except a command that
-sets `PYTHONPATH` or assigns a variable in front of an absolute executable path
-(directly or through `/usr/bin/env`), which is exactly what the runtime
-invocation does; Read, Glob and Grep only reach the ticket worktree,
-and the workflow package lives in your clone outside it; and an edit is refused
-everywhere. So Harbor pre-approves three things, and nothing else:
-
-- `Edit` and `Write` in the ticket worktree (`Edit(//<worktree>/**)`); see
-  [Claude builder file tools](#claude-builder-file-tools-extra-hosts-and-tmp-builder).
-
-- Bash commands that start with the exact runtime invocation from the prompt
-  (`Bash(<invocation>:*)`). They still run inside the OS sandbox, with the same
-  writable directories and network allowlist.
-- Reading the project's workflow package (`Read(//<repo>/.harbor/workflow/**)`),
-  so the builder can open `skills/*/SKILL.md`, `scripts/` and `config.toml`.
-
-No setup is needed. `harbor doctor` prints them as `Builder permissions:` for a
-Claude project, and fails if a path contains a wildcard (`*`, `?`, `[`, `]`) or
-a line break, which a rule cannot match literally; rename that directory.
+**Claude tool approvals.** Harbor pre-approves worktree file edits, reading the
+workflow package, and the exact runtime and GitHub helper invocations. Bash runs
+inside the OS sandbox when enabled. `harbor doctor` rejects paths that cannot be
+expressed in these rules, such as paths containing wildcards or line breaks.
 Codex builders need neither: their
 `workspace-write` sandbox reads anywhere and has no per-command approval.
 Verified on macOS with Claude Code 2.1.332 by running the generated command

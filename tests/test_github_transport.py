@@ -332,6 +332,9 @@ def test_harbor_start_reports_a_transport_misconfiguration_without_a_traceback(t
 
 # ------------------------------------------- builder sandbox network allowlist
 
+SANDBOX_OPT_IN = "[builder]\nsandbox = true\n"
+
+
 GITHUB_COM_DOMAINS = ["github.com", "api.github.com", "api.linear.app", "registry.npmjs.org"]
 
 
@@ -341,7 +344,7 @@ def sandbox_domains(argv: list[str]) -> list[str]:
 
 
 def claude_production(tmp_path: Path, monkeypatch, pipeline: str = "", *, provider: str = "claude",
-                      workflow_extra: str = "", **config):
+                      workflow_extra: str = SANDBOX_OPT_IN, **config):
     import subprocess
     from harbor.cli import build_production_dispatcher
     from harbor.config.projects import ProjectConfig
@@ -575,7 +578,7 @@ def test_a_local_linear_stub_does_not_stop_a_claude_project(tmp_path: Path, monk
 def test_a_linear_url_the_sandbox_cannot_express_is_reported_not_raised(tmp_path: Path) -> None:
     config = project(tmp_path)
     config.linear_api_url = LOCAL_LINEAR_STUB
-    github = builder_github(config, workflow(), "claude", env={"GITHUB_TOKEN": TOKEN})
+    github = builder_github(config, SimpleNamespace(config={"builder": {"sandbox": True}}), "claude", env={"GITHUB_TOKEN": TOKEN})
     assert github["sandbox_hosts"] == ("api.github.com", "github.com")
     assert "Linear API URL" in github["linear_sandbox_warning"]
 
@@ -597,7 +600,7 @@ def test_the_production_factory_refuses_a_malformed_github_endpoint(tmp_path: Pa
 
 def run_doctor(tmp_path: Path, provider: str, github_api_url: str | None,
                linear_api_url: str = "https://linear.invalid/graphql", *, registry: dict[str, str] | None = None,
-               workflow_extra: str = ""):
+               workflow_extra: str = SANDBOX_OPT_IN):
     import os
     import subprocess
     import sys
@@ -702,7 +705,7 @@ def test_a_registry_github_endpoint_reaches_the_builder(tmp_path: Path, monkeypa
     config = registry_project(tmp_path, monkeypatch, {key: GHES_GRAPHQL})
     assert config.github_api_url == GHES_GRAPHQL
     assert PipelineProfile.from_project(config).github_api_url == GHES_GRAPHQL
-    github = builder_github(config, workflow(), "claude", env={"GITHUB_TOKEN": TOKEN})
+    github = builder_github(config, SimpleNamespace(config={"builder": {"sandbox": True}}), "claude", env={"GITHUB_TOKEN": TOKEN})
     assert github["env"]["HARBOR_GITHUB_API_URL"] == "https://ghe.example.test/api/v3"
     assert "ghe.example.test" in github["sandbox_hosts"]
 
@@ -736,7 +739,7 @@ def test_without_any_github_endpoint_the_default_is_github_com(tmp_path: Path, m
 def test_a_malformed_registry_github_endpoint_fails_closed_for_a_claude_builder(tmp_path: Path, monkeypatch) -> None:
     config = registry_project(tmp_path, monkeypatch, {"github_api_url": "https://*.example.test/api/graphql"})
     with pytest.raises(ValueError, match="GitHub API URL"):
-        builder_github(config, workflow(), "claude", env={"GITHUB_TOKEN": TOKEN})
+        builder_github(config, SimpleNamespace(config={"builder": {"sandbox": True}}), "claude", env={"GITHUB_TOKEN": TOKEN})
 
 
 def test_the_production_factory_uses_a_registry_github_endpoint(tmp_path: Path, monkeypatch) -> None:

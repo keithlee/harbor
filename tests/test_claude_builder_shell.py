@@ -133,6 +133,7 @@ def test_every_turn_fresh_or_resumed_carries_the_shell_note(tmp_path: Path, monk
     import asyncio
     from harbor.runner.codex import CodexRunner
     runner = wired(tmp_path)
+    runner.permission_mode = "dontAsk"
     seen: list[str] = []
 
     async def fake_execute(self, context, instruction, *, resume, before_spawn=None):

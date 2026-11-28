@@ -27,8 +27,10 @@ def settings(argv: list[str]) -> dict:
 
 
 def runner(tmp_path: Path) -> ClaudeRunner:
-    return ClaudeRunner(tmp_path / "wt", model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude",
+    built = ClaudeRunner(tmp_path / "wt", model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude",
                         writable_roots=(tmp_path / "state",))
+    built.sandbox_enabled = True
+    return built
 
 
 def edit_rule(tmp_path: Path) -> str:
@@ -93,7 +95,7 @@ def test_the_production_claude_builder_may_run_the_invocation_its_prompt_names(t
     registry.write_text("", encoding="utf-8")
     monkeypatch.setenv("HARBOR_PROJECTS_FILE", str(registry))
     monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "ledger" / "harbor.db"))
-    (dispatcher, _, factory), db = claude_production(tmp_path, monkeypatch)
+    (dispatcher, _, factory), db = claude_production(tmp_path, monkeypatch, workflow_extra="[builder]\nsandbox = true\n")
     try:
         worktree = tmp_path / "wt"
         worktree.mkdir()
@@ -138,8 +140,8 @@ def test_doctor_reports_the_claude_builder_permissions(tmp_path: Path) -> None:
     from test_github_transport import run_doctor
     result = run_doctor(tmp_path, "claude", None)
     package = (tmp_path / "repo" / ".harbor" / "workflow").resolve()
-    assert ("Builder permissions: Edit and Write in the ticket worktree only · harbor runtime invocation "
-            f"and GitHub helper invocation (sandboxed) · read-only {package}"
+    assert ("Builder permissions: pre-approved Edit and Write in the ticket worktree · harbor runtime "
+            f"and GitHub helper invocations · read-only {package}"
             in result.stdout), result.stdout + result.stderr
 
 

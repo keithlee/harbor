@@ -465,12 +465,17 @@ def build_production_dispatcher(
             runner.github_env = github["env"]
             runner.github_mcp = github["mcp"] if provider == "claude" else None
             if provider == "claude":
-                hosts = github["sandbox_hosts"]
-                if hosts is None:  # a retained Claude session on a project now set to Codex
-                    hosts = resumed_claude_sandbox_hosts(
-                        config, github["env"]["HARBOR_GITHUB_API_URL"], ticket, warn=warn_once,
-                    )
-                runner.sandbox_hosts = hosts
+                from harbor.config.workflow import builder_allow_tmp, builder_allowed_domains, claude_builder_settings
+                runner.sandbox_enabled, runner.permission_mode = claude_builder_settings(current.config)
+                if runner.sandbox_enabled:
+                    hosts = github["sandbox_hosts"]
+                    if hosts is None:  # a retained Claude session or a sandbox enabled after startup
+                        hosts = resumed_claude_sandbox_hosts(
+                            config, github["env"]["HARBOR_GITHUB_API_URL"], ticket, warn=warn_once,
+                        )
+                    runner.sandbox_hosts = hosts
+                    runner.allowed_domains = builder_allowed_domains(current.config)
+                    runner.allow_tmp = builder_allow_tmp(current.config)
                 # dontAsk refuses the runtime invocation and reads outside the
                 # worktree unless they are pre-approved; approve exactly these.
                 # Without the registry a builder (new or resumed) could not run
@@ -485,10 +490,6 @@ def build_production_dispatcher(
                 runner.workflow_package = current.package
                 # The helper command, like the runtime invocation, is approved literally and named every turn.
                 runner.github_helper_invocation = github["helper"]
-                # Opt-in sandbox widenings, read per turn like device_proof below.
-                from harbor.config.workflow import builder_allow_tmp, builder_allowed_domains
-                runner.allowed_domains = builder_allowed_domains(current.config)
-                runner.allow_tmp = builder_allow_tmp(current.config)
             # Read per turn, like the rest of the workflow: an edit applies on the next launch.
             # The same decision harbor doctor reports (harbor.device_proof.granted_platforms).
             from harbor.config.workflow import device_proof_settings
@@ -498,7 +499,7 @@ def build_production_dispatcher(
                 from harbor.device_boot import prepare_devices
                 runner.device_proof = granted
                 runner.device_preparer = prepare_devices
-                if sys.platform != "darwin":
+                if runner.sandbox_enabled and sys.platform != "darwin":
                     warn_once(device_proof_platform_warning(granted))
             elif device_proof_settings(current.config):
                 warn_once(CODEX_DEVICE_PROOF)
@@ -533,7 +534,7 @@ GITHUB_URL_RESTART = (
 def _device_proof_doctor(config: Any, workflow: Any) -> list[str]:
     """``harbor doctor`` lines from the factory's own decision, for every provider a builder could run on."""
 
-    from harbor.config.workflow import device_proof_settings
+    from harbor.config.workflow import claude_builder_settings, device_proof_settings
     from harbor.device_proof import CODEX_DEVICE_PROOF, builder_providers, granted_platforms, open_ledger_read_only
     from harbor.runner.claude import device_proof_report
     configured = device_proof_settings(workflow.config)  # load_workflow already refused a bad value
@@ -548,12 +549,15 @@ def _device_proof_doctor(config: Any, workflow: Any) -> list[str]:
         if ledger is not None:
             ledger.close()
     granted = {provider: granted_platforms(workflow.config, provider) for provider in providers}
-    claude = [provider for provider, platforms in granted.items() if platforms]
-    if claude:
-        lines = device_proof_report(granted[claude[0]])
-        lines[0] += f" · applies to Claude builders ({', '.join(providers[claude[0]])})"
+    platforms = granted.get("claude", ())
+    sandbox_enabled, _ = claude_builder_settings(workflow.config)
+    if platforms:
+        lines = (device_proof_report(platforms) if sandbox_enabled else
+                 [f"Device proof: {', '.join(platforms)} · runner preparation only (Bash sandbox is off)"])
+        lines[0] += f" · applies to Claude builders ({', '.join(providers['claude'])})"
     elif "claude" in providers:
-        lines = device_proof_report(())
+        lines = (device_proof_report(()) if sandbox_enabled else
+                 ["Device proof: off (no device preparation configured)"])
     else:
         lines = []
     if configured and any(provider != "claude" for provider in providers):
@@ -643,7 +647,7 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
     transport is Claude-only.
     """
 
-    from harbor.config.workflow import github_settings
+    from harbor.config.workflow import claude_builder_settings, github_settings
     from harbor.github_rest import builder_helper_invocation, rest_base_url, token_env_name
 
     environ = os.environ if env is None else env
@@ -682,8 +686,10 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
     # Only Claude's sandbox filters by host, so only a Claude project is held
     # to its host rules here (start and doctor fail closed). A resumed Claude
     # session on a project now set to Codex computes them in the factory.
-    hosts = claude_sandbox_hosts(config, rest_url) if provider == "claude" else None
-    linear_warning = linear_sandbox_hosts(config)[1] if provider == "claude" else None
+    sandbox_enabled, _ = claude_builder_settings(workflow.config)
+    claude_sandboxed = provider == "claude" and sandbox_enabled
+    hosts = claude_sandbox_hosts(config, rest_url) if claude_sandboxed else None
+    linear_warning = linear_sandbox_hosts(config)[1] if claude_sandboxed else None
     return {
         "transport": settings["transport"],
         "mcp_url": settings["mcp_url"],
@@ -718,7 +724,7 @@ async def _doctor(project_name: str) -> int:
     scope_ok = True
     if healthy:
         scope_ok = await _check_project_scope(client, config)
-    from harbor.config.workflow import load_workflow
+    from harbor.config.workflow import claude_builder_settings, load_workflow
     import shutil
     try:
         workflow = load_workflow(Path(config.workflow_path))
@@ -729,8 +735,12 @@ async def _doctor(project_name: str) -> int:
     print(f"Workflow: {workflow.package} · {workflow.digest}")
     print(f"Models: {workflow.models_path} · controller {controller['model']} · First Mate {workflow.config['first_mate']['model']}")
     print(f"Merge authority: {workflow.config['delivery']['merge_mode']} (cooperative)")
+    provider = getattr(config, "builder_provider", "codex")
+    if provider == "claude":
+        sandbox_enabled, mode = claude_builder_settings(workflow.config)
+        print(f"Claude builder: Bash sandbox {'on' if sandbox_enabled else 'off'} · permission mode {mode}")
     try:
-        github = builder_github(config, workflow, getattr(config, "builder_provider", "codex"))
+        github = builder_github(config, workflow, provider)
     except ValueError as exc:
         print(f"GitHub transport: invalid ({exc})")
         scope_ok = False
@@ -752,6 +762,7 @@ async def _doctor(project_name: str) -> int:
             if builder_allow_tmp(workflow.config):
                 print(f"Builder sandbox writes: [builder] allow_tmp adds {', '.join(tmp_write_paths())} "
                       "(Bash may write the host's shared temp directory)")
+        if provider == "claude":
             from harbor.runner.claude import workflow_permissions
             try:
                 workflow_permissions(_runtime_invocation(config), workflow.package, github["helper"])
@@ -759,8 +770,8 @@ async def _doctor(project_name: str) -> int:
                 print(f"Builder permissions: invalid ({exc}); a Claude builder could not run harbor or read the workflow")
                 scope_ok = False
             else:
-                print(f"Builder permissions: Edit and Write in the ticket worktree only · harbor runtime invocation "
-                      f"and GitHub helper invocation (sandboxed) · read-only {workflow.package}")
+                print(f"Builder permissions: pre-approved Edit and Write in the ticket worktree · harbor runtime "
+                      f"and GitHub helper invocations · read-only {workflow.package}")
         if github["linear_sandbox_warning"]:
             print(f"Linear sandbox access: not added ({github['linear_sandbox_warning']})")
     for line in _device_proof_doctor(config, workflow):
@@ -768,7 +779,6 @@ async def _doctor(project_name: str) -> int:
     if config.install_command is None:
         print("Installation: missing explicit command or none")
         scope_ok = False
-    provider = getattr(config, "builder_provider", "codex")
     if not shutil.which(os.environ.get(f"HARBOR_{provider.upper()}_EXECUTABLE", provider)):
         print(f"Runner: {provider} executable unavailable")
         scope_ok = False
