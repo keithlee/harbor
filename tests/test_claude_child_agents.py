@@ -27,6 +27,8 @@ def _tools(argv: list[str]) -> list[str]:
 @pytest.mark.parametrize("resume", [False, True])
 def test_claude_builder_can_spawn_child_agents_within_the_same_sandbox(tmp_path: Path, resume: bool) -> None:
     runner = ClaudeRunner(tmp_path, model="SampleModel", reasoning_effort="medium", executable="claude")
+    runner.sandbox_enabled = True
+    runner.permission_mode = "dontAsk"
     argv = runner.command("ignored", run_id=SESSION, resume=resume)
 
     assert "Agent" in _tools(argv)

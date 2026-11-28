@@ -15,17 +15,23 @@ auto_merge_risks = []
 # adds a GitHub MCP server; set mcp_url for GitHub Enterprise Server.
 transport = "rest"
 
-# Opt-in device and browser proof for Claude builders on macOS (off when absent).
-# Each platform is a path out of the builder's sandbox (adb and simctl reach any
-# host; local binding exposes every local service). Read
-# docs/configurable-workflows.md#device-and-browser-proof-builder before enabling.
-# With ios or android the builder can act as the host user (and edit this file),
-# so no repo control bounds it. Track .harbor/ and require Code Owner review for
-# PR changes to it; Harbor's own merge checks are best effort.
-#   android: local ports (adb server)   ios: two iOS Simulator services
-#   web: local ports (dev servers)
+# Claude builder launch settings. If omitted, Harbor requests auto mode and
+# turns off Claude's Bash sandbox: the builder then runs with the operator
+# account's access (it can write the main checkout, this .harbor/ directory,
+# the registry, the ledger and .git) and only Claude's auto-mode classifier
+# checks it. On shared machines set sandbox = true, and "dontAsk" if wanted;
+# that pair is the previous behavior. These settings are independent, and
+# dontAsk without the sandbox refuses nearly every Bash command.
 # [builder]
+# sandbox = false
+# permission_mode = "auto"
 # device_proof = ["android", "ios", "web"]
+# device_proof opts into device preparation and, with the sandbox on, adds
+# access to local ports or simulator services. Each platform widens what the
+# builder can reach (adb and simctl reach any host; local binding exposes every
+# local service; with ios it can act as the host user and edit this file).
+# With the default (sandbox off) the builder already has the operator's access.
+# Read docs/configurable-workflows.md#device-and-browser-proof-builder first.
 
 [recovery]
 # Automatic retries after an unexpected builder exit.

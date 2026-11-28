@@ -124,7 +124,7 @@
   "--effort",
   "high",
   "--permission-mode",
-  "dontAsk",
+  "auto",
   "--tools",
   "Bash,Read,Glob,Grep,Edit,Write,Skill,Agent,TaskStop",
   "--setting-sources",
@@ -138,31 +138,7 @@
       ]
     },
     "sandbox": {
-      "allowUnsandboxedCommands": false,
-      "autoAllowBashIfSandboxed": true,
-      "enabled": true,
-      "failIfUnavailable": true,
-      "filesystem": {
-        "allowWrite": [
-          "<tmp>/state",
-          "<tmp>/repo/.git/objects",
-          "<tmp>/repo/.git/refs",
-          "<tmp>/repo/.git/logs",
-          "<tmp>/repo/.git/packed-refs",
-          "<tmp>/repo/.git/packed-refs.lock",
-          "<tmp>/repo/.git/shallow",
-          "<tmp>/repo/.git/shallow.lock",
-          "<tmp>/repo/.git/worktrees/wt"
-        ]
-      },
-      "network": {
-        "allowedDomains": [
-          "github.com",
-          "api.github.com",
-          "api.linear.app",
-          "registry.npmjs.org"
-        ]
-      }
+      "enabled": false
     }
   }
 ]

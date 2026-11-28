@@ -332,6 +332,9 @@ def test_harbor_start_reports_a_transport_misconfiguration_without_a_traceback(t
 
 # ------------------------------------------- builder sandbox network allowlist
 
+SANDBOX_OPT_IN = "[builder]\nsandbox = true\n"
+
+
 GITHUB_COM_DOMAINS = ["github.com", "api.github.com", "api.linear.app", "registry.npmjs.org"]
 
 
@@ -341,7 +344,7 @@ def sandbox_domains(argv: list[str]) -> list[str]:
 
 
 def claude_production(tmp_path: Path, monkeypatch, pipeline: str = "", *, provider: str = "claude",
-                      workflow_extra: str = "", **config):
+                      workflow_extra: str = SANDBOX_OPT_IN, **config):
     import subprocess
     from harbor.cli import build_production_dispatcher
     from harbor.config.projects import ProjectConfig
@@ -436,15 +439,36 @@ def test_a_resumed_claude_session_reports_why_it_cannot_resume(tmp_path: Path, m
         bind_runner_identity(db.connection, "harbor-run-1", "claude", "claude-sonnet-5-5", "medium")
         wake = Wake(ticket={"identifier": "SAMPLE-1"}, action="reengage", resume="harbor-run-1")
         for _ in range(2):  # every poll retries the resume
-            with pytest.raises(ValueError, match="SAMPLE-1 cannot resume.*GitHub API URL"):
+            with pytest.raises(ValueError, match="SAMPLE-1 cannot run with the Bash sandbox.*GitHub API URL"):
                 factory(tmp_path, wake)
         err = capsys.readouterr().err
-        assert err.count("Harbor: warning: the retained Claude builder session for SAMPLE-1 cannot resume") == 1
+        assert err.count("Harbor: warning: the Claude builder for SAMPLE-1 cannot run with the Bash sandbox") == 1
+        assert "the project's builder was Codex (a retained Claude session)" in err
         # The URL is read once when harbor start builds the dispatcher, and the
         # warning is not repeated, so it must say a restart is needed, and name
         # the aliases an operator may have used instead of github_api_url.
         assert ("set github_api_url (or github_graphql_url / github_endpoint) to a host name the Claude "
                 "sandbox can allow, then restart Harbor") in err
+    finally:
+        db.close()
+
+
+def test_a_claude_project_that_enables_the_sandbox_after_start_reports_why_it_cannot_run(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    # Started with the sandbox off, so harbor start resolved no sandbox hosts.
+    # Turning the sandbox on mid-run reaches the same late check; its message
+    # must not claim the project was switched to Codex.
+    from harbor.wake import Wake
+    (_, _, factory), db = claude_production(tmp_path, monkeypatch, IP_GHES, workflow_extra="")
+    try:
+        workflow = tmp_path / ".harbor" / "workflow" / "workflow.toml"
+        workflow.write_text(workflow.read_text(encoding="utf-8") + "\n" + SANDBOX_OPT_IN, encoding="utf-8")
+        with pytest.raises(ValueError, match="SAMPLE-1 cannot run with the Bash sandbox.*GitHub API URL"):
+            factory(tmp_path, Wake(ticket={"identifier": "SAMPLE-1"}, action="build"))
+        err = capsys.readouterr().err
+        assert "its Claude Bash sandbox was off" in err
+        assert "is now set to Codex" not in err
     finally:
         db.close()
 
@@ -474,7 +498,7 @@ def test_a_resumed_claude_builder_that_cannot_hydrate_is_not_silent(tmp_path: Pa
             )
         bind_runner_identity(db.connection, "harbor-run-1", "claude", "claude-sonnet-5-5", "medium")
         assert asyncio.run(dispatcher.hydrate("SAMPLE-1")) is None  # still fail closed
-        assert "retained Claude builder session for SAMPLE-1 cannot resume" in capsys.readouterr().err
+        assert "Claude builder for SAMPLE-1 cannot run with the Bash sandbox" in capsys.readouterr().err
     finally:
         db.close()
 
@@ -575,7 +599,7 @@ def test_a_local_linear_stub_does_not_stop_a_claude_project(tmp_path: Path, monk
 def test_a_linear_url_the_sandbox_cannot_express_is_reported_not_raised(tmp_path: Path) -> None:
     config = project(tmp_path)
     config.linear_api_url = LOCAL_LINEAR_STUB
-    github = builder_github(config, workflow(), "claude", env={"GITHUB_TOKEN": TOKEN})
+    github = builder_github(config, SimpleNamespace(config={"builder": {"sandbox": True}}), "claude", env={"GITHUB_TOKEN": TOKEN})
     assert github["sandbox_hosts"] == ("api.github.com", "github.com")
     assert "Linear API URL" in github["linear_sandbox_warning"]
 
@@ -597,7 +621,7 @@ def test_the_production_factory_refuses_a_malformed_github_endpoint(tmp_path: Pa
 
 def run_doctor(tmp_path: Path, provider: str, github_api_url: str | None,
                linear_api_url: str = "https://linear.invalid/graphql", *, registry: dict[str, str] | None = None,
-               workflow_extra: str = ""):
+               workflow_extra: str = SANDBOX_OPT_IN):
     import os
     import subprocess
     import sys
@@ -702,7 +726,7 @@ def test_a_registry_github_endpoint_reaches_the_builder(tmp_path: Path, monkeypa
     config = registry_project(tmp_path, monkeypatch, {key: GHES_GRAPHQL})
     assert config.github_api_url == GHES_GRAPHQL
     assert PipelineProfile.from_project(config).github_api_url == GHES_GRAPHQL
-    github = builder_github(config, workflow(), "claude", env={"GITHUB_TOKEN": TOKEN})
+    github = builder_github(config, SimpleNamespace(config={"builder": {"sandbox": True}}), "claude", env={"GITHUB_TOKEN": TOKEN})
     assert github["env"]["HARBOR_GITHUB_API_URL"] == "https://ghe.example.test/api/v3"
     assert "ghe.example.test" in github["sandbox_hosts"]
 
@@ -736,7 +760,7 @@ def test_without_any_github_endpoint_the_default_is_github_com(tmp_path: Path, m
 def test_a_malformed_registry_github_endpoint_fails_closed_for_a_claude_builder(tmp_path: Path, monkeypatch) -> None:
     config = registry_project(tmp_path, monkeypatch, {"github_api_url": "https://*.example.test/api/graphql"})
     with pytest.raises(ValueError, match="GitHub API URL"):
-        builder_github(config, workflow(), "claude", env={"GITHUB_TOKEN": TOKEN})
+        builder_github(config, SimpleNamespace(config={"builder": {"sandbox": True}}), "claude", env={"GITHUB_TOKEN": TOKEN})
 
 
 def test_the_production_factory_uses_a_registry_github_endpoint(tmp_path: Path, monkeypatch) -> None:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from harbor.config.workflow import CLAUDE_PERMISSION_MODE_DEFAULT, CLAUDE_SANDBOX_DEFAULT
 from harbor.runner.base import RunnerError
 from harbor.runner.codex import CodexRunner
 
@@ -112,9 +113,11 @@ def sandbox_domains(*extra: str) -> list[str]:
     return list(dict.fromkeys((*DEFAULT_SANDBOX_DOMAINS, *(_domain(host) for host in extra))))
 
 
-# Opt-in device and browser proof (``[builder] device_proof``). Each platform
-# adds only the sandbox keys its tools were seen to need on a live builder.
-# None of them is harmless: each gives Bash a path out of the sandbox (see
+# Opt-in device and browser proof (``[builder] device_proof``). With
+# ``[builder] sandbox = true`` each platform adds only the sandbox keys its
+# tools were seen to need on a live builder; with the sandbox off (the default)
+# no keys are added and Bash already runs with the operator account's access.
+# None of them is harmless: each gives sandboxed Bash a path out of the sandbox (see
 # DEVICE_PROOF_GRANTS and docs/configurable-workflows.md). Keys are merged, so
 # "android" plus "web" still asks for local binding once.
 def ios_mach_services(machine: str | None = None) -> tuple[str, ...]:
@@ -211,9 +214,11 @@ def workflow_permissions(invocation: str, package: str | Path | None, helper: st
     (harbor.github_rest.builder_helper_invocation) do, so those two prefixes
     are approved literally. Read, Glob and
     Grep are limited to the working directory, and the workflow package lives
-    outside the ticket worktree, so it is approved read-only. Both still run
-    inside the OS sandbox: nothing becomes writable or reachable that was not
-    already. A value a rule cannot express raises instead of being widened.
+    outside the ticket worktree, so it is approved read-only. With
+    ``[builder] sandbox = true`` both still run inside the OS sandbox, so
+    nothing becomes writable or reachable that was not already; with the
+    default (sandbox off) they run with the operator account's access. A value
+    a rule cannot express raises instead of being widened.
     """
 
     allow: list[str] = []
@@ -238,8 +243,13 @@ def workflow_permissions(invocation: str, package: str | Path | None, helper: st
     return allow
 
 
-def builder_shell_note(helper: str = "") -> str:
-    """What a dontAsk Claude builder's Bash may and may not run, appended to every turn.
+def builder_shell_note(
+    helper: str = "", *, permission_mode: str = "dontAsk", sandbox_enabled: bool = True,
+) -> str:
+    """What a dontAsk Claude builder's Bash may and may not run, appended to every dontAsk turn.
+
+    In ``auto`` mode no shell note is sent; only the GitHub helper line (when
+    there is a helper) is.
 
     Found live with ``ClaudeRunner.command`` (Claude Code 2.1.332): sandboxed
     Bash is auto-allowed, but every command that sets an environment variable
@@ -257,8 +267,10 @@ def builder_shell_note(helper: str = "") -> str:
     """
 
     lines = [
-        "Harbor shell note (Claude Code in dontAsk mode): sandboxed Bash runs without asking, but Claude Code "
-        "refuses every command that sets an environment variable, and a refused form never works on retry. Refused: "
+        "Harbor shell note (Claude Code in dontAsk mode): commands requiring tool approval are refused. "
+        + ("Sandboxed Bash normally runs without asking. " if sandbox_enabled else
+           "With the Bash sandbox off, commands do not receive its automatic approval. ")
+        + "Claude Code refuses many commands that set an environment variable. Refused forms include: "
         "`FOO=1 cmd`, `env FOO=1 cmd`, `/usr/bin/env FOO=1 cmd`, `cd dir && FOO=1 cmd`, `export FOO=1` (alone or "
         "chained), `set -a; . ./.env.local` and `sh -c 'FOO=1 cmd'`; the only exceptions are Harbor's runtime "
         "invocation and GitHub helper command, run exactly as given. To give your own build, test or dev-server command a variable, write it to an "
@@ -270,20 +282,21 @@ def builder_shell_note(helper: str = "") -> str:
         "a real secret, and never commit the file: "
         "check `git status` before each commit. If a command needs a variable and reads no env file, report a "
         "blocker that names the variable instead of working around the refusal.",
-    ]
+    ] if permission_mode == "dontAsk" else []
     if helper:
         lines.append(
             f"GitHub helper: run it exactly as `{helper} <op>`; that exact prefix is pre-approved, and its "
             "configuration is already in it. Do not add `/usr/bin/env`, `PYTHONPATH`, `python -m` or any variable in "
-            "front of it, and do not change its interpreter or path, or Claude Code refuses it. The token is already "
+            "front of it or change its interpreter or path. The token is already "
             "in your environment under the variable that HARBOR_GITHUB_TOKEN_ENV names; never print or echo it."
         )
     return "\n".join(lines)
 
 
 # The builder's file tools. Edit and Write run inside Claude Code, outside the
-# OS sandbox, so the ``Edit(...)`` rule below (which covers every file-editing
-# tool) is their only boundary; dontAsk refuses an edit anywhere else.
+# OS sandbox. Under ``dontAsk`` the ``Edit(...)`` rule below (which covers every
+# file-editing tool) is their only boundary and an edit anywhere else is refused;
+# under the default ``auto`` mode Claude's classifier decides edits elsewhere.
 # TaskStop stops a Bash command the builder started with run_in_background (a dev
 # server for web proof). Without it nothing can: pkill and lsof cannot see that
 # process from a later sandboxed command, and a ``claude -p`` session with a
@@ -298,8 +311,11 @@ def worktree_permissions(worktree: str | Path) -> list[str]:
     Under ``dontAsk`` an edit is refused unless a rule allows it, and so is a
     Bash command whose output redirection or ``mkdir`` target is a path no rule
     allows (live: ``mkdir -p tests && printf ... > tests/x.py`` was refused).
-    The worktree is the builder's cwd and is already writable to sandboxed
-    Bash, so this rule makes nothing writable that was not before.
+    With ``[builder] sandbox = true`` the worktree is the builder's cwd and is
+    already writable to sandboxed Bash, so this rule makes nothing writable
+    that was not before. With the default (sandbox off) unsandboxed Bash can
+    already write anything the operator account can, and under ``auto`` the
+    classifier, not this rule, decides edits elsewhere.
     """
 
     resolved = Path(worktree).expanduser().resolve()
@@ -320,6 +336,8 @@ class ClaudeRunner(CodexRunner):
     """Reuse Harbor's retained lifecycle with Claude's native CLI protocol."""
 
     provider = "claude"
+    sandbox_enabled = CLAUDE_SANDBOX_DEFAULT
+    permission_mode = CLAUDE_PERMISSION_MODE_DEFAULT
     # Extra hosts derived from the project's configured endpoints (see sandbox_hosts).
     sandbox_hosts: tuple[str, ...] = ()
     # The exact ``harbor`` runtime prefix the builder prompt tells it to use.
@@ -350,8 +368,11 @@ class ClaudeRunner(CodexRunner):
             if note:
                 instruction = f"{instruction}\n\n{note}" if instruction else note
         # Every turn, fresh or resumed: a resumed session never sees the launch prompt again.
-        shell = builder_shell_note(self.github_helper_invocation)
-        instruction = f"{instruction}\n\n{shell}" if instruction else shell
+        shell = builder_shell_note(
+            self.github_helper_invocation, permission_mode=self.permission_mode, sandbox_enabled=self.sandbox_enabled,
+        )
+        if shell:
+            instruction = f"{instruction}\n\n{shell}" if instruction else shell
         return await super()._execute(context, instruction, resume=resume, before_spawn=before_spawn)
 
     def _workflow_permissions(self) -> list[str]:
@@ -362,8 +383,9 @@ class ClaudeRunner(CodexRunner):
         except ValueError as exc:
             raise RunnerError(f"refusing a builder permission: {exc}") from exc
 
-    def command(self, instruction: str, *, run_id: str, resume: bool = False) -> list[str]:
-        del instruction
+    def _sandbox_settings(self) -> dict[str, Any]:
+        if not self.sandbox_enabled:
+            return {"enabled": False}
         try:
             domains = sandbox_domains(*self.sandbox_hosts, *self.allowed_domains)
         except ValueError as exc:
@@ -375,20 +397,22 @@ class ClaudeRunner(CodexRunner):
             device_network = device_proof_network(self.device_proof)
         except ValueError as exc:
             raise RunnerError(f"refusing builder device proof: {exc}") from exc
-        settings = {
-            "sandbox": {
-                "enabled": True,
-                "failIfUnavailable": True,
-                "allowUnsandboxedCommands": False,
-                "autoAllowBashIfSandboxed": True,
-                "filesystem": {"allowWrite": writable},
-                "network": {"allowedDomains": domains, **device_network},
-            },
+        return {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": True,
+            "filesystem": {"allowWrite": writable},
+            "network": {"allowedDomains": domains, **device_network},
         }
+
+    def command(self, instruction: str, *, run_id: str, resume: bool = False) -> list[str]:
+        del instruction
+        settings = {"sandbox": self._sandbox_settings()}
         allow = self._workflow_permissions()
         mcp = github_mcp_config(getattr(self, "github_mcp", None))
         if mcp:
-            # Pre-approve only the GitHub server's tools; dontAsk refuses everything else.
+            # Pre-approve only the GitHub server's tools; dontAsk refuses everything else (auto asks its classifier).
             allow.append("mcp__github")
         if allow:
             settings["permissions"] = {"allow": allow}
@@ -401,13 +425,13 @@ class ClaudeRunner(CodexRunner):
         schema.pop("$schema", None)
         schema.pop("$id", None)
         # Agent lets the delivery skill spawn its planner/implementor/reviewer children. They
-        # run in this process, so they get the same tools, permission rules, dontAsk mode and
+        # run in this process, so they get the same tools, permission rules, mode and
         # sandbox as the builder.
         command = [
             self.executable, "--print", "--verbose", "--output-format", "stream-json",
             "--json-schema", json.dumps(schema),
             "--model", self.model, "--effort", self.reasoning_effort,
-            "--permission-mode", "dontAsk", "--tools", BUILDER_TOOLS,
+            "--permission-mode", self.permission_mode, "--tools", BUILDER_TOOLS,
             "--setting-sources", "", "--strict-mcp-config", "--settings", json.dumps(settings),
         ]
         if mcp:

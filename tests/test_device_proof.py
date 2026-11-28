@@ -20,8 +20,8 @@ FORBIDDEN = {"allowAppleEvents", "allowAllUnixSockets", "excludedCommands", "dis
 def sandbox(tmp_path: Path, platforms: tuple[str, ...] = ()) -> dict:
     runner = ClaudeRunner(tmp_path, model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude",
                           writable_roots=(tmp_path / "ledger",))
-    if platforms:
-        runner.device_proof = platforms
+    runner.sandbox_enabled = True
+    runner.device_proof = platforms
     argv = runner.command("x", run_id="run")
     return json.loads(argv[argv.index("--settings") + 1])["sandbox"]
 
@@ -123,7 +123,7 @@ def test_the_production_factory_reads_device_proof_per_turn(tmp_path: Path, monk
     monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "ledger" / "harbor.db"))
     monkeypatch.setattr("harbor.cli.sys.platform", "darwin")
     (dispatcher, _, factory), db = claude_production(tmp_path, monkeypatch,
-                                                     workflow_extra='[builder]\ndevice_proof = ["ios"]\n')
+                                                     workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["ios"]\n')
     try:
         wake = Wake(ticket={"identifier": "SAMPLE-1"}, action="build")
         built = factory(tmp_path, wake)
@@ -146,7 +146,7 @@ def test_a_codex_builder_is_warned_that_device_proof_does_not_apply(tmp_path: Pa
 
     monkeypatch.setenv("HARBOR_CODEX_EXECUTABLE", "/bin/echo")
     (_, _, factory), db = claude_production(tmp_path, monkeypatch, provider="codex",
-                                            workflow_extra='[builder]\ndevice_proof = ["android"]\n')
+                                            workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["android"]\n')
     try:
         built = factory(tmp_path, Wake(ticket={"identifier": "SAMPLE-1"}, action="build"))
         assert "allowLocalBinding" not in " ".join(built.command("x", run_id="r"))
@@ -164,7 +164,7 @@ def test_a_linux_host_is_warned_instead_of_silently_doing_nothing(tmp_path: Path
     monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "ledger" / "harbor.db"))
     monkeypatch.setattr("harbor.cli.sys.platform", "linux")
     monkeypatch.setattr("harbor.runner.claude.sys.platform", "linux")
-    (_, _, factory), db = claude_production(tmp_path, monkeypatch, workflow_extra='[builder]\ndevice_proof = ["web"]\n')
+    (_, _, factory), db = claude_production(tmp_path, monkeypatch, workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["web"]\n')
     try:
         factory(tmp_path, Wake(ticket={"identifier": "SAMPLE-1"}, action="build"))
         err = capsys.readouterr().err
@@ -181,7 +181,7 @@ def test_doctor_reports_device_proof_off_by_default(tmp_path: Path) -> None:
 
 def test_doctor_reports_what_device_proof_grants(tmp_path: Path) -> None:
     from test_github_transport import run_doctor
-    result = run_doctor(tmp_path, "claude", None, workflow_extra='[builder]\ndevice_proof = ["android", "ios"]\n')
+    result = run_doctor(tmp_path, "claude", None, workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["android", "ios"]\n')
     out = result.stdout
     assert "Device proof: android, ios · applies to Claude builders (builder_provider)" in out, out + result.stderr
     assert "grants network.allowLocalBinding" in out
@@ -190,7 +190,7 @@ def test_doctor_reports_what_device_proof_grants(tmp_path: Path) -> None:
 
 def test_doctor_fails_closed_on_an_unknown_platform(tmp_path: Path) -> None:
     from test_github_transport import run_doctor
-    result = run_doctor(tmp_path, "claude", None, workflow_extra='[builder]\ndevice_proof = ["andriod"]\n')
+    result = run_doctor(tmp_path, "claude", None, workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["andriod"]\n')
     # The registry loads the workflow first, so doctor refuses the project before any check runs.
     assert "Harbor: unknown builder.device_proof platform(s) 'andriod'; use any of android, ios, web" in result.stderr
     assert result.returncode == 2 and "Device proof" not in result.stdout
@@ -201,7 +201,7 @@ def test_doctor_says_device_proof_is_not_applied_for_codex(tmp_path: Path) -> No
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     assert "Device proof" not in run_doctor(tmp_path / "a", "codex", None).stdout
-    result = run_doctor(tmp_path / "b", "codex", None, workflow_extra='[builder]\ndevice_proof = ["ios"]\n')
+    result = run_doctor(tmp_path / "b", "codex", None, workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["ios"]\n')
     assert "Device proof: not applied to Codex builders ([builder] device_proof applies to Claude Code builders only" in result.stdout
     assert "applies to Claude builders" not in result.stdout
     assert "cannot use xcrun simctl" in result.stdout
@@ -260,14 +260,21 @@ def test_doctor_reports_the_grant_for_a_codex_project_with_a_claude_fallback(tmp
     from harbor import cli
     from harbor.quota_fallback import Profile
 
-    workflow = load_workflow(materialize(tmp_path, extra='[builder]\ndevice_proof = ["android"]\n'))
     config = SimpleNamespace(name="SampleProject", builder_provider="codex")
     monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "absent.db"))
     monkeypatch.setattr(cli, "_quota_policy", lambda *args: SimpleNamespace(
         builder=(Profile("codex", "gpt-x"), Profile("claude", "claude-sonnet-5-5"))))
-    lines = cli._device_proof_doctor(config, workflow)
+    sandboxed = load_workflow(materialize(tmp_path / "on", extra='[builder]\nsandbox = true\ndevice_proof = ["android"]\n'))
+    lines = cli._device_proof_doctor(config, sandboxed)
     assert lines[0] == "Device proof: android · applies to Claude builders (quota_fallback builder)"
     assert any("grants network.allowLocalBinding" in line for line in lines)
+    assert lines[-1].startswith("Device proof: not applied to Codex builders")
+    # Default: the Claude Bash sandbox is off, so no sandbox grants are reported.
+    default = load_workflow(materialize(tmp_path / "off", extra='[builder]\ndevice_proof = ["android"]\n'))
+    lines = cli._device_proof_doctor(config, default)
+    assert lines[0] == ("Device proof: android · runner preparation only (Bash sandbox is off)"
+                        " · applies to Claude builders (quota_fallback builder)")
+    assert not any("grants network." in line for line in lines)
     assert lines[-1].startswith("Device proof: not applied to Codex builders")
     assert not (tmp_path / "absent.db").exists()  # doctor never creates the ledger
 
@@ -285,7 +292,9 @@ def test_doctor_reports_the_grant_for_a_retained_claude_session(tmp_path: Path, 
     monkeypatch.setenv("HARBOR_DB_PATH", str(ledger))
     monkeypatch.setattr(cli, "_quota_policy", lambda *args: None)
     lines = cli._device_proof_doctor(SimpleNamespace(name="SampleProject", builder_provider="codex"), workflow)
-    assert lines[0] == "Device proof: ios · applies to Claude builders (1 retained builder session(s))"
+    # Default Claude settings keep the Bash sandbox off, so only runner preparation applies.
+    assert lines[0] == ("Device proof: ios · runner preparation only (Bash sandbox is off)"
+                        " · applies to Claude builders (1 retained builder session(s))")
 
 
 def test_factory_grants_a_retained_claude_session_on_a_codex_project(tmp_path: Path, monkeypatch) -> None:
@@ -300,7 +309,7 @@ def test_factory_grants_a_retained_claude_session_on_a_codex_project(tmp_path: P
     monkeypatch.setenv("HARBOR_CODEX_EXECUTABLE", "/bin/echo")
     monkeypatch.setattr("harbor.cli.sys.platform", "darwin")
     (_, _, factory), db = claude_production(tmp_path, monkeypatch, provider="codex",
-                                            workflow_extra='[builder]\ndevice_proof = ["ios"]\n')
+                                            workflow_extra='[builder]\nsandbox = true\ndevice_proof = ["ios"]\n')
     try:
         run_id = str(uuid.uuid4())
         bind_runner_identity(db.connection, run_id, "claude", "claude-sonnet-5-5", "medium")
@@ -459,7 +468,11 @@ def test_the_builder_prompt_carries_the_boot_result(tmp_path: Path, monkeypatch)
     assert "- ios: ready: iPhone Air (NEW) already booted" in text and "Quote the error above" in text
     runner.device_proof = ()
     asyncio.run(runner._execute(runner._new_context(None), "Build SAMPLE-1", resume=False))
-    # Without device proof only the per-turn shell note (harbor.runner.claude.builder_shell_note) follows.
+    # Default auto mode with no GitHub helper: no device note and no dontAsk shell note.
+    assert seen["instruction"] == "Build SAMPLE-1"
+    # In dontAsk mode only the per-turn shell note (harbor.runner.claude.builder_shell_note) follows.
+    runner.permission_mode = "dontAsk"
+    asyncio.run(runner._execute(runner._new_context(None), "Build SAMPLE-1", resume=False))
     assert seen["instruction"].startswith("Build SAMPLE-1\n\nHarbor shell note")
     assert "Harbor device proof" not in seen["instruction"] and "Harbor web proof" not in seen["instruction"]
 
