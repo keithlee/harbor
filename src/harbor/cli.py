@@ -762,6 +762,15 @@ async def _doctor(project_name: str) -> int:
             if builder_allow_tmp(workflow.config):
                 print(f"Builder sandbox writes: [builder] allow_tmp adds {', '.join(tmp_write_paths())} "
                       "(Bash may write the host's shared temp directory)")
+        elif provider == "claude":
+            from harbor.config.workflow import builder_allow_tmp, builder_allowed_domains
+            extra = builder_allowed_domains(workflow.config)  # load_workflow already refused a bad value
+            if extra:
+                print(f"Builder sandbox network: [builder] allowed_domains {', '.join(extra)} inactive "
+                      "(Bash sandbox is off, so the network is not filtered)")
+            if builder_allow_tmp(workflow.config):
+                print("Builder sandbox writes: [builder] allow_tmp inactive "
+                      "(Bash sandbox is off, so writes are not limited)")
         if provider == "claude":
             from harbor.runner.claude import workflow_permissions
             try:

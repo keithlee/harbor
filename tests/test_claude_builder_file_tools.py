@@ -171,6 +171,15 @@ def test_doctor_is_quiet_about_absent_opt_ins(tmp_path: Path) -> None:
     assert "allowed_domains" not in out and "allow_tmp" not in out, out
 
 
+def test_doctor_reports_sandbox_opt_ins_as_inactive_while_the_sandbox_is_off(tmp_path: Path) -> None:
+    from test_github_transport import run_doctor
+    extra = '[builder]\nallowed_domains = ["fonts.example.test"]\nallow_tmp = true\n'
+    out = run_doctor(tmp_path, "claude", None, workflow_extra=extra).stdout
+    assert "Claude builder: Bash sandbox off · permission mode auto" in out
+    assert "[builder] allowed_domains fonts.example.test inactive (Bash sandbox is off" in out, out
+    assert "[builder] allow_tmp inactive (Bash sandbox is off" in out, out
+
+
 @pytest.mark.parametrize(("extra", "sandbox_enabled", "mode"), [
     ("", False, "auto"),
     ('[builder]\npermission_mode = "dontAsk"\n', False, "dontAsk"),
