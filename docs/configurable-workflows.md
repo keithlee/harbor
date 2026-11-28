@@ -397,13 +397,20 @@ setting does not change Codex or First Mate.
 The host and temporary-directory settings below apply with `sandbox = true`.
 
 **File tools.** A Claude builder has Claude Code's `Edit` and `Write` tools,
-approved for the ticket worktree only (`Edit(//<worktree>/**)`, which covers
-both). There is nothing to configure. These tools run inside Claude Code, not
-in the OS sandbox, so that rule is their whole boundary: `dontAsk` refuses an
-edit or write anywhere else: no rule allows the main checkout, the ledger
-directory or the repository's `.git` directory, and a `Write` through a symlink
-in the worktree that points outside it was refused live. The worktree was already writable to sandboxed Bash, so
-the rule makes nothing writable that was not before. Without these tools a
+pre-approved for the ticket worktree (`Edit(//<worktree>/**)`, which covers
+both). There is nothing to configure. What happens to an edit outside the
+worktree depends on the permission mode:
+
+- **Default (`auto`, sandbox off):** the rule is not a boundary. Claude's
+  auto-mode classifier decides edits elsewhere, and unsandboxed Bash can write
+  anything the operator's account can, including the main checkout, the ledger
+  directory, the repository's `.git` directory and `.harbor/`.
+- **`permission_mode = "dontAsk"`:** the rule is the tools' whole boundary.
+  `dontAsk` refuses an edit or write anywhere else: no rule allows the main
+  checkout, the ledger directory or the repository's `.git` directory, and a
+  `Write` through a symlink in the worktree that points outside it was refused
+  live. With `sandbox = true` as well, the worktree was already writable to
+  sandboxed Bash, so the rule makes nothing writable that was not before. Without these tools a
 builder and its children had to edit through Bash, and `dontAsk` refused some
 of those commands. On HAN-94 a child implementor's
 `mkdir -p tests && printf ... > tests/test_greet.py` was refused with

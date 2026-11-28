@@ -212,9 +212,11 @@ def workflow_permissions(invocation: str, package: str | Path | None, helper: st
     (harbor.github_rest.builder_helper_invocation) do, so those two prefixes
     are approved literally. Read, Glob and
     Grep are limited to the working directory, and the workflow package lives
-    outside the ticket worktree, so it is approved read-only. Both still run
-    inside the OS sandbox: nothing becomes writable or reachable that was not
-    already. A value a rule cannot express raises instead of being widened.
+    outside the ticket worktree, so it is approved read-only. With
+    ``[builder] sandbox = true`` both still run inside the OS sandbox, so
+    nothing becomes writable or reachable that was not already; with the
+    default (sandbox off) they run with the operator account's access. A value
+    a rule cannot express raises instead of being widened.
     """
 
     allow: list[str] = []
@@ -287,8 +289,9 @@ def builder_shell_note(
 
 
 # The builder's file tools. Edit and Write run inside Claude Code, outside the
-# OS sandbox, so the ``Edit(...)`` rule below (which covers every file-editing
-# tool) is their only boundary; dontAsk refuses an edit anywhere else.
+# OS sandbox. Under ``dontAsk`` the ``Edit(...)`` rule below (which covers every
+# file-editing tool) is their only boundary and an edit anywhere else is refused;
+# under the default ``auto`` mode Claude's classifier decides edits elsewhere.
 # TaskStop stops a Bash command the builder started with run_in_background (a dev
 # server for web proof). Without it nothing can: pkill and lsof cannot see that
 # process from a later sandboxed command, and a ``claude -p`` session with a
