@@ -439,15 +439,36 @@ def test_a_resumed_claude_session_reports_why_it_cannot_resume(tmp_path: Path, m
         bind_runner_identity(db.connection, "harbor-run-1", "claude", "claude-sonnet-5-5", "medium")
         wake = Wake(ticket={"identifier": "SAMPLE-1"}, action="reengage", resume="harbor-run-1")
         for _ in range(2):  # every poll retries the resume
-            with pytest.raises(ValueError, match="SAMPLE-1 cannot resume.*GitHub API URL"):
+            with pytest.raises(ValueError, match="SAMPLE-1 cannot run with the Bash sandbox.*GitHub API URL"):
                 factory(tmp_path, wake)
         err = capsys.readouterr().err
-        assert err.count("Harbor: warning: the retained Claude builder session for SAMPLE-1 cannot resume") == 1
+        assert err.count("Harbor: warning: the Claude builder for SAMPLE-1 cannot run with the Bash sandbox") == 1
+        assert "the project's builder was Codex (a retained Claude session)" in err
         # The URL is read once when harbor start builds the dispatcher, and the
         # warning is not repeated, so it must say a restart is needed, and name
         # the aliases an operator may have used instead of github_api_url.
         assert ("set github_api_url (or github_graphql_url / github_endpoint) to a host name the Claude "
                 "sandbox can allow, then restart Harbor") in err
+    finally:
+        db.close()
+
+
+def test_a_claude_project_that_enables_the_sandbox_after_start_reports_why_it_cannot_run(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    # Started with the sandbox off, so harbor start resolved no sandbox hosts.
+    # Turning the sandbox on mid-run reaches the same late check; its message
+    # must not claim the project was switched to Codex.
+    from harbor.wake import Wake
+    (_, _, factory), db = claude_production(tmp_path, monkeypatch, IP_GHES, workflow_extra="")
+    try:
+        workflow = tmp_path / ".harbor" / "workflow" / "workflow.toml"
+        workflow.write_text(workflow.read_text(encoding="utf-8") + "\n" + SANDBOX_OPT_IN, encoding="utf-8")
+        with pytest.raises(ValueError, match="SAMPLE-1 cannot run with the Bash sandbox.*GitHub API URL"):
+            factory(tmp_path, Wake(ticket={"identifier": "SAMPLE-1"}, action="build"))
+        err = capsys.readouterr().err
+        assert "its Claude Bash sandbox was off" in err
+        assert "is now set to Codex" not in err
     finally:
         db.close()
 
@@ -477,7 +498,7 @@ def test_a_resumed_claude_builder_that_cannot_hydrate_is_not_silent(tmp_path: Pa
             )
         bind_runner_identity(db.connection, "harbor-run-1", "claude", "claude-sonnet-5-5", "medium")
         assert asyncio.run(dispatcher.hydrate("SAMPLE-1")) is None  # still fail closed
-        assert "retained Claude builder session for SAMPLE-1 cannot resume" in capsys.readouterr().err
+        assert "Claude builder for SAMPLE-1 cannot run with the Bash sandbox" in capsys.readouterr().err
     finally:
         db.close()
 

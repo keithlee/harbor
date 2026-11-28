@@ -605,13 +605,16 @@ def claude_sandbox_hosts(config: Any, rest_url: str) -> tuple[str, ...]:
 def resumed_claude_sandbox_hosts(
     config: Any, rest_url: str, ticket: str, *, warn: Callable[[str], None],
 ) -> tuple[str, ...]:
-    """Sandbox hosts for a retained Claude session on a project now set to Codex.
+    """Sandbox hosts for a sandboxed Claude builder whose hosts ``harbor start`` did not resolve.
 
-    ``harbor start`` and ``harbor doctor`` only hold a Claude project to the
-    sandbox host rules, so nothing checked them for this session. Report what
-    they would have reported: the Linear warning, and why a GitHub endpoint the
-    allowlist cannot express stops the resume. Still fail closed on the latter;
-    the allowlist is never widened to fit.
+    Two cases reach this: a retained Claude session on a project now set to
+    Codex, and a Claude project that turned on ``[builder] sandbox = true``
+    after ``harbor start`` (which resolves the hosts only for a Claude project
+    whose sandbox is on when it starts). Nothing checked the sandbox host rules
+    for this builder, so report what start and doctor would have reported: the
+    Linear warning, and why a GitHub endpoint the allowlist cannot express
+    stops the builder. Still fail closed on the latter; the allowlist is never
+    widened to fit.
     """
 
     from harbor.runner.claude import sandbox_hosts
@@ -622,8 +625,9 @@ def resumed_claude_sandbox_hosts(
         github_hosts = sandbox_hosts(rest_url, "GitHub API")
     except ValueError as exc:
         reason = (
-            f"the retained Claude builder session for {ticket or '(unknown ticket)'} cannot resume: {exc}. "
-            "Its project is now set to Codex, so harbor doctor and harbor start do not check this; "
+            f"the Claude builder for {ticket or '(unknown ticket)'} cannot run with the Bash sandbox: {exc}. "
+            "harbor start did not check this endpoint against the sandbox host rules, because when it started "
+            "the project's builder was Codex (a retained Claude session) or its Claude Bash sandbox was off; "
             f"{GITHUB_URL_RESTART}"
         )
         warn(reason)
