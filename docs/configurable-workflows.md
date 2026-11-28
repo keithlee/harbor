@@ -137,8 +137,11 @@ model = "gpt-6-luna"
   notifies once. First Mate's fallback call does not check readiness first; an
   unready fallback simply fails that call. `harbor doctor` prints each
   fallback's readiness.
-- **Claude limits.** Claude Code builders allow only github.com, api.github.com,
-  api.linear.app and registry.npmjs.org, and refuse `playwright_browser_image`.
+- **Claude limits.** With `[builder] sandbox = true`, Claude Code builders'
+  Bash reaches only github.com, api.github.com, api.linear.app and
+  registry.npmjs.org (plus configured hosts); with the default (sandbox off)
+  their network is not filtered. Claude builders refuse
+  `playwright_browser_image` either way.
 - **Reload.** The fallback policy is read when Harbor starts; restart to apply
   edits. An invalid section stops startup instead of silently disabling it.
 
@@ -305,9 +308,12 @@ configure. Children run inside the builder's own Claude Code process, so they
 get exactly the builder's tools (`Bash`, `Read`, `Glob`, `Grep`, `Edit`,
 `Write`, `Skill`, `Agent`, `TaskStop`), permission mode, and Bash sandbox
 settings.
-Verified on macOS with Claude Code 2.1.332: a child created and edited files in
-the worktree with `Write` and `Edit`, ran `cd sub && npm test`, and was refused
-a `Write` outside the worktree.
+Verified on macOS with Claude Code 2.1.332 under `dontAsk` with the sandbox on
+(the defaults at the time): a child created and edited files in the worktree
+with `Write` and `Edit`, ran `cd sub && npm test`, and was refused a `Write`
+outside the worktree. That refusal was a `dontAsk` result. Under the default
+`auto` mode the classifier decides a `Write` outside the worktree, and a child,
+like its builder, can write anything the operator account can.
 
 **Claude builder sandbox network.** With `[builder] sandbox = true`, Claude's
 Bash commands (the REST helper, `git push`, `curl`) use a host allowlist:
@@ -334,11 +340,13 @@ Harbor refuses it instead of guessing, so give the server a DNS name. Codex
 builders are unaffected, since their sandbox does not filter by host, and these
 rules are applied only to Claude builders, including a retained Claude session
 on a project since switched to Codex. `harbor start` and `harbor doctor` do not
-check such a session, so when it is resumed Harbor prints the same Linear
-warning, and if the GitHub value stops it, a `Harbor: warning: the retained
-Claude builder session for <ticket> cannot resume: ...` line (once per process);
-the session stays unresumed until `github_api_url` is fixed and Harbor is
-restarted. Harbor reads the GitHub URL (`github_api_url`, or its aliases
+check such a session, and `harbor start` does not check a Claude project whose
+sandbox was off when it started and is turned on later. In both cases Harbor
+checks when the sandboxed builder launches: it prints the same Linear
+warning, and if the GitHub value stops it, a `Harbor: warning: the Claude
+builder for <ticket> cannot run with the Bash sandbox: ...` line (once per
+process); the builder stays stopped until `github_api_url` is fixed and Harbor
+is restarted (or, for the second case, the sandbox is turned off again). Harbor reads the GitHub URL (`github_api_url`, or its aliases
 `github_graphql_url` and `github_endpoint`) and the Linear URL
 (`linear_api_url`, or `api_url`) for the sandbox once, when `harbor start`
 builds its dispatcher (only the workflow package is reloaded per poll). If you
@@ -392,6 +400,37 @@ the next turn without a restart. `harbor doctor PROJECT`
 reports the sandbox setting and requested permission mode. Claude Code controls
 availability of `auto` for its account, model, and CLI version. Harbor's mode
 setting does not change Codex or First Mate.
+
+#### Trust model
+
+Unless a statement in this document says it applies "with
+`sandbox = true`" or "under `dontAsk`", assume the default:
+
+- **A default Claude builder acts as the operator account.** Its Bash runs
+  unsandboxed, and Claude Code's auto-mode classifier is the only check on
+  what it runs. It can read and write anything that account can, including
+  the main checkout, `.harbor/` (and so its own `[builder]` settings), the
+  project registry (`projects.md`), Harbor's ledger directory, and the
+  repository's `.git` directory (`hooks/`, `config`). It can also reach any
+  network host.
+- **Code Owner review does not bound it.** Branch protection with Code Owner
+  review on a tracked `.harbor/` covers only changes that come through a PR.
+  A builder that writes `.harbor/` in the main checkout directly is not seen
+  by GitHub.
+- **Use `sandbox = true` where that matters**, such as a shared machine, an
+  account that holds other projects' credentials, or tickets from people you
+  do not trust to steer the builder. Add `permission_mode = "dontAsk"` if you
+  also want calls outside Harbor's pre-approved rules refused rather than
+  classified. The Bash sandbox, its host allowlist, and its read-only paths
+  (the main checkout, `.harbor/`, the registry, and the repository's shared
+  git `config` and `hooks/`) exist only with `sandbox = true`. Even then the
+  ledger directory stays writable for operational receipts.
+
+**`sandbox = false` with `dontAsk` is rarely useful.** Without the sandbox
+there is no `autoAllowBashIfSandboxed`, so `dontAsk` refuses nearly every Bash
+command: only Harbor's pre-approved prefixes (the runtime invocation and the
+GitHub helper) run. Builds, tests, `git` and dev servers are refused. Use
+`dontAsk` with `sandbox = true`.
 
 ### Claude builder file tools, extra hosts and `/tmp` (`[builder]`)
 
@@ -456,7 +495,9 @@ sandbox's writable paths. **What it widens:** `/tmp` is shared by every
 process and user on the host. A builder can then read and overwrite files
 other programs keep there, leave files that persist after the run and that
 later builders or other tools may trust, and replace a file another program is
-about to open. Harbor's ledger and the operator checkout stay read-only.
+about to open. The operator checkout and the registry stay read-only to
+sandboxed Bash (the ledger directory is writable for receipts, as without
+`allow_tmp`).
 Network and Unix-socket rules are unchanged, so writing a socket file in `/tmp`
 does not let the builder connect to it. A per-run `TMPDIR` would not have fixed
 the hardcoded-`/tmp` case, which is why this is a separate opt-in. `harbor
@@ -467,18 +508,22 @@ Both settings apply to Claude builders only and are read per launch, like the
 rest of the workflow. Codex builders are not changed: their sandbox does not
 filter hosts, and Codex's `workspace-write` sandbox already lets it write
 `/tmp` by default. A PR that changes `.harbor/` needs a
-human merge (see below), since it could grant these. Everything else stays as
-it was: `failIfUnavailable`, no unsandboxed commands, no excluded commands, and
-the `device_proof` rules.
+human merge (see below), since it could grant these. Everything else in the
+sandbox stays as it was: `failIfUnavailable`, no unsandboxed commands, no
+excluded commands, and the `device_proof` rules. With the sandbox off (the
+default) neither setting has any effect, and `harbor doctor` reports them as
+inactive.
 
 Verified on macOS with Claude Code 2.1.332 by running Harbor's exact builder
-argv (`sonnet`, low effort) against a throwaway repository and linked
+argv at the time (`sonnet`, low effort, `dontAsk` with the sandbox on) against a throwaway repository and linked
 worktree. With neither opt-in, `fonts.googleapis.com`, `fonts.gstatic.com` and
 `example.com` were denied by the sandbox, and the `/tmp` database failed. With
 both, the fonts hosts answered (HTTP 400/404/200), the `/tmp` database was
 created, and `example.com` was still denied. In every run, `Write` outside the
 worktree, Bash `echo x > <outside>` and `Write` through a symlink in the
-worktree were refused. Not run on Linux.
+worktree were refused; those refusals came from `dontAsk` and the sandbox,
+and a default `auto` builder with the sandbox off is not held to them. Not run
+on Linux.
 
 One limit of Claude Code itself remains: in `dontAsk` mode, a Bash command
 with a `?` in a URL argument (`curl 'https://example.com/?a=1'`) is refused as
@@ -492,10 +537,13 @@ environment variable: `FOO=1 cmd`, `env FOO=1 cmd`, `/usr/bin/env FOO=1 cmd`,
 `node -e "console.log('FOO=' + x)"`. Only an exact allow rule passes one, which
 is why Harbor's two commands have one. `Bash(export:*)` does not help, and
 `Bash(env:*)` would approve every command behind `env`, so Harbor adds neither.
-Each turn's shell note tells the builder to write variables to an env file in
-the worktree with `Write` (`.env.local`, which Next.js, Vite and dotenv read,
-or `node --env-file=.env.local script.js`) and never to commit it. With web
-proof, the builder starts a dev server with Bash `run_in_background: true` and
+In `dontAsk` mode, each turn's shell note tells the builder to write variables
+to an env file in the worktree with `Write` (`.env.local`, which Next.js, Vite
+and dotenv read, or `node --env-file=.env.local script.js`) and never to commit
+it. In the default `auto` mode no shell note is sent; the classifier decides
+such commands, and of that note only the GitHub helper line is sent.
+The web-proof note names `.env.local` itself, so it does not depend on the
+shell note. With web proof, the builder starts a dev server with Bash `run_in_background: true` and
 stops it with `TaskStop`. `cmd &` and `nohup` leave a process that outlives the
 session, and a later `pkill` or `lsof` cannot see it. A `claude -p` session
 whose background command is still running does not end until that command
@@ -556,12 +604,13 @@ outside the sandbox, makes sure one device per platform is up:
 
 Harbor prints the result to its log and appends it to the builder's prompt.
 When a boot fails, the prompt quotes the literal error and tells the builder
-to report it as a blocker instead of working around the sandbox. To use a
+to report it as a blocker instead of working around it. To use a
 particular device, boot it yourself before Harbor launches the builder.
 
 **Web screenshots with Playwright.** With `web`, a builder can serve the app on
-127.0.0.1 and screenshot it with Playwright inside its sandbox. No extra rule
-is needed, but Chromium must run with `--single-process`:
+127.0.0.1 and screenshot it with Playwright. With `sandbox = true` this works
+inside the sandbox with no extra rule, but Chromium must run with
+`--single-process`:
 
 ```js
 const browser = await chromium.launch({ args: ["--single-process"] });
@@ -572,12 +621,13 @@ await page.setViewportSize({ width: 390, height: 844 });
 await page.screenshot({ path: "mobile.png" });
 ```
 
-A normal launch dies with
+Inside the sandbox, a normal launch dies with
 `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer.<pid>: Permission denied (1100)`.
 Chromium registers a Mach service for its child processes, and the sandbox
 allows looking services up but not registering them. In single-process mode,
 use one page and resize it: a second browser context crashed the browser.
-Harbor puts these instructions in the builder's prompt when `web` is enabled.
+Harbor puts these instructions in the builder's prompt when `web` is enabled,
+with or without the sandbox. Only the sandboxed case was verified.
 
 **What you are trusting the builder with.** With the sandbox enabled, each
 platform gives approved commands a path outside that boundary. The sandbox flags stay set
@@ -607,20 +657,31 @@ rules can reach hosts and files the sandbox would otherwise block:
   It also lets the builder listen on `0.0.0.0`, so a server it starts can be
   reachable from your network.
 
-**Who should enable it.** Enable a platform only when both are true:
+These paths matter only with `sandbox = true`. With the default (sandbox
+off) Harbor adds none of these rules, because a default builder already acts
+as the operator account (see [Trust model](#trust-model)):
+its Bash reaches any host, every local port and the host filesystem without
+them, and `device_proof` only makes Harbor boot devices and add prompt notes.
+
+**Who should enable it.** With `sandbox = true`, enable a platform only when
+both are true:
 - the machine running Harbor holds nothing the builder must not reach, such
   as other projects' credentials, a Docker daemon or browsers with debugging
   ports open;
 - you would accept the builder acting as your user: with its network access
   and, with `ios`, with its file access.
 
-A dedicated machine or user account for Harbor is the safe setup. Do not
-enable it on a shared workstation, on a machine with production credentials,
-or for repositories whose tickets come from people you do not trust to steer
-the builder.
+The same two conditions apply to running a default (unsandboxed) Claude
+builder at all, with or without `device_proof`. A dedicated machine or user
+account for Harbor is the safe setup. On a shared workstation, on a machine
+with production credentials, or for repositories whose tickets come from
+people you do not trust to steer the builder, use `sandbox = true` and do not
+enable these platforms.
 
-**No repository control bounds a device-proof builder.** Treat enabling
-`ios` or `android` as letting the builder act as the user who runs Harbor:
+**No repository control bounds a device-proof builder.** With
+`sandbox = true`, treat enabling `ios` or `android` as letting the builder act
+as the user who runs Harbor. These are additional paths out of the sandbox; a
+default builder (sandbox off) already acts as that user without them:
 - **`ios`.** `simctl spawn` runs builder-compiled code outside the sandbox with
   that user's file access. It can rewrite any file the user can, including
   the main checkout's `.harbor/workflow/workflow.toml`, which widens the grant
@@ -628,33 +689,38 @@ the builder.
 - **`android`.** adb gives a path out of the sandbox to the network and to
   files moved on and off the device.
 
-So no Harbor check and no GitHub setting bounds a builder with these
-platforms. Only enable them where that is acceptable (see "Who should enable
-it").
+So no Harbor check and no GitHub setting bounds a sandboxed builder with
+these platforms, or a default builder with or without them. Only enable them
+where that is acceptable (see "Who should enable it").
 
 **Changes that come through a PR.** A builder could also open a PR that grants
 itself different `[builder]` settings, or widens which builders get those
 settings through `[quota_fallback]`. Harbor's own checks (below) are best effort: the builder
-holds a GitHub token and can write its worktree's git directory, so it can get
-around any check that runs on the builder's machine. What GitHub can enforce
+holds a GitHub token and can write its worktree's git directory (with the
+default, the whole repository `.git`), so it can get around any check that
+runs on the builder's machine. What GitHub can enforce
 depends on whether the project tracks `.harbor/`:
 - **`.harbor/` untracked** (Harbor reads it from the main checkout). CODEOWNERS
   and branch protection on `/.harbor/` do not apply, because no PR touches
-  `.harbor/`. The main checkout, `.harbor/` included, can be written by any
-  code Harbor runs outside the sandbox:
+  `.harbor/`. The main checkout, `.harbor/` included, and the project
+  registry can be written by anything that runs as the operator account:
+  - the builder's own Bash, which is unsandboxed by default
+    (`sandbox = false`); only the auto-mode classifier stands in the way;
   - the project's `install_command`, which runs unsandboxed in every new
     worktree. A low-risk PR that only adds a `postinstall` to `package.json`
     can edit `<repo_path>/.harbor/workflow/workflow.toml`, auto-merge, and
     widen the grant on the next worktree;
   - git hooks (#59);
-  - the `ios` and `android` escapes above.
+  - the `ios` and `android` escapes above (with `sandbox = true`).
 - **`.harbor/` tracked.** GitHub branch protection with required Code Owner
   review on `/.harbor/` makes a PR that touches `.harbor/` need a human
   approval. A change that lands in `.harbor/` through rename detection, from a
   PR whose diff touches only other paths, may not trigger Code Owner review.
   This has not been verified on GitHub. This is the recommended setup for a project that enables
-  `device_proof`. It still does not stop the unsandboxed writes listed above,
-  and it does not bound the device escapes.
+  `device_proof`. It covers only changes that come through a PR. It does not
+  stop the direct writes listed above, including a default builder's own
+  unsandboxed Bash writing the main checkout's `.harbor/`, and it does not
+  bound the device escapes.
 
 To set it up for a tracked `.harbor/`:
 
@@ -775,7 +841,14 @@ untracked `.harbor/`:
 - the GitHub token used directly, for example `curl` to the REST or GraphQL API;
 - the GitHub MCP server's merge tool when `[github] transport = "mcp"`;
 - `git push` to the base branch;
-- the repository's git directory, which the builder can write. Harbor reads
+- the builder's own Bash, which by default (`sandbox = false`) runs
+  unsandboxed as the operator account, with only the auto-mode classifier in
+  the way. It can write the main checkout, an untracked or tracked `.harbor/`
+  and the project registry directly, so branch protection never sees the
+  change;
+- the repository's git directory, which the builder can write (with
+  `sandbox = true`, only the parts a commit and push need; with the default,
+  all of it, including `hooks/` and `config`). Harbor reads
   its objects but no config, refs or hooks. git does not verify that a loose
   object's content matches its name when it reads it, so the builder could
   write content under an existing commit's or tree's ID that hides a
@@ -784,9 +857,9 @@ untracked `.harbor/`:
   `HOME`. Wherever the check runs inside the builder, the builder chooses
   which `git` and which Harbor code run, and which git dir they read;
 - anything Harbor runs outside the sandbox that a merged PR controls (the
-  `install_command`, git hooks), and the `ios` and `android` escapes. These
-  can edit the main checkout directly, so branch protection does not stop
-  them either;
+  `install_command`, git hooks), and, with `sandbox = true`, the `ios` and
+  `android` escapes. These can edit the main checkout directly, so branch
+  protection does not stop them either;
 - Harbor's own owner-approved-merge instruction
   (`src/harbor/pr_events.py`), which tells the builder to merge with
   `gh pr merge --match-head-commit`. That command does not go through
@@ -796,9 +869,10 @@ untracked `.harbor/`:
 **Fail-closed config.** An unknown platform (`"andriod"`), a repeated
 platform, a value that is not a list of strings, or another key in `[builder]`
 makes the workflow invalid. `harbor start` refuses the project, and
-`harbor doctor` exits 2 with the reason. Absent or empty, the generated
-`--settings` are byte-for-byte what they were before this option existed, and
-Harbor boots nothing.
+`harbor doctor` exits 2 with the reason. Absent or empty, Harbor boots
+nothing, and with `sandbox = true` the generated `--settings` are byte-for-byte
+what they were before this option existed. With the sandbox off the settings
+carry `"sandbox": {"enabled": false}` whatever `device_proof` says.
 
 **Doctor.** `harbor doctor` uses the same decision as the builder launcher.
 It reports the grant whenever any Claude builder of the project could run with
@@ -808,16 +882,22 @@ it:
 - a retained Claude builder session in the ledger, which resumes on Claude
   even after the project switches to Codex.
 
-It prints `Device proof: <platforms> · applies to Claude builders (<why>)`
-and one `grants ...` line per rule. With Claude possible and nothing
-configured, it prints `Device proof: off (...)`. The section is read with the
+With `sandbox = true` it prints
+`Device proof: <platforms> · applies to Claude builders (<why>)` and one
+`grants ...` line per rule; with Claude possible and nothing configured, it
+prints `Device proof: off (builder sandbox has no local ports ...)`. With the
+sandbox off (the default) no rule is granted, so it prints
+`Device proof: <platforms> · runner preparation only (Bash sandbox is off) · applies to Claude builders (<why>)`
+with no `grants` lines, or `Device proof: off (no device preparation configured)`
+when nothing is configured. The section is read with the
 rest of the workflow on every builder launch, so an edit applies on the next
 turn.
 
 **Linux.** Claude Code's settings documentation describes `allowLocalBinding`
 and `allowMachLookup` as macOS-only, and there is no iOS Simulator on Linux.
-On a non-macOS host, `harbor doctor` adds `not effective on this host: ...`,
-and `harbor start` prints the same warning once. Harbor has not been tested
+With `sandbox = true` on a non-macOS host, `harbor doctor` adds
+`not effective on this host: ...`, and `harbor start` prints the same warning
+once. With the sandbox off neither warns, since no sandbox rule is added. Harbor has not been tested
 with this option on Linux.
 
 **Codex builders.** `device_proof` does not change a Codex builder. Harbor
@@ -831,8 +911,8 @@ and `harbor start` warns once.
 
 **Proof scope.** Verified on an Apple silicon Mac with Claude Code 2.1.332 and
 Codex CLI 0.170.0. Live haiku builder sessions used Harbor's exact builder
-argv. `codex sandbox` used an equivalent permission profile. A sandboxed
-builder ran `adb -s emulator-5554 exec-out screencap -p` (a 1080 x 2400 PNG)
+argv at the time (`dontAsk`, sandbox on). `codex sandbox` used an equivalent
+permission profile. A sandboxed builder ran `adb -s emulator-5554 exec-out screencap -p` (a 1080 x 2400 PNG)
 and `simctl io booted screenshot` (1206 x 2622). It also ran Playwright
 (`playwright-core` 1.58, headless Chromium 145) with `--single-process` against a
 page on 127.0.0.1, at 1440 x 900 and 390 x 844. Harbor's device check reused
@@ -1030,12 +1110,17 @@ Retained runs continue: the first turn after migration records a
 Managed delivery prompts include a shell-quoted invocation that pins the
 resolved project registry, the operational ledger, the Python interpreter and
 the Harbor import path. Workflow commands and child agents use that invocation
-with the supplied project and ticket. The native sandbox includes the ledger
-directory for operational receipts; the registry remains read-only.
+with the supplied project and ticket. With `[builder] sandbox = true` (and for
+Codex builders), the native sandbox includes the ledger directory for
+operational receipts and the registry remains read-only. A default Claude
+builder (sandbox off) can write both, like any other file the operator account
+can write; see [Trust model](#trust-model).
 
 **Claude tool approvals.** Harbor pre-approves worktree file edits, reading the
 workflow package, and the exact runtime and GitHub helper invocations. Bash runs
-inside the OS sandbox when enabled. `harbor doctor` rejects paths that cannot be
+inside the OS sandbox only with `sandbox = true`; by default it runs
+unsandboxed, and under `auto` the classifier decides calls these rules do not
+pre-approve. `harbor doctor` rejects paths that cannot be
 expressed in these rules, such as paths containing wildcards or line breaks.
 Codex builders need neither: their
 `workspace-write` sandbox reads anywhere and has no per-command approval.
