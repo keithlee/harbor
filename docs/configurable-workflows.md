@@ -164,6 +164,80 @@ state, PR identity, mergeability and CI (plus feedback when set to `required`).
 Review, risk and proof are the skill's job. Harbor does not gate on its own
 receipts for them, and a human still merges by default.
 
+### Owner merge approval (`lgtm`)
+
+A GitHub repository owner can approve one PR head by commenting `lgtm` or
+`lgtm merge` on the PR conversation. This works in every merge mode, including
+the default `merge_mode = "human"`. Nothing needs to be configured.
+
+The comment counts as an approval only when all of these hold. Harbor checks
+them from GitHub facts it fetched itself, never from the worktree or the PR
+body:
+
+- its author is the repository `OWNER` (author association) and not a bot;
+- it is an issue comment on the PR conversation, not a review or inline comment;
+- its visible text is exactly `lgtm` or `lgtm merge`, with an optional `,`
+  between them and an optional final `.` or `!`. HTML comments
+  (`<!-- ... -->`) are removed first, because GitHub does not show them and
+  Linear's GitHub sync appends `<!-- linear:isThreadRoot -->`. A quote
+  (`> lgtm`), extra words (`lgtm but wait`) or `not lgtm` is not an approval;
+- it was posted after Harbor had observed the PR at its current head. Harbor
+  records this in the comment's `github_pr_events` receipt when it first sees
+  the comment;
+- it was posted (or last edited) while **no builder run of the ticket was
+  active**: before the run's first start, or more than 60 seconds after it
+  last finished. The builder posts through the operator's own `gh` login,
+  which on a personal repository is the repository owner, so GitHub cannot
+  tell its `lgtm` from yours; only timing can. Harbor reads this from its run
+  ledger (`runs.status`, `started_at`, `finished_at`) when it records the
+  comment, and fails closed when the timing is unknown. A `lgtm` posted while
+  a run is active still reaches the builder as a merge request, but never
+  counts as an approval. Comment again once the builder has stopped;
+- at check time the PR is still open at that head, the same comment version
+  from the same author is still on GitHub, the run ledger still shows no run
+  that could have posted it, and the ticket is neither held nor blocked.
+  Resuming the run that the approval wakes does not void it; a run Harbor had
+  not seen when it recorded the approval, and that started before then, does.
+
+A ticket in a paused or terminal state, including **Human Review**, Paused,
+Backlog and the states listed under `[states] paused` and `terminal`, counts as held for
+`pre_merge`. An approval cannot pass while the ticket is in one of those
+states. Move it to an active state such as In Review first.
+
+For that head, `harbor workflow check PROJECT --ticket ID --event pre_merge`
+waives exactly two gates:
+
+- `human merge required` (`merge_mode = "human"`);
+- `risk is not eligible for automatic merge`. This covers any effective risk
+  outside `auto_merge_risks`, including a **missing or stale** rating: no
+  `## Risk Analysis` tier or reviewer rating for the current head. The owner's
+  `lgtm` stands in for the risk gate entirely.
+
+It waives nothing else. Fresh evidence, hold state, PR identity, mergeability,
+CI (when `ci = "required"`), and unreplied feedback (when
+`feedback = "required"`) still gate. The `.harbor/` refusal (see
+[Device and browser proof](#device-and-browser-proof-builder)) is never waived. When the readiness hook is off
+or replaced, `harbor workflow check` still runs these gates itself before
+lifting human merge mode. The check output names the approval under
+`owner_approval` (comment id, URL, author and head). The readiness result's
+reason and evidence name the waived gates. A new push, an edited or deleted
+comment, a hold or a closed PR invalidates the approval; the owner must approve
+the new head.
+
+**What this does not cover.** The timing check stops a builder from approving
+its own PR by commenting `lgtm` during its run. It does not stop a builder
+that:
+
+- edits Harbor's SQLite ledger (the `runs` rows or the recorded receipt). With
+  the default Claude builder (sandbox off, operator account) the builder can
+  write that file;
+- arranges for a comment to land while no run is active, for example with a
+  delayed background `gh pr comment`.
+
+Harbor has no setting today that closes these two gaps. If you need an
+approval the builder cannot forge, keep `merge_mode = "human"` and merge
+yourself instead of commenting `lgtm`.
+
 `pipeline.md` keeps `unblock_attempts` and `decision_authors`. Decision mode
 and crash-retry delays come from `workflow.toml`.
 
