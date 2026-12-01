@@ -58,8 +58,8 @@ stopped by a usage limit restarts in a fresh session in the same worktree, and
 First Mate retries on the fallback provider. See
 [Provider fallback on usage limits](docs/configurable-workflows.md#provider-fallback-on-usage-limits-quota_fallback).
 
-On an attached open PR, a GitHub repository owner's `lgtm merge` comment
-authorizes the delivery workflow to merge the head Harbor observed before the
+On an attached open PR, a GitHub repository owner's `lgtm` or `lgtm merge`
+comment (the whole comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
 comment. The workflow checks the remaining merge gates and updates Linear.
 Harbor verifies the merge before removing the retained worktree.
 
