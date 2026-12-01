@@ -260,6 +260,16 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+def _comment_stamp(comment: Mapping[str, Any]) -> datetime | None:
+    """When a comment was last written: its edit time, else its creation time."""
+
+    for name in ("updated_at", "updatedAt", "created_at", "createdAt"):
+        stamp = _parse_time(comment.get(name))
+        if stamp is not None:
+            return stamp
+    return None
+
+
 def _event_key(event_type: str, key: str) -> str:
     return f"{event_type}:{key}"
 
@@ -809,16 +819,115 @@ class PREventProcessor:
         row = self._state_row(key)
         return bool(row and row.get("risk_status") == "valid" and row.get("risk_head_sha") == _head(facts))
 
+    def _builder_runs(self, ticket: Any, run: Any | None) -> list[dict[str, Any]] | None:
+        """Every ledger run of *ticket* (plus the supplied *run*), or ``None`` when unknown."""
+
+        connection = _connection(self.db)
+        identifier = _ticket_id(ticket)
+        if connection is None or not identifier or not _table_exists(connection, "runs"):
+            return None
+        fields = ("id", "status", "started_at", "finished_at")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
+        if not set(fields) <= columns:
+            return None
+        runs = {
+            _text(row[0]): dict(zip(fields, row))
+            for row in connection.execute(
+                "SELECT id, status, started_at, finished_at FROM runs WHERE ticket=?", (identifier,)
+            )
+        }
+        if isinstance(run, Mapping):
+            # The supervisor's in-memory run can be fresher than its ledger row.
+            run_id = _text(_value(run, "id", "run_id", default=""))
+            merged = dict(runs.get(run_id, {"id": run_id}))
+            for field in fields[1:]:
+                value = _value(run, field, default=None)
+                if value is not None:
+                    merged[field] = value
+            runs[run_id] = merged
+        return list(runs.values())
+
+    @staticmethod
+    def _run_covers(run: Mapping[str, Any], stamp: datetime) -> bool:
+        """Whether *run* may have been active at *stamp*; unknown timing counts as active.
+
+        A run row spans every execution of that run: ``started_at`` keeps the
+        first start and a resume clears ``finished_at``.  So a comment is clear
+        of a run only when it predates the run's first start, or follows its
+        last finish by more than the echo skew while it is not running.
+        """
+
+        started = _parse_time(run.get("started_at"))
+        if started is not None and stamp < started - _BUILDER_ECHO_SKEW:
+            return False
+        finished = _parse_time(run.get("finished_at"))
+        if started is None or finished is None or _text(run.get("status")).casefold() == "running":
+            return True
+        return stamp <= finished + _BUILDER_ECHO_SKEW
+
+    def _approval_timing(self, ticket: Any, comment: Mapping[str, Any], run: Any | None) -> dict[str, Any] | None:
+        """Evidence that no builder run covered *comment*, or ``None`` (fail closed).
+
+        The builder posts through the operator's own ``gh`` login, which on a
+        personal repository is the repository OWNER, so authorship cannot
+        tell its ``lgtm`` from the owner's.  A comment counts as an approval
+        only when no run of the ticket can have been active when it was
+        posted or last edited.  The checked runs are kept so verification can
+        tell later activity from activity Harbor had not seen.
+        """
+
+        stamp = _comment_stamp(comment)
+        runs = self._builder_runs(ticket, run)
+        if stamp is None or runs is None or any(self._run_covers(item, stamp) for item in runs):
+            return None
+        return {"checked_at": _now(), "runs": runs}
+
+    def _approval_timing_holds(self, ticket: Any, comment: Mapping[str, Any], timing: Any) -> bool:
+        """Re-check a recorded approval's timing against the current run ledger.
+
+        A run Harbor checked when it recorded the approval may have run again
+        since; that later activity began after the comment existed, so it is
+        not the comment's author.  Any other run must have started after the
+        approval was recorded.  Unknown timing fails closed.
+        """
+
+        if not isinstance(timing, Mapping):
+            return False
+        stamp = _comment_stamp(comment)
+        checked = _parse_time(timing.get("checked_at"))
+        runs = self._builder_runs(ticket, None)
+        if stamp is None or checked is None or runs is None:
+            return False
+        known = {
+            _text(item.get("id")): item for item in timing.get("runs") or () if isinstance(item, Mapping)
+        }
+        for item in runs:
+            snapshot = known.get(_text(item.get("id")))
+            if snapshot is not None:
+                if snapshot.get("started_at") != item.get("started_at") or self._run_covers(snapshot, stamp):
+                    return False
+                continue
+            started = _parse_time(item.get("started_at"))
+            if started is None or started <= checked:
+                return False
+        return True
+
     def verified_owner_approval(self, ticket: Any, facts: Mapping[str, Any]) -> dict[str, Any] | None:
         """The owner's merge approval for the PR's current head, or ``None``.
 
         An approval counts only when Harbor recorded it as one when it first
         observed the comment (``_owner_merge_approval``: an OWNER's ``lgtm``
         issue comment, not a bot, posted after Harbor had observed this same
-        head), and the freshly fetched GitHub *facts* still show that exact
-        comment version from the same author, at the same head, on an open PR
-        whose ticket is neither held nor blocked.  Nothing a builder writes on
-        GitHub can satisfy this: only the repository owner's comment can.
+        head, and ``_approval_timing``: posted while no builder run of the
+        ticket was active), its timing still holds against the run ledger,
+        and the freshly fetched GitHub *facts* still show that exact comment
+        version from the same author, at the same head, on an open PR whose
+        ticket is neither held nor blocked.
+
+        The builder posts as the same GitHub login as the owner, so this rests
+        on timing, not identity.  It does not cover a builder that edits
+        Harbor's ledger, or that arranges for a comment to land while no run
+        is active (for example a delayed background ``gh`` call).
         """
 
         head = _head(facts)
@@ -850,6 +959,7 @@ class PREventProcessor:
                 or comment.get("is_bot") or not comment.get("author")
                 or comment.get("author") != source.get("author")
                 or not _is_owner_approval_command(comment)
+                or not self._approval_timing_holds(ticket, comment, payload.get("approval_timing"))
             ):
                 continue
             return {
@@ -1053,6 +1163,10 @@ class PREventProcessor:
                 continue
             version = comment_version_key(source)
             merge_approval = _owner_merge_approval(ticket, facts, source, previous)
+            # The builder posts as the owner, so only timing can tell its
+            # `lgtm` from the owner's: no builder run may cover the comment.
+            approval_timing = self._approval_timing(ticket, source, run) if merge_approval else None
+            merge_approval = approval_timing is not None
             echo = self._is_builder_echo(source, self._latest_run(ticket, run), previous)
             key = f"{state_key}:{version}"
             event = PREvent(
@@ -1072,6 +1186,7 @@ class PREventProcessor:
                     "reply_marker": comment_reply_marker(version),
                     "surface": surface,
                     "merge_approval": merge_approval,
+                    **({"approval_timing": approval_timing} if approval_timing else {}),
                     **({"suppressed": "builder_echo"} if echo else {}),
                 },
                 build_comment_instruction(ticket, facts, source, run=run, merge_approval=merge_approval),
@@ -1373,9 +1488,10 @@ class PREventProcessor:
 
         Fail-open on every missing fact (no earlier poll, no run, unparseable
         times) so genuine feedback is never dropped on a guess.  Comments from
-        anyone else, and any merge request (``lgtm`` or ``lgtm merge``), are never echoes:
-        whether a merge request is an approval depends on the head, hold and
-        PR state, which can change after this comment was classified.
+        anyone else, and any merge request (``lgtm`` or ``lgtm merge``), are never
+        suppressed as echoes, so a merge request still reaches the builder.  That
+        is delivery only: a merge request posted while a run may be active is
+        never an approval (``_approval_timing`` fails it closed).
         """
 
         if _is_merge_request(comment):

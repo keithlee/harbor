@@ -123,6 +123,7 @@ LINEAR_MARKER = "\n\n<!-- linear:isThreadRoot -->"
     ("case", "ready"),
     [
         ("owner-after-observed-head", True),
+        ("builder-lgtm-during-run", False),
         ("non-owner", False),
         ("before-observed-head", False),
         ("head-changed", False),
@@ -184,25 +185,40 @@ def test_owner_lgtm_lifts_human_merge_and_risk_tier_only(tmp_path, monkeypatch, 
     try:
         apply_phase3_migration(db)
         db.replace_tickets("A", [{"identifier": "A-1", "state": "In Review", "owned": True, "hold": False}])
+        # The builder opened the PR and parked for a human at 09:30.
         with db.connection:
             db.connection.execute(
-                "INSERT INTO runs (id, ticket, worktree, status) VALUES (?, ?, ?, ?)",
-                ("run", "A-1", str(tmp_path), "running"),
+                "INSERT INTO runs (id, ticket, worktree, status, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("run", "A-1", str(tmp_path), "parked", "2026-09-02T09:00:00+00:00", "2026-09-02T09:30:00+00:00"),
             )
-        # Harbor observes the head first; the owner comments on it afterwards.
+
+        def resume():
+            # Harbor resumes the same run; the row keeps its first start.
+            with db.connection:
+                db.connection.execute("UPDATE runs SET status='running', finished_at=NULL WHERE id='run'")
+
+        # Harbor observes the head first; the comment comes afterwards.
         assert asyncio.run(execute(args, cfg, db)) == 1
         assert json.loads(capsys.readouterr().out)["owner_approval"] is None
         with db.connection:
             db.connection.execute("UPDATE github_pr_states SET observed_at='2026-09-02T10:00:00+00:00'")
+        if case == "builder-lgtm-during-run":
+            # The builder posts `lgtm` through the operator's OWNER login during
+            # its run, then runs the pre_merge check itself.
+            resume()
         pr["comments"] = [{
             "id": "approval-1", "body": "lgtm" + LINEAR_MARKER,
             "author": {"login": "sample-owner", "__typename": "User"},
             "authorAssociation": "COLLABORATOR" if case == "non-owner" else "OWNER",
             "createdAt": "2026-09-02T09:59:00Z" if case == "before-observed-head" else "2026-09-02T10:01:00Z",
         }]
-        if case == "head-changed":
+        if case != "builder-lgtm-during-run":
+            # Harbor's poll records the comment while no run is active, then
+            # resumes the builder, which runs the check.
             asyncio.run(execute(args, cfg, db))
-            assert json.loads(capsys.readouterr().out)["owner_approval"]["head_sha"] == OWNER_HEAD
+            capsys.readouterr()
+            resume()
+        if case == "head-changed":
             pr["head"] = "b" * 40
         exit_code = asyncio.run(execute(args, cfg, db))
     finally:
@@ -219,7 +235,7 @@ def test_owner_lgtm_lifts_human_merge_and_risk_tier_only(tmp_path, monkeypatch, 
         assert readiness["status"] == "pass"
         assert f"owner approval comment approval-1 by sample-owner at head {OWNER_HEAD}" in readiness["reason"]
         assert "human merge required" in readiness["reason"] and "risk is not eligible" in readiness["reason"]
-    elif case in {"non-owner", "before-observed-head", "head-changed"}:
+    elif case in {"builder-lgtm-during-run", "non-owner", "before-observed-head", "head-changed"}:
         assert output["owner_approval"] is None
         assert "human merge required" in reasons
     else:

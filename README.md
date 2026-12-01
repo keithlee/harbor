@@ -62,15 +62,22 @@ On an attached open PR, a GitHub repository owner's `lgtm` or `lgtm merge`
 comment (the whole visible comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
 comment. HTML comments such as the `<!-- linear:isThreadRoot -->` marker that
 Linear's GitHub sync appends are ignored; any other text, including a quote,
-makes it an ordinary comment. The approval applies only while that head is
-unchanged, the PR is open and the ticket is not held or blocked.
+makes it an ordinary comment. The builder posts through your own `gh` login,
+so the comment counts only if it was posted while no builder run of the ticket
+was active; a `lgtm` during a run reaches the builder as a request but is not
+an approval. The approval applies only while that head is unchanged, the PR is
+open and the ticket is not held or blocked (a Human Review state counts as held).
 For that head, `harbor workflow check --event pre_merge` waives exactly two
-gates: `merge_mode = "human"` and a risk tier outside `auto_merge_risks`. It
+gates: `merge_mode = "human"` and a risk tier outside `auto_merge_risks`,
+including a missing or stale rating. It
 still requires fresh evidence, no hold, a mergeable PR, green CI (and replied
 feedback when `[evidence] feedback = "required"`), and it never merges a PR that
 changes `.harbor/`. The check reports the comment and head it used under
 `owner_approval`. The workflow then merges and updates Linear.
-Harbor verifies the merge before removing the retained worktree.
+Harbor verifies the merge before removing the retained worktree. The timing
+check does not stop a builder that edits Harbor's ledger or times a comment to
+land between runs; see
+[Owner merge approval](docs/configurable-workflows.md#owner-merge-approval-lgtm).
 
 ## Manual multi-project setup
 

@@ -956,6 +956,7 @@ def test_owner_merge_comment_is_bound_to_previously_observed_head(
     tmp_path, association, body, head_changed, approved
 ):
     db = HarborDB(tmp_path / "harbor.sqlite")
+    apply_phase3_migration(db)  # an empty run ledger: no builder run covers the comment
     processor = PREventProcessor(db, project="demo")
     ticket = linked_ticket(run_id="builder-7")
     facts = {**pr(head="a" * 40), "state": "OPEN", "comments": []}
@@ -981,6 +982,7 @@ def test_owner_merge_comment_is_bound_to_previously_observed_head(
 
 def test_pending_merge_approval_is_not_delivered_after_head_changes(tmp_path):
     db = HarborDB(tmp_path / "harbor.sqlite")
+    apply_phase3_migration(db)
     calls = []
 
     async def builder(event):
@@ -1025,6 +1027,7 @@ def test_html_comments_do_not_hide_an_owner_merge_command(tmp_path, body, merge_
 
     assert _is_merge_request({"body": body}) is merge_request
     db = HarborDB(tmp_path / "harbor.sqlite")
+    apply_phase3_migration(db)
     processor = PREventProcessor(db, project="demo")
     ticket = linked_ticket(run_id="builder-7")
     facts = {**pr(head="a" * 40), "state": "OPEN", "comments": []}
@@ -1041,8 +1044,23 @@ def test_html_comments_do_not_hide_an_owner_merge_command(tmp_path, body, merge_
     db.close()
 
 
-def _approved(tmp_path, *, association="OWNER", created_at="2026-09-02T10:01:00Z"):
+def _set_run(db, status, started_at="2026-09-02T09:00:00+00:00", finished_at=None, run_id="builder-7"):
+    if not db.connection.execute("SELECT 1 FROM tickets WHERE identifier='DEMO-7'").fetchone():
+        db.replace_tickets("demo", [{"identifier": "DEMO-7", "state": "In Review", "owned": True, "hold": False}])
+    db.connection.execute(
+        "INSERT INTO runs (id, ticket, status, started_at, finished_at) VALUES (?, 'DEMO-7', ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET status=excluded.status, finished_at=excluded.finished_at",
+        (run_id, status, started_at, finished_at),
+    )
+    db.connection.commit()
+
+
+def _approved(tmp_path, *, association="OWNER", created_at="2026-09-02T10:01:00Z", run=None, ledger=True):
     db = HarborDB(tmp_path / "harbor.sqlite")
+    if ledger:
+        apply_phase3_migration(db)
+    if run is not None:
+        _set_run(db, *run)
     processor = PREventProcessor(db, project="demo")
     ticket = linked_ticket(run_id="builder-7")
     facts = {**pr(head="a" * 40), "state": "OPEN", "comments": []}
@@ -1053,12 +1071,13 @@ def _approved(tmp_path, *, association="OWNER", created_at="2026-09-02T10:01:00Z
         "id": "approval", "body": "lgtm" + LINEAR_MARKER, "surface": "issue", "author": "owner",
         "author_association": association, "created_at": created_at, "url": PR_URL + "#issuecomment-1",
     }]
-    processor.observe(ticket, facts)
-    return db, processor, ticket, facts
+    observed = processor.observe(ticket, facts)
+    comment = next(e for e in observed if e["event_type"] == NEW_COMMENT_VERSION)
+    return db, processor, ticket, facts, comment
 
 
 def test_verified_owner_approval_binds_to_current_head_and_comment(tmp_path):
-    db, processor, ticket, facts = _approved(tmp_path)
+    db, processor, ticket, facts, _ = _approved(tmp_path)
     # A later poll moves observed_at past the comment; the recorded approval stays valid.
     processor.observe(ticket, facts)
     approval = processor.verified_owner_approval(ticket, facts)
@@ -1081,7 +1100,88 @@ def test_verified_owner_approval_binds_to_current_head_and_comment(tmp_path):
     ids=["non-owner", "before-observed-head"],
 )
 def test_unverified_owner_approval_is_not_returned(tmp_path, association, created_at):
-    db, processor, ticket, facts = _approved(tmp_path, association=association, created_at=created_at)
+    db, processor, ticket, facts, _ = _approved(tmp_path, association=association, created_at=created_at)
+    assert processor.verified_owner_approval(ticket, facts) is None
+    db.close()
+
+
+# The builder posts through the operator's gh login, which on a personal
+# repository is the OWNER, so only timing can tell its `lgtm` from the owner's.
+@pytest.mark.parametrize(
+    ("run", "created_at", "approved"),
+    [
+        (("running",), "2026-09-02T10:01:00Z", False),
+        (("running", None), "2026-09-02T10:01:00Z", False),
+        (("completed", "2026-09-02T09:00:00+00:00", "2026-09-02T10:00:30+00:00"), "2026-09-02T10:01:00Z", False),
+        (("completed", "2026-09-02T09:00:00+00:00", None), "2026-09-02T10:01:00Z", False),
+        (("completed", "2026-09-02T09:00:00+00:00", "2026-09-02T09:30:00+00:00"), "2026-09-02T10:01:00Z", True),
+        (("running", "2026-09-02T10:30:00+00:00"), "2026-09-02T10:01:00Z", True),
+    ],
+    ids=["builder-running", "running-start-unknown", "within-echo-skew-after-finish", "finish-unknown",
+         "after-run-finished", "before-run-started"],
+)
+def test_owner_lgtm_counts_only_when_no_builder_run_covers_it(tmp_path, run, created_at, approved):
+    db, processor, ticket, facts, comment = _approved(tmp_path, run=run, created_at=created_at)
+    assert comment["payload"]["merge_approval"] is approved
+    assert "suppressed" not in comment["payload"], "a merge request still reaches the builder"
+    assert (processor.verified_owner_approval(ticket, facts) is not None) is approved
+    db.close()
+
+
+def test_builder_lgtm_with_the_supplied_running_run_is_not_approval(tmp_path):
+    # The reviewer's repro: the supervisor passes its live run; the ledger has no row yet.
+    db = HarborDB(tmp_path / "harbor.sqlite")
+    apply_phase3_migration(db)
+    processor = PREventProcessor(db, project="demo")
+    ticket = linked_ticket(run_id="builder-7")
+    run = {"id": "builder-7", "status": "running", "ticket": ticket["identifier"]}
+    facts = {**pr(head="a" * 40), "state": "OPEN", "comments": []}
+    processor.observe(ticket, facts, run=run)
+    db.connection.execute("UPDATE github_pr_states SET observed_at='2026-09-02T10:00:00+00:00'")
+    db.connection.commit()
+    facts["comments"] = [{"id": "c1", "body": "lgtm", "surface": "issue", "author": "operator",
+                          "author_association": "OWNER", "created_at": "2026-09-02T10:01:00Z"}]
+    events = [e for e in processor.observe(ticket, facts, run=run) if e["event_type"] == NEW_COMMENT_VERSION]
+    assert events and events[0]["payload"]["merge_approval"] is False
+    assert "explicitly approved merging" not in events[0]["instruction"]
+    assert processor.verified_owner_approval(ticket, facts) is None
+    db.close()
+
+
+def test_unknown_run_timing_fails_closed(tmp_path):
+    db, processor, ticket, facts, comment = _approved(tmp_path, ledger=False)
+    assert comment["payload"]["merge_approval"] is False
+    assert processor.verified_owner_approval(ticket, facts) is None
+    db.close()
+
+
+def test_approval_survives_the_run_it_wakes_but_not_unseen_runs(tmp_path):
+    finished = ("completed", "2026-09-02T09:00:00+00:00", "2026-09-02T09:30:00+00:00")
+    db, processor, ticket, facts, comment = _approved(tmp_path, run=finished)
+    assert comment["payload"]["merge_approval"] is True
+    # Harbor resumes the same run to act on the approval: the row keeps its
+    # first start and clears finished_at. The approval still holds.
+    _set_run(db, "running")
+    assert processor.verified_owner_approval(ticket, facts) is not None
+    _set_run(db, "completed", finished_at="2026-12-01T00:00:00+00:00")
+    assert processor.verified_owner_approval(ticket, facts) is not None
+    # A run Harbor had not seen when it recorded the approval, and that
+    # started before then, may have posted it: fail closed.
+    _set_run(db, "completed", "2026-09-02T09:59:00+00:00", "2026-09-02T10:02:00+00:00", run_id="other-run")
+    assert processor.verified_owner_approval(ticket, facts) is None
+    db.close()
+
+
+def test_receipt_without_timing_evidence_is_not_an_approval(tmp_path):
+    # Receipts recorded before the run-timing check carry merge_approval without evidence.
+    db, processor, ticket, facts, comment = _approved(tmp_path)
+    payload = {**comment["payload"]}
+    payload.pop("approval_timing")
+    db.connection.execute(
+        "UPDATE github_pr_events SET payload_json=? WHERE event_key=?",
+        (json.dumps({**comment, "payload": payload}), comment["event_key"]),
+    )
+    db.connection.commit()
     assert processor.verified_owner_approval(ticket, facts) is None
     db.close()
 
@@ -1205,8 +1305,11 @@ def test_other_reviewers_still_re_engage_the_builder_during_its_run(tmp_path) ->
     db.close()
 
 
-def test_owner_merge_approval_is_never_treated_as_a_builder_echo(tmp_path) -> None:
+def test_merge_request_during_a_run_reaches_the_builder_but_is_not_approval(tmp_path) -> None:
+    # The builder posts as the owner, so an `lgtm merge` while a run is active
+    # may be its own. It is still offered as a merge request, never as approval.
     db, processor, ticket, facts, calls = _echo_fixture(tmp_path)
+    apply_phase3_migration(db)
     facts = {**facts, "headRefOid": "a" * 40}
     processor.observe(ticket, facts)
     db.connection.execute("UPDATE github_pr_states SET observed_at='2026-09-02T10:00:00+00:00'")
@@ -1215,7 +1318,10 @@ def test_owner_merge_approval_is_never_treated_as_a_builder_echo(tmp_path) -> No
 
     observed = processor.observe(ticket, facts, run={"id": "run-7", "status": "running"})
     comment = [item for item in observed if item["event_type"] == NEW_COMMENT_VERSION]
-    assert len(comment) == 1 and comment[0]["payload"]["merge_approval"] is True
+    assert len(comment) == 1 and comment[0]["payload"]["merge_approval"] is False
+    assert "suppressed" not in comment[0]["payload"]
+    assert "Treat this as a merge request" in comment[0]["instruction"]
+    assert processor.verified_owner_approval(ticket, facts) is None
     db.close()
 
 
