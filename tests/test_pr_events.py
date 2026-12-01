@@ -1003,6 +1003,89 @@ def test_pending_merge_approval_is_not_delivered_after_head_changes(tmp_path):
     db.close()
 
 
+# Linear's GitHub sync appends an HTML comment to issue comments it mirrors.
+LINEAR_MARKER = "\n\n<!-- linear:isThreadRoot -->"
+
+
+@pytest.mark.parametrize(
+    ("body", "merge_request", "approved"),
+    [
+        ("lgtm" + LINEAR_MARKER, True, True),
+        ("lgtm merge" + LINEAR_MARKER, True, True),
+        ("<!-- x -->lgtm<!-- y -->", True, True),
+        ("merge" + LINEAR_MARKER, True, False),
+        ("> lgtm merge" + LINEAR_MARKER, False, False),
+        ("lgtm but wait" + LINEAR_MARKER, False, False),
+        ("not lgtm" + LINEAR_MARKER, False, False),
+        ("lgtm <!-- unterminated", False, False),
+    ],
+)
+def test_html_comments_do_not_hide_an_owner_merge_command(tmp_path, body, merge_request, approved):
+    from harbor.pr_events import _is_merge_request
+
+    assert _is_merge_request({"body": body}) is merge_request
+    db = HarborDB(tmp_path / "harbor.sqlite")
+    processor = PREventProcessor(db, project="demo")
+    ticket = linked_ticket(run_id="builder-7")
+    facts = {**pr(head="a" * 40), "state": "OPEN", "comments": []}
+    processor.observe(ticket, facts)
+    db.connection.execute("UPDATE github_pr_states SET observed_at='2026-09-02T10:00:00+00:00'")
+    db.connection.commit()
+    facts["comments"] = [{
+        "id": "approval", "body": body, "surface": "issue", "author": "owner",
+        "author_association": "OWNER", "created_at": "2026-09-02T10:01:00Z",
+    }]
+    comment = next(e for e in processor.observe(ticket, facts) if e["event_type"] == NEW_COMMENT_VERSION)
+    assert comment["payload"]["merge_approval"] is approved
+    assert ("Treat this as a merge request" in comment["instruction"]) is merge_request
+    db.close()
+
+
+def _approved(tmp_path, *, association="OWNER", created_at="2026-09-02T10:01:00Z"):
+    db = HarborDB(tmp_path / "harbor.sqlite")
+    processor = PREventProcessor(db, project="demo")
+    ticket = linked_ticket(run_id="builder-7")
+    facts = {**pr(head="a" * 40), "state": "OPEN", "comments": []}
+    processor.observe(ticket, facts)
+    db.connection.execute("UPDATE github_pr_states SET observed_at='2026-09-02T10:00:00+00:00'")
+    db.connection.commit()
+    facts["comments"] = [{
+        "id": "approval", "body": "lgtm" + LINEAR_MARKER, "surface": "issue", "author": "owner",
+        "author_association": association, "created_at": created_at, "url": PR_URL + "#issuecomment-1",
+    }]
+    processor.observe(ticket, facts)
+    return db, processor, ticket, facts
+
+
+def test_verified_owner_approval_binds_to_current_head_and_comment(tmp_path):
+    db, processor, ticket, facts = _approved(tmp_path)
+    # A later poll moves observed_at past the comment; the recorded approval stays valid.
+    processor.observe(ticket, facts)
+    approval = processor.verified_owner_approval(ticket, facts)
+    assert approval is not None
+    assert approval["comment_id"] == "approval" and approval["author"] == "owner"
+    assert approval["head_sha"] == "a" * 40 and approval["comment_url"] == PR_URL + "#issuecomment-1"
+    assert processor.verified_owner_approval({**ticket, "hold": True}, facts) is None
+    assert processor.verified_owner_approval({**ticket, "blocked_by": ["DEMO-1"]}, facts) is None
+    assert processor.verified_owner_approval(ticket, {**facts, "state": "MERGED"}) is None
+    assert processor.verified_owner_approval(ticket, {**facts, "headRefOid": "b" * 40}) is None
+    edited = [{**facts["comments"][0], "body": "lgtm but wait", "updated_at": "2026-09-02T10:05:00Z"}]
+    assert processor.verified_owner_approval(ticket, {**facts, "comments": edited}) is None
+    assert processor.verified_owner_approval(ticket, {**facts, "comments": []}) is None
+    db.close()
+
+
+@pytest.mark.parametrize(
+    ("association", "created_at"),
+    [("COLLABORATOR", "2026-09-02T10:01:00Z"), ("OWNER", "2026-09-02T09:59:00Z")],
+    ids=["non-owner", "before-observed-head"],
+)
+def test_unverified_owner_approval_is_not_returned(tmp_path, association, created_at):
+    db, processor, ticket, facts = _approved(tmp_path, association=association, created_at=created_at)
+    assert processor.verified_owner_approval(ticket, facts) is None
+    db.close()
+
+
 # --- Builder echo guard -------------------------------------------------
 #
 # Harbor's builder posts PR comments through the operator's own ``gh`` login,

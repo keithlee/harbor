@@ -427,9 +427,30 @@ def build_comment_instruction(
     return prefix + _bounded(body, body_budget) + footer
 
 
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+
+
+def _command_text(comment: Mapping[str, Any]) -> str:
+    """The visible text of a comment: its body without HTML comments.
+
+    GitHub does not render ``<!-- ... -->``, and sync tools append them to
+    comments (Linear's GitHub sync adds ``<!-- linear:isThreadRoot -->``), so
+    they are not part of what the author wrote.  Everything visible still has
+    to match the command grammar exactly.
+    """
+
+    return _HTML_COMMENT.sub("", _text(_value(comment, "body", "text", default=""))).strip()
+
+
 def _is_merge_request(comment: Mapping[str, Any]) -> bool:
-    body = _text(_value(comment, "body", "text", default="")).strip()
+    body = _command_text(comment)
     return re.fullmatch(r"lgtm[.!]?|(?:lgtm,?\s+)?merge[.!]?", body, re.I) is not None
+
+
+def _is_owner_approval_command(comment: Mapping[str, Any]) -> bool:
+    """A merge request that is also an approval: it starts with ``lgtm``."""
+
+    return _is_merge_request(comment) and _command_text(comment).casefold().startswith("lgtm")
 
 
 def _owner_merge_approval(ticket: Any, facts: Mapping[str, Any], comment: Mapping[str, Any],
@@ -442,7 +463,7 @@ def _owner_merge_approval(ticket: Any, facts: Mapping[str, Any], comment: Mappin
         or _value(ticket, "hold") is True or _value(ticket, "blocked_by")
         or comment.get("surface") != "issue" or comment.get("author_association") != "OWNER"
         or not comment.get("author") or comment.get("is_bot")
-        or not _is_merge_request(comment) or not _text(comment.get("body")).strip().casefold().startswith("lgtm")
+        or not _is_owner_approval_command(comment)
     ):
         return False
     try:
@@ -787,6 +808,60 @@ class PREventProcessor:
         key = pr_key(ticket, facts)
         row = self._state_row(key)
         return bool(row and row.get("risk_status") == "valid" and row.get("risk_head_sha") == _head(facts))
+
+    def verified_owner_approval(self, ticket: Any, facts: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The owner's merge approval for the PR's current head, or ``None``.
+
+        An approval counts only when Harbor recorded it as one when it first
+        observed the comment (``_owner_merge_approval``: an OWNER's ``lgtm``
+        issue comment, not a bot, posted after Harbor had observed this same
+        head), and the freshly fetched GitHub *facts* still show that exact
+        comment version from the same author, at the same head, on an open PR
+        whose ticket is neither held nor blocked.  Nothing a builder writes on
+        GitHub can satisfy this: only the repository owner's comment can.
+        """
+
+        head = _head(facts)
+        if (
+            _value(facts, "state") != "OPEN" or not head or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or _value(ticket, "hold") is True or _value(ticket, "blocked_by")
+        ):
+            return None
+        live = {
+            _text(_value(comment, "id", "comment_id", "database_id")): comment
+            for comment in _surface_comments(facts)
+        }
+        recorded = self.events(project=self.project, ticket=_ticket_id(ticket), pr_url=_pr_url(facts))
+        for item in reversed(recorded):
+            payload = item.get("payload") or {}
+            if (
+                _text(item.get("event_type") or item.get("type")) != NEW_COMMENT_VERSION
+                or payload.get("merge_approval") is not True
+                or payload.get("head_sha") != head
+            ):
+                continue
+            source = payload.get("comment") or {}
+            comment_id = _text(_value(source, "id", "comment_id", "database_id"))
+            comment = live.get(comment_id)
+            if (
+                not comment_id or comment is None
+                or comment_version_key(comment) != payload.get("comment_version")
+                or comment.get("surface") != "issue" or comment.get("author_association") != "OWNER"
+                or comment.get("is_bot") or not comment.get("author")
+                or comment.get("author") != source.get("author")
+                or not _is_owner_approval_command(comment)
+            ):
+                continue
+            return {
+                "comment_id": comment_id,
+                "comment_version": payload.get("comment_version"),
+                "comment_url": comment.get("url"),
+                "author": comment.get("author"),
+                "head_sha": head,
+                "pr_url": _pr_url(facts),
+                "approved_at": comment.get("updated_at") or comment.get("created_at"),
+            }
+        return None
 
     def _insert_event(self, event: PREvent, *, closed: bool = False) -> bool:
         """Record one event receipt; ``closed`` inserts it already offered and replied.
