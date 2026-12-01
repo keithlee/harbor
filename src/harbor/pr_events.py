@@ -429,7 +429,7 @@ def build_comment_instruction(
 
 def _is_merge_request(comment: Mapping[str, Any]) -> bool:
     body = _text(_value(comment, "body", "text", default="")).strip()
-    return re.fullmatch(r"(?:lgtm,?\s+)?merge[.!]?", body, re.I) is not None
+    return re.fullmatch(r"lgtm[.!]?|(?:lgtm,?\s+)?merge[.!]?", body, re.I) is not None
 
 
 def _owner_merge_approval(ticket: Any, facts: Mapping[str, Any], comment: Mapping[str, Any],
@@ -1298,7 +1298,7 @@ class PREventProcessor:
 
         Fail-open on every missing fact (no earlier poll, no run, unparseable
         times) so genuine feedback is never dropped on a guess.  Comments from
-        anyone else, and any merge request (``lgtm merge``), are never echoes:
+        anyone else, and any merge request (``lgtm`` or ``lgtm merge``), are never echoes:
         whether a merge request is an approval depends on the head, hold and
         PR state, which can change after this comment was classified.
         """

@@ -947,6 +947,9 @@ def test_risk_result_is_invalidated_when_head_changes(tmp_path) -> None:
         ("COLLABORATOR", "lgtm merge", False, False),
         ("OWNER", "quoted copy: lgtm merge", False, False),
         ("OWNER", "lgtm merge", True, False),
+        ("OWNER", "lgtm", False, True),
+        ("COLLABORATOR", "lgtm", False, False),
+        ("OWNER", "lgtm", True, False),
     ],
 )
 def test_owner_merge_comment_is_bound_to_previously_observed_head(

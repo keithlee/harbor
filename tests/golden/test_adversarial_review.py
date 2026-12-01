@@ -372,6 +372,7 @@ def test_dashboard_chat_does_not_echo_provider_stderr() -> None:
         ("review-thread surface", TICKET, {}, owner_comment(surface="review_thread"), PREVIOUS),
         ("plain merge without lgtm", TICKET, {}, owner_comment("merge"), PREVIOUS),
         ("lgtm without merge", TICKET, {}, owner_comment("lgtm"), PREVIOUS),
+        ("lgtm with extra words", TICKET, {}, owner_comment("lgtm, thanks"), PREVIOUS),
         ("closed PR", TICKET, {"state": "CLOSED"}, owner_comment(), PREVIOUS),
         ("merged PR", TICKET, {"state": "MERGED"}, owner_comment(), PREVIOUS),
         ("short head", TICKET, {"headRefOid": "abc123"}, owner_comment(), {**PREVIOUS, "head_sha": "abc123"}),
@@ -390,7 +391,7 @@ def test_dashboard_chat_does_not_echo_provider_stderr() -> None:
     ],
 )
 def test_owner_merge_approval_matrix(label, ticket, fact_overrides, comment, previous) -> None:
-    expected = label in {"baseline approval", "edit after poll re-approves"}
+    expected = label in {"baseline approval", "edit after poll re-approves", "lgtm without merge"}
     assert _owner_merge_approval(ticket, {**facts(), **fact_overrides}, comment, previous) is expected, label
 
 
