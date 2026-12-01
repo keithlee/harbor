@@ -59,8 +59,17 @@ First Mate retries on the fallback provider. See
 [Provider fallback on usage limits](docs/configurable-workflows.md#provider-fallback-on-usage-limits-quota_fallback).
 
 On an attached open PR, a GitHub repository owner's `lgtm` or `lgtm merge`
-comment (the whole comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
-comment. The workflow checks the remaining merge gates and updates Linear.
+comment (the whole visible comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
+comment. HTML comments such as the `<!-- linear:isThreadRoot -->` marker that
+Linear's GitHub sync appends are ignored; any other text, including a quote,
+makes it an ordinary comment. The approval applies only while that head is
+unchanged, the PR is open and the ticket is not held or blocked.
+For that head, `harbor workflow check --event pre_merge` waives exactly two
+gates: `merge_mode = "human"` and a risk tier outside `auto_merge_risks`. It
+still requires fresh evidence, no hold, a mergeable PR, green CI (and replied
+feedback when `[evidence] feedback = "required"`), and it never merges a PR that
+changes `.harbor/`. The check reports the comment and head it used under
+`owner_approval`. The workflow then merges and updates Linear.
 Harbor verifies the merge before removing the retained worktree.
 
 ## Manual multi-project setup

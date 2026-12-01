@@ -113,3 +113,116 @@ def test_pre_merge_checks_fresh_linear_state(tmp_path, monkeypatch, capsys, stat
     assert output["results"][0]["reason"] == (
         "configured requirements satisfied" if ready else "ticket is held or hold state unknown"
     )
+
+
+OWNER_HEAD = "a" * 40
+LINEAR_MARKER = "\n\n<!-- linear:isThreadRoot -->"
+
+
+@pytest.mark.parametrize(
+    ("case", "ready"),
+    [
+        ("owner-after-observed-head", True),
+        ("non-owner", False),
+        ("before-observed-head", False),
+        ("head-changed", False),
+        ("ci-red", False),
+        ("builder-sandbox-change", False),
+        ("readiness-hook-off-ci-red", False),
+    ],
+)
+def test_owner_lgtm_lifts_human_merge_and_risk_tier_only(tmp_path, monkeypatch, capsys, case, ready):
+    """An owner's `lgtm` (with Linear's appended marker) merges a medium-risk PR under merge_mode human."""
+    pr_url = "https://github.com/example/repo/pull/1"
+    sandbox_change = case == "builder-sandbox-change"
+    monkeypatch.setattr("harbor.device_proof.builder_sandbox_change", lambda *args, **kwargs: sandbox_change)
+    pr = {"head": OWNER_HEAD, "comments": [], "ci": "FAILURE" if "ci-red" in case else "SUCCESS"}
+
+    class Linear:
+        def __init__(self, **kwargs):
+            pass
+
+        async def fetch_blocker_context(self, ticket):
+            return {
+                "identifier": ticket,
+                "project": {"slugId": "canonical"},
+                "description": "Risk: medium",
+                "state": {"name": "In Review", "type": "started"},
+                "attachments": {"nodes": [{"sourceType": "github", "url": pr_url}]},
+            }
+
+        async def close(self):
+            pass
+
+    class GitHub:
+        @classmethod
+        def from_profile(cls, profile, **kwargs):
+            return cls()
+
+        async def fetch_pull_requests(self, *args, **kwargs):
+            node = reviewed_pr(pr["head"], risk="medium")
+            node["comments"] = {"nodes": [*node["comments"]["nodes"], *pr["comments"]]}
+            return {"pr_1": {
+                **node, "number": 1, "headRefOid": pr["head"], "url": pr_url, "state": "OPEN",
+                "merged": False, "mergeable": "MERGEABLE",
+                "statusCheckRollup": {"contexts": {"nodes": [{"name": "tests", "conclusion": pr["ci"]}]}},
+            }}
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("harbor.clients.linear.LinearClient", Linear)
+    monkeypatch.setattr("harbor.clients.github.GitHubClient", GitHub)
+    extra = ADVISORY_FEEDBACK + ('[hooks.readiness]\nmode = "off"\n' if case.startswith("readiness-hook-off") else "")
+    workflow_path = config(tmp_path, "minimal", extra=extra)
+    cfg = SimpleNamespace(
+        name="A", linear_api_url="https://linear.invalid", linear_project_scope=("canonical",),
+        github_repository="example/repo", required_checks=("tests",), workflow_path=workflow_path,
+    )
+    args = build_parser().parse_args(["workflow", "check", "A", "--ticket", "A-1", "--event", "pre_merge"])
+    db = HarborDB(":memory:")
+    try:
+        apply_phase3_migration(db)
+        db.replace_tickets("A", [{"identifier": "A-1", "state": "In Review", "owned": True, "hold": False}])
+        with db.connection:
+            db.connection.execute(
+                "INSERT INTO runs (id, ticket, worktree, status) VALUES (?, ?, ?, ?)",
+                ("run", "A-1", str(tmp_path), "running"),
+            )
+        # Harbor observes the head first; the owner comments on it afterwards.
+        assert asyncio.run(execute(args, cfg, db)) == 1
+        assert json.loads(capsys.readouterr().out)["owner_approval"] is None
+        with db.connection:
+            db.connection.execute("UPDATE github_pr_states SET observed_at='2026-09-02T10:00:00+00:00'")
+        pr["comments"] = [{
+            "id": "approval-1", "body": "lgtm" + LINEAR_MARKER,
+            "author": {"login": "sample-owner", "__typename": "User"},
+            "authorAssociation": "COLLABORATOR" if case == "non-owner" else "OWNER",
+            "createdAt": "2026-09-02T09:59:00Z" if case == "before-observed-head" else "2026-09-02T10:01:00Z",
+        }]
+        if case == "head-changed":
+            asyncio.run(execute(args, cfg, db))
+            assert json.loads(capsys.readouterr().out)["owner_approval"]["head_sha"] == OWNER_HEAD
+            pr["head"] = "b" * 40
+        exit_code = asyncio.run(execute(args, cfg, db))
+    finally:
+        db.close()
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["ready"] is ready, output
+    assert exit_code == (0 if ready else 1)
+    reasons = " ".join(result["reason"] for result in output["results"])
+    if ready:
+        assert output["owner_approval"]["comment_id"] == "approval-1"
+        assert output["owner_approval"]["head_sha"] == OWNER_HEAD
+        readiness = output["results"][0]
+        assert readiness["status"] == "pass"
+        assert f"owner approval comment approval-1 by sample-owner at head {OWNER_HEAD}" in readiness["reason"]
+        assert "human merge required" in readiness["reason"] and "risk is not eligible" in readiness["reason"]
+    elif case in {"non-owner", "before-observed-head", "head-changed"}:
+        assert output["owner_approval"] is None
+        assert "human merge required" in reasons
+    else:
+        # The approval is verified but does not waive CI or the [builder] refusal.
+        assert output["owner_approval"]["comment_id"] == "approval-1"
+        assert ("required CI not green" in reasons) or (".harbor/" in reasons)
