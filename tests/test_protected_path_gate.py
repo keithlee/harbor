@@ -697,3 +697,27 @@ def test_every_harbor_git_call_disables_lazy_fetch() -> None:
     assert git_env()["GIT_NO_LAZY_FETCH"] == "1"
     assert git_env(network=True)["GIT_NO_LAZY_FETCH"] == "1"
 
+
+# --- the index is compared too: a staged change lands with the next commit ---------------------
+
+
+def test_a_staged_protected_edit_with_the_file_restored_escalates(project) -> None:
+    (project.wt / "README.md").write_text("staged edit\n")
+    git(project.wt, "add", "README.md")
+    (project.wt / "README.md").write_text("main\n")
+    assert git(project.wt, "diff", "--name-only") == "README.md"  # guard: only the index differs
+    assert_parked(project, handle(project))
+
+
+def test_a_staged_case_only_rename_escalates(project) -> None:
+    git(project.wt, "config", "core.ignorecase", "true")
+    git(project.wt, "mv", "README.md", "readme.md")
+    assert_parked(project, handle(project))
+
+
+def test_index_entries_name_both_sides_of_a_case_only_rename(project) -> None:
+    git(project.wt, "config", "core.ignorecase", "true")
+    git(project.wt, "mv", "README.md", "readme.md")
+    base = git(project.checkout, "rev-parse", "origin/main")
+    assert {"README.md", "readme.md"} <= set(observed_changed_paths(project.wt, project.checkout, base, ()).paths)
+

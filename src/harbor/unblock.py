@@ -836,6 +836,21 @@ def observed_changed_paths(
             listing.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ChangedPathsUnobservable(f"a base path is not UTF-8: {exc}") from exc
+        # The worktree's index is what the next commit records, so a change
+        # staged and then undone in the work tree still counts.  Entries are
+        # compared by path, mode and object id only (no stat data), and an
+        # index path that differs from a base path only by case names both.
+        staged: dict[str, tuple[str, str]] = {}
+        for record in git("ls-files", "-s", "-z", fresh=False):
+            meta, _, path = record.partition("\t")
+            fields = meta.split()
+            if len(fields) != 3 or not path:
+                raise ChangedPathsUnobservable(f"cannot read the worktree's index entry {record!r}")
+            if fields[2] != "0":
+                paths.append(path)  # an unresolved conflict
+            staged[path] = (fields[0], fields[1])
+        paths += [path for path, entry in staged.items() if base.get(path) != entry]
+        paths += [path for path in base if path not in staged]
         git("update-index", "-z", "--index-info", input=listing)
         paths += git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
                      base_sha, "HEAD", "--", fresh=False)
