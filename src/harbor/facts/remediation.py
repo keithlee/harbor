@@ -136,9 +136,9 @@ def remediation_plan(blocker: Any) -> RemediationPlan | None:
     if any(marker in text for marker in MODULE_NOT_FOUND_MARKERS):
         # No package manager runs here. Rung 0 only marks the worktree's install
         # stale; the resumed turn's pre-turn install (harbor.dependencies) then
-        # reinstalls with the project's own install_command, running install
-        # scripts only on inputs that match the base branch or Harbor's last
-        # trusted install.
+        # reinstalls with the project's own install_command, in Harbor's install
+        # sandbox. Without the [builder] pre_turn_install opt-in there is no
+        # install record, so this reports "not fixed" and the ladder escalates.
         return RemediationPlan(
             kind="missing_module",
             commands=(REINSTALL_ACTION,),
@@ -222,7 +222,9 @@ async def _default_executor(command: Sequence[str], cwd: Path | None, ledger: An
         # ledger, and the resumed turn's pre-turn install does the work.
         if ledger is None:
             raise ValueError("Harbor has no ledger to schedule a dependency reinstall in")
-        schedule_reinstall(ledger, _confined_worktree(cwd), lock=lock)
+        if not schedule_reinstall(ledger, _confined_worktree(cwd), lock=lock):
+            raise ValueError("Harbor has no pre-turn install for this worktree ([builder] pre_turn_install is "
+                             "off), so no turn would reinstall its dependencies")
         return True
     # A host tool (`gh auth status`, `adb start-server`): it must see the
     # credentials Harbor itself uses, so it keeps Harbor's environment. It runs

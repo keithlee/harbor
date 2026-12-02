@@ -459,7 +459,8 @@ def test_worktree_creation_records_its_install_so_the_first_turn_does_not_repeat
         subprocess.run(list(configured), cwd=path, check=True)
 
     manager = WorktreeManager(checkout, root=tmp_path / "wt", disk_usage=lambda _: 100.0,
-                              install_command=list(command), custody=ledger, installer=installer)
+                              install_command=list(command), custody=ledger, installer=installer,
+                              pre_turn_install=True)
     worktree = manager.create("SAMPLE-1")
     assert (tmp_path / "events.log").read_text().splitlines() == ["install"]
     prepare = pre_turn_installer(manager, ledger, isolation=PASS)
@@ -559,16 +560,39 @@ def test_a_failed_install_escalates_once_and_is_not_retried_every_poll(tmp_path:
         db.close()
 
 
+# --- opt-in: [builder] pre_turn_install (AGENTS.md: new capability is opt-in) ----------------------
+
+OPT_IN = "[builder]\npre_turn_install = true\n"
+
+
+def _with_builder(workflow_path: str, **builder: object) -> None:
+    import tomllib
+    from workflow_support import dumps
+
+    path = Path(workflow_path)
+    data = tomllib.loads(path.read_text())
+    data.setdefault("builder", {}).update(builder)
+    path.write_text(dumps(data))
+
+
 @pytest.mark.parametrize("provider", ["codex", "claude"])
-@pytest.mark.parametrize("command,wired", [(("pnpm", "install"), True), ("none", False)])
-def test_the_production_factory_wires_the_pre_turn_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                           provider: str, command: object, wired: bool) -> None:
+@pytest.mark.parametrize("command,opt_in,wired", [
+    (("pnpm", "install"), None, False),   # absent: behaviour unchanged, nothing installs before a turn
+    (("pnpm", "install"), False, False),
+    (("pnpm", "install"), True, True),
+    ("none", True, False),                # opted in, but there is no install to run
+])
+def test_the_pre_turn_install_is_wired_only_when_the_project_opts_in(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, command: object, opt_in: bool | None,
+        wired: bool) -> None:
     from test_quota_fallback_switch_factory import project
     from harbor.cli import build_production_dispatcher
     from harbor.db import HarborDB
 
     other = "claude" if provider == "codex" else "codex"
     config = project(tmp_path, monkeypatch, provider, other)
+    if opt_in is not None:
+        _with_builder(config.workflow_path, pre_turn_install=opt_in)
     db = HarborDB(tmp_path / "harbor.db")
     try:
         manager = SimpleNamespace(install_command=command, root=tmp_path, install_timeout_seconds=60)
@@ -576,7 +600,144 @@ def test_the_production_factory_wires_the_pre_turn_install(tmp_path: Path, monke
         worktree = tmp_path / "SAMPLE-1"
         worktree.mkdir()
         runner = factory(worktree, SimpleNamespace(ticket={"identifier": "SAMPLE-1"}, run_id=None, action="build"))
-        assert isinstance(runner, ClaudeRunner if provider == "claude" else CodexRunner)
         assert (runner.dependency_preparer is not None) is wired
+        # The creation-time install follows the same switch: sandboxed and recorded only when opted in.
+        assert manager.pre_turn_install is bool(opt_in)
     finally:
         db.close()
+
+
+def test_opting_out_forgets_the_worktrees_install_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A record left from an opted-in period must not make rung 0 claim a reinstall that will never run."""
+
+    from test_quota_fallback_switch_factory import project
+    from harbor.cli import build_production_dispatcher
+    from harbor.db import HarborDB
+
+    config = project(tmp_path, monkeypatch, "codex", "claude")
+    db = HarborDB(tmp_path / "harbor.db")
+    try:
+        worktree = tmp_path / "SAMPLE-1"
+        worktree.mkdir()
+        record(db.connection, worktree, ("pnpm", "install"), status="installed")
+        manager = SimpleNamespace(install_command=("pnpm", "install"), root=tmp_path, install_timeout_seconds=60)
+        _, _, factory = build_production_dispatcher(config, db, worktree_manager=manager)
+        factory(worktree, SimpleNamespace(ticket={"identifier": "SAMPLE-1"}, run_id=None, action="build"))
+        assert dependencies.recorded(db.connection, worktree) is None
+    finally:
+        db.close()
+
+
+def _repository(tmp_path: Path) -> Path:
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+    remote, checkout = tmp_path / "remote.git", tmp_path / "checkout"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(remote), str(checkout)], check=True, capture_output=True)
+    git(checkout, "checkout", "-b", "main")
+    (checkout / "package.json").write_text(json.dumps({"name": "sample", "dependencies": {"left-pad": "1.3.0"}}))
+    (checkout / ".gitignore").write_text("node_modules/\n")
+    git(checkout, "add", "-A")
+    git(checkout, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-m", "init")
+    git(checkout, "push", "-u", "origin", "main")
+    return checkout
+
+
+def test_without_the_opt_in_the_creation_install_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No opt-in: no install sandbox (so ~/.npmrc tokens and git+ssh still work) and no ledger record."""
+
+    from harbor import install_sandbox
+    from harbor.worktree import WorktreeManager
+
+    def no_sandbox(*_args, **_kwargs):
+        raise AssertionError("the install sandbox is opt-in ([builder] pre_turn_install)")
+
+    monkeypatch.setattr(install_sandbox, "default_isolation", no_sandbox)
+    monkeypatch.setattr(dependencies, "creation_install", no_sandbox)
+    checkout = _repository(tmp_path)
+    ledger = sqlite3.connect(":memory:")
+    command = [str(fake_manager(tmp_path)), "install"]
+    manager = WorktreeManager(checkout, root=tmp_path / "wt", disk_usage=lambda _: 100.0, install_command=command,
+                              custody=ledger)
+    assert manager.pre_turn_install is False
+    worktree = manager.create("SAMPLE-1")
+    assert (tmp_path / "events.log").read_text().splitlines() == ["install"]
+    assert (worktree.path / "node_modules" / ".modules.yaml").is_file()
+    assert dependencies.recorded(ledger, worktree.path) is None
+
+
+def test_with_the_opt_in_the_creation_install_goes_through_harbors_installer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from harbor import install_sandbox
+    from harbor.worktree import WorktreeManager
+
+    calls: list[object] = []
+    monkeypatch.setattr(install_sandbox, "default_isolation", lambda repo=None: calls.append(repo) or PASS)
+    checkout = _repository(tmp_path)
+    ledger = sqlite3.connect(":memory:")
+    command = [str(fake_manager(tmp_path)), "install"]
+    manager = WorktreeManager(checkout, root=tmp_path / "wt", disk_usage=lambda _: 100.0, install_command=command,
+                              custody=ledger, pre_turn_install=True)
+    worktree = manager.create("SAMPLE-1")
+    assert calls and (tmp_path / "events.log").read_text().splitlines() == ["install"]
+    assert dependencies.recorded(ledger, worktree.path).status == "installed"
+
+
+@pytest.mark.parametrize("text,expected", [("", False), ("[builder]\npre_turn_install = false\n", False),
+                                           (OPT_IN, True)])
+def test_the_opt_in_setting_defaults_off(text: str, expected: bool) -> None:
+    import tomllib
+    from harbor.config.workflow import builder_pre_turn_install
+
+    assert builder_pre_turn_install(tomllib.loads(text)) is expected
+
+
+@pytest.mark.parametrize("value", ['"true"', "1", '"on"'])
+def test_the_opt_in_setting_fails_closed(value: str) -> None:
+    import tomllib
+    from harbor.config.workflow import builder_pre_turn_install
+
+    with pytest.raises(ValueError, match="builder.pre_turn_install must be true or false"):
+        builder_pre_turn_install(tomllib.loads(f"[builder]\npre_turn_install = {value}\n"))
+
+
+def test_rung_zero_does_not_claim_a_reinstall_nobody_will_run(tmp_path: Path) -> None:
+    """Without a pre-turn install record (opted out), scheduling a reinstall fixes nothing: escalate instead."""
+
+    from harbor.facts.remediation import execute_remediation
+
+    worktree = tmp_path / "wt" / "SAMPLE-1"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: /nowhere\n")
+    ledger = sqlite3.connect(":memory:")
+    blocker = {"kind": "runtime", "evidence": "Error: Cannot find module 'left-pad'"}
+    result = asyncio.run(execute_remediation(blocker, cwd=worktree, ledger=ledger))
+    assert result.attempted and not result.fixed
+    record(ledger, worktree, ("pnpm", "install"), status="installed")
+    result = asyncio.run(execute_remediation(blocker, cwd=worktree, ledger=ledger))
+    assert result.fixed and dependencies.recorded(ledger, worktree).status == dependencies.STALE
+
+
+@pytest.mark.parametrize("opt_in,command,available,expected,ok", [
+    (False, ("pnpm", "install"), True, "pre-turn reinstall off ([builder] pre_turn_install absent)", True),
+    (True, (), True, "pre_turn_install inactive (install_command is none)", True),
+    (True, ("pnpm", "install"), True, "pre-turn reinstall on · install sandbox sandbox-exec", True),
+    (True, ("pnpm", "install"), False, "this host has no install sandbox", False),
+])
+def test_doctor_reports_the_dependency_install_setting(monkeypatch: pytest.MonkeyPatch, opt_in: bool,
+                                                       command: tuple[str, ...], available: bool,
+                                                       expected: str, ok: bool) -> None:
+    from harbor import install_sandbox
+
+    monkeypatch.setattr(install_sandbox, "available", lambda: available)
+    line, ready = dependencies.doctor_status(opt_in, command)
+    assert line.startswith("Dependency installs: ") and expected in line, line
+    assert ready is ok
+
+
+def test_doctor_prints_the_dependency_install_line(tmp_path: Path) -> None:
+    from test_github_transport import run_doctor
+
+    out = run_doctor(tmp_path, "codex", None, workflow_extra="").stdout
+    assert "Dependency installs: install_command none; nothing to install" in out, out

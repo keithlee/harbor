@@ -9,7 +9,8 @@ node_modules/eslint-plugin-react/node_modules/resolve_tmp_13868_2/.gitmodules,
 Operation not permitted``). The worktree is then unrunnable until a person
 reinstalls outside the sandbox.
 
-So before every builder turn, once the launch is authorized, Harbor compares
+So, when the project opts in (``[builder] pre_turn_install = true``; off when
+absent), before every builder turn, once the launch is authorized, Harbor compares
 the worktree's dependency inputs (``scan_inputs``) with what it recorded at its
 last install, and checks that the install output is present. If either
 changed, it re-runs the project's configured ``install_command``.
@@ -404,19 +405,59 @@ def record(connection: Any, worktree: str | Path, command: Sequence[str], *, sta
 STALE = "stale"
 
 
-def schedule_reinstall(connection: Any, worktree: str | Path, *, lock: Any = None) -> None:
+def schedule_reinstall(connection: Any, worktree: str | Path, *, lock: Any = None) -> bool:
     """Make the next pre-turn check reinstall ``worktree``; nothing runs now.
 
     Rung-0 remediation calls this for a builder-reported ``Cannot find module``
     instead of running a package manager itself, so the reinstall goes through
     ``prepare_dependencies`` and its sandbox. ``lock`` is the ledger's lock.
+
+    Returns False when Harbor has no install record for ``worktree``: the
+    project has not opted in to pre-turn installs (``[builder]
+    pre_turn_install``), so no turn would reinstall, and the caller must not
+    report the blocker as fixed.
     """
 
     with lock if lock is not None else contextlib.nullcontext():
         _schema(connection)
         with connection:
-            connection.execute("UPDATE dependency_installs SET status=?, updated_at=? WHERE worktree=?",
-                               (STALE, _now(), _key(worktree)))
+            cursor = connection.execute("UPDATE dependency_installs SET status=?, updated_at=? WHERE worktree=?",
+                                        (STALE, _now(), _key(worktree)))
+        return cursor.rowcount > 0
+
+
+def forget(connection: Any, worktree: str | Path, *, lock: Any = None) -> None:
+    """Drop Harbor's install record for ``worktree`` (the project turned pre-turn installs off)."""
+
+    with lock if lock is not None else contextlib.nullcontext():
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_installs'").fetchone()
+        if table is None:
+            return
+        with connection:
+            connection.execute("DELETE FROM dependency_installs WHERE worktree=?", (_key(worktree),))
+
+
+def doctor_status(enabled: bool, command: Sequence[str] | str | None) -> tuple[str, bool]:
+    """``harbor doctor``'s line for ``[builder] pre_turn_install``, and whether the setting can work here."""
+
+    command = normalize_command(command)
+    if not command:
+        if enabled:
+            return ("Dependency installs: [builder] pre_turn_install inactive (install_command is none); "
+                    "nothing to install", True)
+        return "Dependency installs: install_command none; nothing to install", True
+    text = shlex.join(command)
+    if not enabled:
+        return (f"Dependency installs: `{text}` at worktree creation only, unsandboxed as before; "
+                "pre-turn reinstall off ([builder] pre_turn_install absent)", True)
+    from harbor.install_sandbox import SANDBOX_EXEC, available
+    if available():
+        return (f"Dependency installs: `{text}` at worktree creation and before each builder turn when inputs "
+                f"change; pre-turn reinstall on · install sandbox sandbox-exec ({SANDBOX_EXEC})", True)
+    return (f"Dependency installs: [builder] pre_turn_install is on, but this host has no install sandbox "
+            f"({SANDBOX_EXEC} is macOS-only), so every pre-turn reinstall would be refused and block the turn; "
+            "remove pre_turn_install or run Harbor on macOS", False)
 
 
 @dataclass(frozen=True)
@@ -620,7 +661,7 @@ async def prepare_dependencies(
     if isolation is None:
         return refuse("this host has no install sandbox (Harbor's is macOS sandbox-exec), and Harbor does not "
                       "run an install of builder-editable files uncontained. Run it by hand outside the sandbox, "
-                      "then answer this blocker, or set install_command: none")
+                      "then answer this blocker, or remove [builder] pre_turn_install")
     resolved, why = resolve_command(command, target, environ)
     if resolved is None:
         return refuse(why)
@@ -753,5 +794,6 @@ __all__ = [
     "BLOCKER_KIND", "DependencyCheck", "HARBOR_SECRET_NAMES", "INPUT_NAMES", "InstallRecord", "PINNED_ENV",
     "blocker", "builder_note", "creation_install", "fingerprint", "input_hashes", "install_environment",
     "missing_output", "normalize_command", "pre_turn_installer", "prepare_dependencies", "record", "recorded",
-    "resolve_command", "run_hardened", "scan_inputs", "schedule_reinstall", "without_scripts",
+    "resolve_command", "run_hardened", "scan_inputs", "schedule_reinstall", "without_scripts", "forget",
+    "doctor_status",
 ]

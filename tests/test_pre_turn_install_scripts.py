@@ -305,7 +305,8 @@ def test_worktree_creation_installs_in_the_sandbox_too(tmp_path, home, monkeypat
     git(checkout, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "base")
     git(checkout, "push", "-q", "-u", "origin", "main")
     monkeypatch.setattr(install_sandbox, "cache_root", lambda: tmp_path / "cache")
-    manager = WorktreeManager(checkout, root=tmp_path / "wt", disk_usage=lambda _: 100.0, install_command="npm install")
+    manager = WorktreeManager(checkout, root=tmp_path / "wt", disk_usage=lambda _: 100.0, install_command="npm install",
+                              pre_turn_install=True)
     target = manager.path_for("SAMPLE-1")
     # The probe's config is written by the test, before the install runs inside the new worktree.
     original = manager.install
