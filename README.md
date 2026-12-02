@@ -458,20 +458,43 @@ output), against that recorded base commit (local refs such as
 head of every PR linked to the ticket, as GitHub reports it. The object store
 is shared with the builder, so that diff never reads a local object: Harbor
 fetches the base and the head (commits and trees only) from the configured
-remote into a private, empty repository and diffs them there. It counts
-committed, staged, unstaged and untracked changes; both names of a rename;
-non-ASCII names exactly as stored; and untracked files under a protected
-pattern even when a `.gitignore` hides them. The worktree's index, its
-attributes and the shared git config are the builder's to write too, so
-Harbor hashes every file of the base tree in the work tree itself: no index
-stat cache, clean filter or text conversion decides what changed, and no
-filter command runs. Every base object Harbor reads (the commit, its trees
-and `AGENTS.md`) is checked against its id, so a planted object fails closed.
-A symlinked `AGENTS.md` is followed to a file of the same base tree, and fails
-closed if it points anywhere else. An index entry flagged `assume-unchanged` or `skip-worktree` counts as a protected
-change, and cleanup keeps a worktree that has one. The builder's own path
-claims (`path`, `file`, `paths`, `files`, `touched_paths`, `touchedFiles`) only
-add to this: each key counts, so none can stand in for what Harbor observed.
+remote into a private, empty repository and diffs them there.
+
+Against the base tree, Harbor compares four things in the worktree:
+
+- the work tree's files, which Harbor hashes itself (content, file type,
+  executable bit and symlink target), so no index stat cache, clean filter or
+  text conversion decides what changed and no filter command runs;
+- the index's entries, by path, mode and object id, so a change that is staged
+  and then undone in the work tree still counts, and a case-only rename names
+  both spellings;
+- the commit at `HEAD`;
+- untracked files, including those a `.gitignore` hides under a protected
+  pattern and the files inside a nested repository, which git lists only as
+  its directory.
+
+Renames name both paths, and non-ASCII names are read exactly as stored. An
+index entry flagged `assume-unchanged` or `skip-worktree` counts as a
+protected change, and cleanup keeps a worktree that has one. A submodule's
+checkout is only checked for presence: a moved submodule counts once it is
+staged, committed or pushed.
+
+Every base object Harbor reads (the commit, its trees and `AGENTS.md`) is
+checked against its id, so a planted object fails closed. A symlinked
+`AGENTS.md` is followed to a file of the same base tree, and fails closed if
+it points anywhere else. Harbor's git never lazy-fetches a missing object
+(`GIT_NO_LAZY_FETCH=1`), refuses a repository configured as a partial clone,
+and fetches with git's own `upload-pack` and the operator's global ssh
+command, never the repository config's.
+
+The builder's own path claims (`path`, `file`, `paths`, `files`,
+`touched_paths`, `touchedFiles`) only add to this: each key counts, so none can
+stand in for what Harbor observed.
+
+This is a point-in-time check of the ticket's worktree and its linked PRs.
+The heads of the PRs linked to the ticket (in Linear or Harbor's PR ledger)
+are bound by it. A stash, a commit on another local branch, a pushed branch
+with no PR, or a PR that is not linked to the ticket is not covered.
 
 The ladder fails closed, reporting to the operator, when it cannot observe the
 changes: no recorded worktree, a missing worktree, a run naming any other

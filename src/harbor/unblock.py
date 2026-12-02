@@ -814,6 +814,12 @@ def observed_changed_paths(
 ) -> ObservedChanges:
     """Every path the builder changed in ``worktree`` since Harbor created it from ``base_sha``.
 
+    Four comparisons against the verified base tree: the work tree's files
+    (hashed by Harbor), the index's entries (path, mode and object id), the
+    commit ``HEAD`` (a tree-to-tree diff), and untracked files, including
+    the files inside a nested repository.  It is a point-in-time check of
+    this worktree: a stash or a commit on another local branch is not seen.
+
     All git output is NUL-separated (``-z``), so a path git would C-quote
     (``"secrets/na\\303\\257ve.txt"``) is read as stored.  Renames are listed
     as a deletion and an addition (``--no-renames``), so moving a protected
