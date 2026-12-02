@@ -374,9 +374,10 @@ def test_harbor_secrets_do_not_reach_the_pre_turn_install(tmp_path: Path, monkey
 
 
 def test_the_github_token_named_by_the_transport_is_scrubbed() -> None:
-    env = install_environment({"PATH": "/bin", "ACME_GH": "secret", "OTHER": "kept"}, extra_secrets=("ACME_GH",))
-    assert {name: env[name] for name in ("PATH", "OTHER")} == {"PATH": "/bin", "OTHER": "kept"}
-    assert "ACME_GH" not in env
+    env = install_environment({"PATH": "/bin", "ACME_GH": "secret", "LANG": "kept", "NPM_TOKEN": "registry"},
+                              extra_secrets=("ACME_GH", "NPM_TOKEN"))
+    assert {name: env[name] for name in ("PATH", "LANG")} == {"PATH": "/bin", "LANG": "kept"}
+    assert "ACME_GH" not in env and "NPM_TOKEN" not in env  # named by the transport: dropped even if allowlisted
 
 
 def test_an_explicit_none_install_command_changes_nothing(tmp_path: Path) -> None:

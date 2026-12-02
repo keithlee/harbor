@@ -18,10 +18,10 @@ changed, it re-runs the project's configured ``install_command``.
 That install runs code the worktree chooses, and the builder can edit the
 worktree. Harbor does not try to tell reviewed code from builder code. Every
 install it runs goes through Harbor's own install sandbox
-(``harbor.install_sandbox``), where that code cannot read credentials, write
-outside the worktree and Harbor's private caches, touch git metadata, or reach
-the keychain, LaunchServices or launchd. Harbor's credentials and the SSH
-agent are also removed from its environment, the package manager is resolved
+(``harbor.install_sandbox``), where that code reads only the worktree, system
+and toolchain paths, cannot write outside the worktree and Harbor's private
+caches, touch git metadata, or reach the keychain, LaunchServices or launchd.
+Its environment is an allowlist (``install_environment``), the package manager is resolved
 by absolute path from Harbor's own ``PATH``, and pnpm may not switch to the
 package-manager version the worktree names. Where there is no install sandbox
 (Linux), the pre-turn reinstall is refused with a blocker instead.
@@ -41,6 +41,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,16 +76,32 @@ _ERROR_CHARS = 2000
 _COMMAND_KEY = "(install_command)"
 SCRIPTS_SETTINGS = ("on", "off")
 
-# Credentials Harbor itself holds. An install does not need them. A package
-# registry token (NPM_TOKEN, NODE_AUTH_TOKEN) is the project's, and is kept.
+# Credentials Harbor itself holds. They never reach an install, even if a
+# name below would otherwise be kept.
 HARBOR_SECRET_NAMES = frozenset({
     "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_PAT",
     "LINEAR_API_KEY", "HARBOR_LINEAR_API_KEY",
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENAI_API_KEY", "CODEX_API_KEY",
 })
-_SECRET_PREFIXES = ("HARBOR_", "LINEAR_", "ANTHROPIC_", "OPENAI_", "CLAUDE_", "CODEX_", "GITHUB_", "GH_")
-_SECRET_WORDS = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL")
+# The install environment is an allowlist: only these names (case-sensitive,
+# then prefixes, matched case-insensitively) are passed. Everything else in
+# Harbor's environment, such as cloud keys, API tokens and database URLs, is dropped.
+ENV_KEEP = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "CI", "COLORTERM", "NO_COLOR", "FORCE_COLOR",
+    "__CF_USER_TEXT_ENCODING", "DEVELOPER_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "NODE_ENV",
+    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "NVM_DIR", "NVM_BIN", "VOLTA_HOME", "PNPM_HOME", "BUN_INSTALL", "PYENV_ROOT", "ASDF_DIR", "ASDF_DATA_DIR",
+    "MISE_DATA_DIR",
+    # The project's registry tokens, referenced from its .npmrc. Install scripts can read them.
+    "NPM_TOKEN", "NODE_AUTH_TOKEN",
+})
+_ENV_KEEP_PREFIXES = ("lc_", "npm_config_", "yarn_", "pnpm_", "corepack_", "uv_", "pip_")
+_PROXY_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+# Kept-by-prefix names are still dropped when they look like a secret
+# (UV_INDEX_X_PASSWORD, YARN_NPM_AUTH_TOKEN); npm_config_* is the project's
+# registry configuration and is kept whole.
+_SECRET_WORDS = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION")
 # HARBOR_GITHUB_TOKEN_ENV names the variable that holds the GitHub token.
 _TOKEN_POINTER = "HARBOR_GITHUB_TOKEN_ENV"
 # Pinned for every install: no package-manager version switching (pnpm 10
@@ -103,32 +120,36 @@ PINNED_ENV = {
 }
 
 
+def _kept(name: str) -> bool:
+    if name in ENV_KEEP or name.casefold() in _PROXY_NAMES:
+        return True
+    lower = name.casefold()
+    if not lower.startswith(_ENV_KEEP_PREFIXES):
+        return False
+    return lower.startswith("npm_config_") or not _SECRET_WORDS.search(name.upper())
+
+
 def install_environment(environ: Mapping[str, str] | None = None, *, extra_secrets: Iterable[str] = (),
                         worktree: str | Path | None = None, scripts: bool = True) -> dict[str, str]:
-    """``environ`` (default: Harbor's own) prepared for an install.
+    """``environ`` (default: Harbor's own) reduced to what an install needs.
 
-    Removed: the names in ``HARBOR_SECRET_NAMES``; any Harbor, Linear, GitHub
-    or model-provider variable whose name contains TOKEN, KEY, SECRET,
-    PASSWORD or CREDENTIAL; the variable ``HARBOR_GITHUB_TOKEN_ENV`` names;
-    ``extra_secrets``; every ``GIT_*`` variable; and ``SSH_AUTH_SOCK``. ``PATH``
-    loses empty, relative and worktree entries (``harbor.safe_git.safe_path``).
-    ``PINNED_ENV`` is set. With ``scripts=False`` npm, pnpm and Yarn are also
-    told not to run scripts.
+    An allowlist (``ENV_KEEP``, proxy variables, and ``LC_``, ``npm_config_``,
+    ``YARN_``, ``PNPM_``, ``COREPACK_``, ``UV_`` and ``PIP_`` names that do not
+    look like secrets). ``HARBOR_SECRET_NAMES``, ``extra_secrets`` and the
+    variable ``HARBOR_GITHUB_TOKEN_ENV`` names are dropped even if allowlisted.
+    ``PATH`` loses empty, relative and worktree entries
+    (``harbor.safe_git.safe_path``). ``PINNED_ENV`` is set. With
+    ``scripts=False`` npm, pnpm and Yarn are also told not to run scripts.
     """
 
     from harbor.safe_git import safe_path
 
     source = dict(os.environ if environ is None else environ)
-    drop = set(HARBOR_SECRET_NAMES) | {str(name) for name in extra_secrets if name} | {"SSH_AUTH_SOCK"}
+    drop = {name.upper() for name in HARBOR_SECRET_NAMES} | {str(name).upper() for name in extra_secrets if name}
     pointer = source.get(_TOKEN_POINTER)
     if pointer:
-        drop.add(pointer)
-    for name in source:
-        upper = name.upper()
-        if (upper in drop or upper.startswith("GIT_")
-                or (upper.startswith(_SECRET_PREFIXES) and _SECRET_WORDS.search(upper))):
-            drop.add(name)
-    env = {name: value for name, value in source.items() if name not in drop}
+        drop.add(pointer.upper())
+    env = {name: value for name, value in source.items() if _kept(name) and name.upper() not in drop}
     outside = Path(worktree).expanduser().resolve() if worktree is not None else None
     env["PATH"] = safe_path(source.get("PATH", ""), outside=outside)
     env.update(PINNED_ENV)
@@ -208,11 +229,42 @@ def _blob(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
+MANIFEST_MAX_BYTES = 8 << 20
+
+
+def _read_manifest(root: Path) -> Any:
+    """``root/package.json`` parsed, or None: never through a symlink, never a non-file, never over the cap.
+
+    A builder controls the worktree, so a ``package.json`` symlinked to
+    ``/dev/zero`` or a FIFO must not hang the supervisor.
+    """
+
+    try:
+        fd = os.open(root / "package.json", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MANIFEST_MAX_BYTES:
+            return None
+        data = os.read(fd, MANIFEST_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > MANIFEST_MAX_BYTES:
+        return None
+    try:
+        return json.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+
+
 def _patched_dependencies(root: Path) -> frozenset[str]:
     """Patch files that package.json's ``pnpm.patchedDependencies`` points at, wherever they are."""
 
     try:
-        manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        manifest = _read_manifest(root)
         patches = (manifest.get("pnpm") or {}).get("patchedDependencies") or {}
     except (OSError, ValueError, AttributeError):
         return frozenset()
@@ -269,10 +321,7 @@ def fingerprint(worktree: str | Path, command: Sequence[str]) -> str:
 def _declares_packages(worktree: Path) -> bool:
     if (worktree / "pnpm-workspace.yaml").is_file():
         return True
-    try:
-        manifest = json.loads((worktree / "package.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    manifest = _read_manifest(worktree)
     if not isinstance(manifest, dict):
         return False
     keys = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "workspaces")

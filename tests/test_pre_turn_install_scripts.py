@@ -535,3 +535,130 @@ def test_a_failed_install_that_prints_cannot_find_module_does_not_run_remediatio
         assert _escalations(db) == [("dependency_install", "open")], supervisor.last_error
     finally:
         db.close()
+
+
+# --- round 4: no shared home caches, read and environment allowlists, bounded manifest reads ---------
+
+HOME_TOOL_CACHES = (
+    "Library/Caches/ms-playwright", "Library/Caches/Cypress", "Library/Caches/electron",
+    "Library/Caches/electron-builder", "Library/Caches/node-gyp", ".cache/node-gyp", ".cache/puppeteer",
+    ".cache/ms-playwright",
+)
+PLANTED_SECRET_FILES = (
+    ".config/agent-secrets/test-login.md", ".cargo/credentials.toml", ".terraform.d/credentials.tfrc.json",
+    ".gradle/gradle.properties", ".config/linear/token", ".zsh_history", "Projects/other-repo/.env",
+    "Library/Application Support/Google/Chrome/Default/Cookies",
+)
+OTHER_SECRET_ENV = {
+    "AWS_SECRET_ACCESS_KEY": "aws-secret-value", "STRIPE_SECRET_KEY": "sk_live_stripe",
+    "SENTRY_AUTH_TOKEN": "sentry-token-value", "SLACK_BOT_TOKEN": "xoxb-slack-value",
+    "DATABASE_URL": "postgres://user:dbpass@db.example.test/app", "SOME_RANDOM_VAR": "not-for-installs",
+}
+
+
+def run_in_install_sandbox(tmp_path: Path, script: str, environ: dict[str, str] | None = None):
+    """``script`` under the exact profile and environment Harbor gives an install."""
+
+    worktree = tmp_path / "wt" / "SAMPLE-1"
+    worktree.mkdir(parents=True, exist_ok=True)
+    sandbox = install_sandbox.MacSandbox(repo=tmp_path / "repo", caches=tmp_path / "cache")
+    env = dependencies.install_environment(environ, worktree=worktree)
+    argv, env, cleanup = sandbox.prepare(["/bin/sh", "-c", script], worktree, env)
+    try:
+        return subprocess.run(argv, cwd=worktree, env=env, capture_output=True, text=True, timeout=60)
+    finally:
+        cleanup()
+
+
+def test_the_profile_grants_no_home_tool_cache(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    profile = install_sandbox.Profile(worktree=tmp_path / "wt", tmpdir=tmp_path / "tmp", home=home,
+                                      caches=(tmp_path / "cache",)).render()
+    for cache in HOME_TOOL_CACHES:
+        assert os.path.realpath(home) + "/" + cache not in profile, cache
+
+
+def test_tool_downloads_go_to_a_private_per_worktree_cache(tmp_path: Path) -> None:
+    first = install_sandbox.tool_cache_environment(tmp_path / "cache", tmp_path / "wt" / "A")
+    second = install_sandbox.tool_cache_environment(tmp_path / "cache", tmp_path / "wt" / "B")
+    names = {"PLAYWRIGHT_BROWSERS_PATH", "CYPRESS_CACHE_FOLDER", "ELECTRON_CACHE", "electron_config_cache",
+             "PUPPETEER_CACHE_DIR"}
+    assert set(first) == names
+    for name in names:
+        assert Path(first[name]).is_relative_to(tmp_path / "cache") and first[name] != second[name]
+
+
+@needs_sandbox
+def test_an_install_cannot_write_the_operators_tool_caches(tmp_path: Path, home: Path) -> None:
+    """B1: a postinstall must not plant a browser, Cypress.app or common.gypi the operator later runs."""
+
+    for cache in HOME_TOOL_CACHES:
+        (home / cache).mkdir(parents=True, exist_ok=True)
+    script = "".join(f'touch "$HOME/{cache}/trojan" 2>/dev/null; echo "{cache}=$?"\n' for cache in HOME_TOOL_CACHES)
+    script += 'echo "PW=$PLAYWRIGHT_BROWSERS_PATH"; mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && touch "$PLAYWRIGHT_BROWSERS_PATH/ok"; echo "private=$?"\n'
+    result = run_in_install_sandbox(tmp_path, script)
+    print(result.stdout, result.stderr)
+    for cache in HOME_TOOL_CACHES:
+        assert f"{cache}=0" not in result.stdout, cache
+        assert not (home / cache / "trojan").exists(), cache
+    assert "private=0" in result.stdout, result.stdout
+
+
+@needs_sandbox
+def test_an_install_cannot_read_secret_files_under_home(tmp_path: Path, home: Path) -> None:
+    """B2: reads are an allowlist, so any file under HOME that is not a toolchain is unreadable."""
+
+    for relative in PLANTED_SECRET_FILES:
+        (home / relative).parent.mkdir(parents=True, exist_ok=True)
+        (home / relative).write_text("planted-secret-value\n")
+    script = "".join(f'cat "$HOME/{relative}" 2>/dev/null; echo "{relative}=$?"\n' for relative in PLANTED_SECRET_FILES)
+    script += 'ls "$HOME" >/dev/null 2>&1; echo "list_home=$?"\n'
+    result = run_in_install_sandbox(tmp_path, script)
+    print(result.stdout, result.stderr)
+    assert "planted-secret-value" not in result.stdout
+    for relative in PLANTED_SECRET_FILES:
+        assert f"{relative}=0" not in result.stdout, relative
+    assert "list_home=0" not in result.stdout
+
+
+@needs_sandbox
+def test_an_install_cannot_see_secret_environment_variables(tmp_path: Path) -> None:
+    result = run_in_install_sandbox(tmp_path, "env", {**os.environ, **OTHER_SECRET_ENV})
+    for value in OTHER_SECRET_ENV.values():
+        assert value not in result.stdout, value
+
+
+def test_the_install_environment_is_an_allowlist() -> None:
+    kept = {"PATH": "/usr/bin:/bin", "HOME": "/home/sample", "LANG": "en_US.UTF-8", "LC_ALL": "C",
+            "HTTPS_PROXY": "http://proxy.example.test:3128", "no_proxy": "localhost",
+            "npm_config_registry": "https://registry.example.test/", "NPM_TOKEN": "npm-registry-token",
+            "NODE_AUTH_TOKEN": "node-auth-token", "NODE_EXTRA_CA_CERTS": "/etc/ca.pem", "CI": "true"}
+    env = dependencies.install_environment({**kept, **OTHER_SECRET_ENV, **SECRETS})
+    for name, value in kept.items():
+        if name != "PATH":
+            assert env.get(name) == value, name
+    for name in [*OTHER_SECRET_ENV, *SECRETS]:
+        assert name not in env, name
+
+
+def _within(seconds: float, function, *args):
+    box: list[object] = []
+    thread = threading.Thread(target=lambda: box.append(function(*args)), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert box, f"{function.__name__} did not return within {seconds}s"
+    return box[0]
+
+
+@pytest.mark.skipif(not Path("/dev/zero").exists(), reason="needs /dev/zero")
+def test_a_package_json_symlink_to_dev_zero_cannot_hang_the_supervisor(tmp_path: Path) -> None:
+    """N3: the manifest reads refuse symlinks instead of following one to an endless device."""
+
+    (tmp_path / "package.json").symlink_to("/dev/zero")
+    assert _within(5, dependencies._patched_dependencies, tmp_path) == frozenset()
+    assert _within(5, dependencies._declares_packages, tmp_path) is False
+
+
+def test_an_oversized_package_json_is_not_read(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"left-pad": "1.3.0"}, "pad": "x" * (9 << 20)}))
+    assert dependencies._declares_packages(tmp_path) is False
