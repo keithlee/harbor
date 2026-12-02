@@ -49,7 +49,7 @@ BLOCKER_KINDS = frozenset(
         "missing_proof_capability",
         "conflicting_instruction",
         # A command or tool the builder's permissions or sandbox denied; the
-        # blocker names the exact ``commands`` and ``cwd`` for First Mate.
+        # blocker names the exact ``commands`` and ``cwd`` Harbor may run.
         "permission_blocker",
     }
 )

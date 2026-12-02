@@ -241,22 +241,13 @@ def _builder_environment(config: Any) -> BuilderEnvironment:
 # An installed workflow keeps its own skill copy, so the launch prompt carries
 # the permission-blocker contract for every project.
 PERMISSION_BLOCKER_INSTRUCTIONS = (
-    "Permission blockers: when your sandbox or permissions stop you reaching the project's remote, a device, the "
-    "iOS Simulator or a web host (for example `Operation not permitted`, a blocked network host, or "
-    "`adb`/`xcrun simctl` unable to reach their service), do not ask a person to widen your permissions and do "
-    "not retry with other tricks. First finish everything else you can. Then return status `blocked` with "
-    "`blocker.kind = \"permission_blocker\"`, `blocker.commands` = the exact commands, one program per entry "
-    "(no `&&`, `|`, `;` or `$`), `blocker.cwd` = the directory they name paths from (relative to the worktree, "
-    "or null for its root), and `blocker.evidence` = the literal denial. Harbor runs only: `git status`, "
-    "`git log`, `git rev-parse`, `git branch --show-current`, `git fetch origin`, "
-    "`git push origin HEAD:refs/heads/harbor/<ticket>` (your own branch, exactly that form); adb device "
-    "commands (`devices`, `exec-out screencap -p > FILE`, `shell screencap`, `shell input`, `pull`, `push`, "
-    "`install`, `logcat -d`); `xcrun simctl list` and `xcrun simctl io <device> screenshot FILE`; and curl GET "
-    "requests to public hosts. It runs no file tools: do file work in the worktree yourself. Paths stay inside "
-    "the worktree and never name `.git`; no credentials, environment printing or the GitHub CLI (use the "
-    "GitHub helper command instead). Anything else goes to a person. If the project allows it, Harbor runs "
-    "the commands itself, outside your sandbox, and resumes this session with their exit codes and output; "
-    "otherwise a person is asked. For every other blocker kind set `commands` and `cwd` to null."
+    "Permission blockers: when your sandbox stops `git push`/`fetch`, adb or `xcrun simctl`, do not ask for wider "
+    "permissions. Finish everything else, then return status `blocked` with `blocker.kind = \"permission_blocker\"`, "
+    "`blocker.commands` (one program each, no `&&`, `|`, `;` or `$`), `blocker.cwd` and the denial as "
+    "`blocker.evidence`. Harbor runs only `git fetch origin`, `git push origin HEAD:refs/heads/harbor/<ticket>`, "
+    "adb device, input, `pull` and `exec-out screencap -p > FILE` commands and `xcrun simctl` screenshots (files "
+    "inside the worktree, never `.git`), never file tools, curl or scripts, and resumes you with their output if the "
+    "project allows it. For every other blocker kind set `commands` and `cwd` to null."
 )
 
 # The builder's provider is chosen per launch (and quota fallback can switch it),
@@ -791,12 +782,8 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
     }
 
 
-def permission_operator(config: Any, workflow: Any, env: Any = None) -> tuple[Any, str, bool]:
-    """Harbor's command executor for permission blockers: (executor or None, report line, configuration ok).
-
-    Off unless ``[decisions] delegate_permissions = true``. No model runs the
-    commands (harbor.permission_executor), so it needs no Claude provider.
-    """
+def permission_operator(config: Any, workflow: Any, env: Any = None) -> tuple[Any, str]:
+    """Harbor's command executor for permission blockers (off unless ``delegate_permissions``), and a report line."""
 
     from harbor.permission_delegation import github_operator_env, operator_for
 
@@ -809,11 +796,8 @@ def permission_operator(config: Any, workflow: Any, env: Any = None) -> tuple[An
         github_env = github_operator_env(github["env"], environ)
         secret_names = [name for name in (github["token_env"], getattr(PipelineProfile.from_project(config),
                                                                         "github_token_env", None)) if name]
-    operator, line = operator_for(
-        enabled=enabled, env=github_env, secret_names=secret_names,
-        repo=getattr(config, "repo_path", None), base_branch=_pipeline_setting(config, "base_branch", "main"),
-    )
-    return operator, line, operator is not None or not enabled
+    return operator_for(enabled=enabled, env=github_env, secret_names=secret_names,
+                        repo=getattr(config, "repo_path", None), base_branch=_pipeline_setting(config, "base_branch", "main"))
 
 
 async def _doctor(project_name: str) -> int:
@@ -894,11 +878,9 @@ async def _doctor(project_name: str) -> int:
         if github["linear_sandbox_warning"]:
             print(f"Linear sandbox access: not added ({github['linear_sandbox_warning']})")
     try:
-        _, delegation_line, delegation_ok = permission_operator(config, workflow)
+        print(f"Permission delegation: {permission_operator(config, workflow)[1]}")
     except ValueError as exc:
-        delegation_line, delegation_ok = f"invalid ({exc})", False
-    print(f"Permission delegation: {delegation_line}")
-    if not delegation_ok:
+        print(f"Permission delegation: invalid ({exc})")
         scope_ok = False
     if not _doctor_builder_environment(config):
         scope_ok = False
@@ -1149,12 +1131,10 @@ async def _start(
         bound_workflow = getattr(production_dispatcher, "workflow", None)
         if bound_workflow is not None and not read_only:
             try:
-                operator, delegation_line, delegation_ok = permission_operator(config, bound_workflow)
+                operator = permission_operator(config, bound_workflow)[0]
             except ValueError as exc:
-                operator, delegation_line, delegation_ok = None, f"invalid ({exc})", False
-            if not delegation_ok:
-                print(f"Harbor: warning: permission delegation {delegation_line}; permission blockers "
-                      "escalate to a person", file=sys.stderr)
+                print(f"Harbor: warning: permission delegation invalid ({exc}); permission blockers escalate to a "
+                      "person", file=sys.stderr)
         supervisor.unblock_ladder = UnblockLadder(
             db,
             linear=client,

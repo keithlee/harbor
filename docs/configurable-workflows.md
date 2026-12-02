@@ -1409,105 +1409,52 @@ needed. Verified on macOS with Codex CLI 0.170.0's seatbelt (`codex sandbox`)
 against a throwaway repository; the Claude sandbox and Linux were checked
 through the generated settings only.
 
-**Permission blockers (opt-in).** A sandboxed builder (Codex, or Claude with
-`[builder] sandbox = true`) cannot reach some things at all: on macOS, `adb`
-and `xcrun simctl` cannot reach their services, and only allowlisted network
-hosts answer. A Claude builder's permission mode (`dontAsk`, or the `auto`
-classifier) can also refuse a command. The builder reports such commands as a
-blocker with `kind = "permission_blocker"`, the exact `commands`, the `cwd`
-(relative to the worktree) and the denial as `evidence`. An `env_blocker` that
-names `commands` and whose question or evidence reports a permission or
-sandbox denial is treated the same way.
+**Permission blockers (opt-in).** When a sandboxed builder's `adb`, `xcrun
+simctl` or `git push` is denied, it reports `kind = "permission_blocker"` with
+the exact `commands`, a `cwd` and the denial as `evidence`. An `env_blocker`
+that names `commands` and reports a denial is handled the same way. With
+`[decisions] delegate_permissions = true` (default `false`), **Harbor runs them
+itself** when every command is on the allowlist (`src/harbor/operator_guard.py`).
+No model takes part, and no shell is used:
 
-With `[decisions] delegate_permissions = false` (the default), a person is
-asked. With `true`, Harbor checks the commands and, when every one is on the
-allowlist, **runs them itself**, outside the builder sandbox. No model takes
-part, and the exit codes and output Harbor records are the processes' own.
+- `git fetch origin [<branch>]`, and exactly `git push origin HEAD:refs/heads/harbor/<ticket>`;
+- adb `devices`, `get-state`, `get-serialno`, `wait-for-device` and
+  `logcat -d`; `exec-out screencap -p > FILE`, `shell screencap -p <device
+  path>` and `shell input tap|swipe|keyevent|text` (numbers or plain words);
+  and `pull <device path> FILE`;
+- `xcrun simctl list` and `xcrun simctl io <booted|UDID> screenshot FILE`.
 
-**What runs.** One program per command, with no shell: no `;`, `&`, `|`, `<`,
-`(`, `$` or backticks. The allowlist (`src/harbor/operator_guard.py`):
+Nothing else is delegated: no file tools, curl or scripts.
 
-- git: `status`, `log` (`--oneline`, `--decorate`, `-n N`, plain revisions),
-  `rev-parse`, `branch --show-current`, `fetch origin [<branch>]` and exactly
-  `push origin HEAD:refs/heads/harbor/<ticket>`, the branch Harbor created;
-- adb: `devices`, `get-state`, `get-serialno`, `wait-for-device`,
-  `exec-out screencap -p > FILE`, `shell screencap -p <device path>`,
-  `shell input tap|swipe|keyevent|text` with numbers or plain words,
-  `pull <device path> FILE`, `push FILE <device path>`,
-  `install [-r] [-t] [-d] FILE.apk` and `logcat -d`, with optional `-s <serial>`;
-- `xcrun simctl list` and `xcrun simctl io <booted|UDID> screenshot FILE`;
-- curl GET requests to `http(s)` URLs on a lowercase host name (no IP
-  literals, trailing dot or other spelling), with `-s`, `-S`, `-f`, `-I`, `-i`,
-  `-o FILE`, `-w` (text and `%{variables}`), `-m`, `--retry` and
-  `--connect-timeout`. No redirects, body, method, header, config file or glob.
+- **Files.** Harbor reads no worktree file.
+  - A command writes its `FILE` into a fresh private directory (`mkdtemp`, mode
+    0700, under `$XDG_STATE_HOME/harbor/permission-runs`, refused unless it is
+    Harbor's own).
+  - Harbor then copies the file into the worktree itself, through `O_NOFOLLOW`
+    directory descriptors and `O_EXCL | O_NOFOLLOW`.
+  - The file may not be in `.git` or a protected path, and may replace only a
+    regular single-link file. It is capped at 200 MiB.
+- **Race model.** Paths are resolved through descriptors at the moment of use,
+  never checked once and trusted later. A concurrent rename or symlink swap,
+  even by a background process the builder left running, makes the copy fail
+  rather than reach outside the worktree.
+- **Bounds.** Each command runs in its own process group, with 1 MiB of
+  output kept. The group is killed on that cap, the file cap, 300 seconds, or
+  the command's exit.
+- **git** runs through `harbor.safe_git` (verified, pinned git directories;
+  hooks, `core.sshCommand`, credential helpers, redirects and global config
+  off) and only to the project's configured https URL, with only the project
+  token as an `http.extraheader`. A repository that rewrites URLs is refused.
+- **Credentials.** A command's environment holds only `PATH`, `HOME`, the
+  user, the locale and the Android and Xcode tool variables. A command that
+  contains or names a credential, or prints the environment, is refused, and
+  everything stored or resumed is redacted.
 
-No file tools (`ls`, `cat`, `cp`, `mv`, `rm`, `printf` ...) and no other
-redirect are delegated: a builder can do file work inside its own worktree.
+A person decides when a command is off the list, a check fails at run time,
+the same commands ran before, or the ticket has used its 3 runs.
 
-**Files.** A `FILE` must be inside the worktree, never `.git` or a protected
-path. The command never sees it. Harbor makes a fresh private directory
-(`mkdtemp`, mode 0700) under `$XDG_STATE_HOME/harbor/permission-runs` (default
-`~/.local/state/...`), which it refuses unless it is a real directory owned by
-Harbor's user with mode 0700. The command reads or writes only a copy there,
-and runs with that directory as its working directory. Harbor copies the file
-between the worktree and that directory itself. It opens each directory from
-the worktree root down with `O_NOFOLLOW`, using descriptors (`openat` style).
-An input must be a regular file with a single link (no symlink, hard link,
-FIFO or device). An output is created fresh with `O_EXCL | O_NOFOLLOW`; an
-existing target must be a regular single-link file, which Harbor replaces.
-Files are capped at 200 MiB.
-
-**Race model.** Harbor does not assume the worktree is quiet. Every worktree
-path is resolved through descriptors at the moment Harbor copies the file, so
-a rename or symlink swap made concurrently, even by a background process the
-builder left running, makes the copy fail instead of reaching outside the
-worktree. Harbor does not check a path once and then trust it later.
-
-**Bounds.** Each command runs in its own process group. Harbor reads its
-output incrementally and keeps at most 1 MiB. It kills the whole group when
-that cap, the 200 MiB file cap or the 300-second timeout is exceeded, and when
-the command ends.
-
-**git.** Delegated git runs only through `harbor.safe_git`. Harbor verifies
-that the worktree's `.git` points at this project's own `worktrees/<name>` and
-pins `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE`. Hooks, fsmonitor,
-`ext::`, submodules, `core.sshCommand`, credential helpers, pack hooks and
-redirects are off, and the global and system config are not read. `fetch` and
-`push` go to the project's configured https URL (the one device proof fetches
-from), never to what the repository's config says. They authenticate with the
-project token only, as an `http.extraheader` in git's environment. A
-repository whose config rewrites URLs (`url.*.insteadOf`) is refused.
-
-**curl.** Harbor resolves the host first and refuses it if any address is
-loopback, link-local (cloud metadata), private, reserved, multicast or an IPv6
-prefix that reaches IPv4 (NAT64, 6to4, Teredo, IPv4-compatible). It then pins
-curl to the checked address (`--resolve`) and runs it with `-q` (no
-`.curlrc`), no redirects and `--max-filesize`.
-
-**Credentials.** A command's environment has `PATH`, `HOME`, the user and
-locale, and the Android and Xcode tool variables only. It has no credential and
-no Harbor setting. A command that contains a credential value (or its
-reversed, hex or base64 spelling), names a credential variable, or prints the
-environment is refused. Output, commands and reasons are redacted of every
-token spelling before Harbor stores them in `permission_delegations`, posts
-the Linear comment or resumes the builder.
-
-**When a person is asked.** Harbor asks a person when:
-- a command is not on the list;
-- a check fails when the command runs;
-- the program is missing;
-- the same commands already ran and the builder is blocked again (redelivering the very same blocked result after a successful resume is a no-op);
-- the ticket has used its 3 delegated runs.
-
-A command that runs and exits non-zero is reported to the builder, not to a
-person.
-
-**What a new user needs:** `delegate_permissions = true`, then restart
-`harbor start`. No model provider is needed. A delegated `fetch` or `push`
-also needs the project's GitHub repository and token. `harbor doctor` prints
-`Permission delegation:`. Verified on macOS with throwaway repositories and a
-fake `adb`; not run on Linux, with real devices, or against GitHub Enterprise
-Server.
+`harbor doctor` prints `Permission delegation:`. This was verified on macOS
+with throwaway repositories and a fake `adb`, not on Linux or real devices.
 
 ## Verification map
 

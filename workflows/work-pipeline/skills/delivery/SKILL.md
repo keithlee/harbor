@@ -75,17 +75,13 @@ environment failure you cannot work around. Never block on Harbor bookkeeping, a
 model settings. Include concrete options and a recommendation. First Mate monitors blocked runs
 and may resume you with an instruction or start a fresh session.
 
-When your permissions or sandbox deny a command or tool, never ask a person to widen them. Finish
-everything else first, then report `kind = "permission_blocker"` with `commands` (the exact shell
-commands, one program per entry with no `&&`, `|`, `;` or `$`), `cwd` (relative to the worktree, or
-null) and the literal denial as `evidence`. Harbor runs only read-only git, `git fetch origin`,
-`git push origin HEAD:refs/heads/harbor/<ticket>` (your own branch, exactly that form), adb device
-commands, `xcrun simctl list` and screenshots, and curl GET requests to public hosts. It runs no file
-tools: do file work in the worktree yourself. Paths stay inside the worktree and never name `.git`; no
-credentials, environment printing or the GitHub CLI. When the project sets
-`decisions.delegate_permissions = true`, Harbor runs them itself outside your sandbox and resumes this
-session with their exit codes and output; anything else goes to a person. Other blocker kinds set
-`commands` and `cwd` to null.
+When your sandbox stops you reaching the project's remote, a device or the iOS Simulator, never ask a
+person to widen your permissions. Finish everything else, then report `kind = "permission_blocker"` with
+`commands` (one program each, no `&&`, `|`, `;` or `$`), `cwd` and the literal denial as `evidence`.
+Harbor runs only `git fetch origin`, `git push origin HEAD:refs/heads/harbor/<ticket>`, adb device and
+screenshot commands and `xcrun simctl` screenshots, never file tools, curl or scripts; with
+`decisions.delegate_permissions = true` it runs them itself and resumes you with their output. Other
+blocker kinds set `commands` and `cwd` to null.
 
 Return the run-result schema with the actual PR URL, status, waiting_on and a concrete next_action.
 Stop child agents and commands before reporting completion. Harbor owns worktree cleanup; never force-remove it.

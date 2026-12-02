@@ -1358,7 +1358,7 @@ class UnblockLadder:
             if delegated is not None:
                 return delegated
         if delegation_refusal is not None:
-            # A permission denial is not a policy question: once First Mate
+            # A permission denial is not a policy question: once Harbor
             # could not run the commands, only a person can.
             triage_result = TriageResult("escalate", reason=delegation_refusal)
         elif self._prior_rung_one(ticket_id, kind) >= self.rung_one_cap:
@@ -1516,26 +1516,11 @@ class UnblockLadder:
         )
 
     async def _delegate(
-        self,
-        ticket: Mapping[str, Any],
-        run: Mapping[str, Any],
-        final: Mapping[str, Any],
-        blocker_value: Mapping[str, Any],
-        *,
-        ticket_id: str,
-        run_id: str,
-        kind: str,
-        question: str,
-        worktree: Path | None,
-        authority_repo: Path | None,
-        progress: dict[str, bool],
+        self, ticket: Mapping[str, Any], run: Mapping[str, Any], final: Mapping[str, Any],
+        blocker_value: Mapping[str, Any], *, ticket_id: str, run_id: str, kind: str, question: str,
+        worktree: Path | None, authority_repo: Path | None, progress: dict[str, bool],
     ) -> tuple[UnblockResult | None, str | None]:
-        """Run a permission-blocked command list with Harbor's own executor (no model, no shell).
-
-        Returns the resumed result, or the reason it fell through to a person.
-        Every refusal is decided before anything runs, except a check that fails
-        immediately before a command runs, which is recorded on the receipt.
-        """
+        """Run a permission-blocked command list with Harbor's own executor; the result, or why a person decides."""
 
         from harbor import permission_delegation as delegation
 
@@ -1551,11 +1536,9 @@ class UnblockLadder:
         if authority_repo is not None:
             protected += _protected_from_agents(Path(authority_repo))
         from harbor.operator_guard import command_refusal
-        from harbor.permission_executor import ticket_branch as branch_of
-        # The branch Harbor created for this ticket's worktree: the only one a delegated push may update.
-        ticket_branch = branch_of(ticket_id)
+        from harbor.permission_executor import ticket_branch
         refusal = command_refusal(commands, cwd, root, protected=protected, secrets=secrets,
-                                  base_branch=self.base_branch, ticket_branch=ticket_branch)
+                                  base_branch=self.base_branch, ticket_branch=ticket_branch(ticket_id))
         if refusal is None and not cwd.is_dir():
             refusal = f"the requested working directory {cwd} does not exist"
         if refusal is not None:

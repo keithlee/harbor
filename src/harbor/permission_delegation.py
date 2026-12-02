@@ -1,30 +1,14 @@
-"""Permission blockers: Harbor runs a builder's denied commands itself, before asking a person.
+"""Permission blockers: which blockers Harbor may run itself, their ledger receipts, and redaction.
 
-A sandboxed builder (Codex, or Claude with ``[builder] sandbox = true``)
-cannot run some commands at all: ``adb`` and ``xcrun simctl`` cannot reach
-their system services, and writes outside the worktree are denied. A Claude
-builder's permission mode (``dontAsk``, or the ``auto`` classifier) can also
-refuse a command. The builder reports such a command as a
-``permission_blocker`` with the exact ``commands`` and ``cwd`` it needed. When
-the project opts in (``[decisions] delegate_permissions = true``), the unblock
-ladder checks them against :mod:`harbor.operator_guard`'s allowlist and
-:class:`harbor.permission_executor.CommandExecutor` runs them, with no model
-and no shell, instead of paging a person.
-
-This module holds what that needs besides the execution itself: which
-blockers qualify, the ledger receipts (one per delegated command list, with
-redacted commands and output), redaction of credential values and their
-encoded spellings, and the text handed back to the resumed builder. Repeats,
-the per-ticket cap and any refusal fall through to the ordinary human
-escalation.
+The commands are checked by :mod:`harbor.operator_guard` and run by
+:class:`harbor.permission_executor.CommandExecutor`, with no model and no
+shell. Repeats, the per-ticket cap and any refusal go to a person.
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
-import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -32,27 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from harbor.operator_guard import MAX_COMMAND_CHARS
+MAX_DELEGATIONS_PER_TICKET = 3  # a ticket that keeps needing them has a problem a person should see
+MAX_OUTPUT_CHARS = 4_000  # per stream, per command, in receipts and in the resume text
 
-# A ticket that keeps needing delegated runs has a problem a person should see.
-MAX_DELEGATIONS_PER_TICKET = 3
-# Per stream, per command, in receipts and in the text handed back to the builder.
-MAX_OUTPUT_CHARS = 4_000
-
-# An env_blocker is delegated only when its own words say a permission or
-# sandbox denial stopped it, and it names the commands.
-DENIAL_MARKERS = (
-    "operation not permitted",
-    "permission denied",
-    "permission was denied",
-    "not permitted",
-    "denied by",
-    "was denied",
-    "sandbox",
-    "dontask",
-    "don't-ask",
-    "don't ask",
-)
+# An env_blocker is delegated only when its own words report a permission or sandbox denial.
+DENIAL_MARKERS = ("operation not permitted", "permission denied", "permission was denied", "not permitted",
+                  "denied by", "was denied", "sandbox", "dontask", "don't-ask", "don't ask")
 _SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|"
                           r"SESSION_KEY|_DSN$|DATABASE_URL")
 _URL_USERINFO = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s@]+@", re.IGNORECASE)
@@ -68,10 +37,7 @@ def blocker_commands(blocker: Mapping[str, Any]) -> tuple[str, ...]:
     """The exact shell commands a blocker asks Harbor to run, in order."""
 
     value = blocker.get("commands")
-    if isinstance(value, str):
-        value = [value]
-    if not isinstance(value, (list, tuple)):
-        return ()
+    value = [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else []
     return tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
 
 
@@ -82,15 +48,10 @@ def _kind(blocker: Mapping[str, Any]) -> str:
 def is_delegable(blocker: Mapping[str, Any]) -> bool:
     """Whether this blocker is a permission/sandbox denial with commands to run."""
 
-    if not blocker_commands(blocker):
-        return False
     kind = _kind(blocker)
-    if kind == "permission_blocker":
-        return True
-    if kind != "env_blocker":
-        return False
     text = " ".join(_text(blocker.get(key)) for key in ("question", "evidence")).casefold()
-    return any(marker in text for marker in DENIAL_MARKERS)
+    return bool(blocker_commands(blocker)) and (kind == "permission_blocker" or (
+        kind == "env_blocker" and any(marker in text for marker in DENIAL_MARKERS)))
 
 
 def secret_values(env: Mapping[str, str], names: Iterable[str] = ()) -> tuple[str, ...]:
@@ -107,13 +68,7 @@ def secret_values(env: Mapping[str, str], names: Iterable[str] = ()) -> tuple[st
 
 
 def _encoded_forms(secret: str) -> set[str]:
-    """Spellings of ``secret`` a command could print: reversed, hex, and base64 at any byte alignment.
-
-    Base64 of a longer stream that contains the secret shifts with the bytes in
-    front of it, so for each of the three alignments only the characters that
-    depend on the secret's bytes alone are kept; that stable middle appears in
-    any encoding of a stream holding the secret at that alignment.
-    """
+    """Reversed, hex, and base64 at each byte alignment (only the characters that depend on the secret alone)."""
 
     import base64
 
@@ -143,9 +98,7 @@ def redact(text: str, secrets: Sequence[str]) -> str:
 
 def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     text = _text(text)
-    if len(text) <= limit:
-        return text
-    return text[:limit] + f"\n[... {len(text) - limit} more characters truncated by Harbor]"
+    return text if len(text) <= limit else text[:limit] + f"\n[... {len(text) - limit} more characters truncated]"
 
 
 def request_digest(commands: Sequence[str], cwd: Path) -> str:
@@ -157,21 +110,10 @@ def receipts_schema(connection: Any) -> None:
     """Operational receipts only: what ran, where, and how it ended (outputs truncated and redacted)."""
 
     connection.execute("""CREATE TABLE IF NOT EXISTS permission_delegations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ticket TEXT NOT NULL,
-        run_id TEXT,
-        digest TEXT NOT NULL,
-        final_digest TEXT,
-        cwd TEXT NOT NULL,
-        commands_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        reason TEXT,
-        results_json TEXT,
-        model TEXT,
-        resumed INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        finished_at TEXT,
-        UNIQUE(ticket, digest))""")
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id TEXT, digest TEXT NOT NULL,
+        final_digest TEXT, cwd TEXT NOT NULL, commands_json TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+        results_json TEXT, model TEXT, resumed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+        finished_at TEXT, UNIQUE(ticket, digest))""")
     connection.commit()
 
 
@@ -193,8 +135,7 @@ def _now() -> str:
 class Claim:
     receipt_id: int | None
     refusal: str | None = None
-    # Set when this exact blocked result was already delegated and the builder resumed.
-    replay_of: int | None = None
+    replay_of: int | None = None  # this exact blocked result was already delegated and resumed
 
 
 def claim(connection: Any, ticket: str, run_id: str, digest: str, cwd: Path, commands: Sequence[str],
@@ -203,19 +144,14 @@ def claim(connection: Any, ticket: str, run_id: str, digest: str, cwd: Path, com
 
     receipts_schema(connection)
     with connection:
-        existing = connection.execute(
-            "SELECT id, status, final_digest, resumed FROM permission_delegations WHERE ticket=? AND digest=?",
-            (ticket, digest),
-        ).fetchone()
+        existing = connection.execute("SELECT id, status, final_digest, resumed FROM permission_delegations "
+                                      "WHERE ticket=? AND digest=?", (ticket, digest)).fetchone()
         if existing is not None:
             if final and existing[2] == final and existing[1] == "ran" and existing[3]:
                 return Claim(None, replay_of=int(existing[0]))
             return Claim(None, f"Harbor already handled these exact commands for {ticket} "
                                f"(receipt #{existing[0]}, {existing[1]}); Harbor does not run them twice")
-        count = connection.execute(
-            "SELECT COUNT(*) FROM permission_delegations WHERE ticket=?", (ticket,),
-        ).fetchone()[0]
-        if count >= cap:
+        if connection.execute("SELECT COUNT(*) FROM permission_delegations WHERE ticket=?", (ticket,)).fetchone()[0] >= cap:
             return Claim(None, f"the per-ticket cap of {cap} delegated command runs is reached")
         cursor = connection.execute(
             "INSERT OR IGNORE INTO permission_delegations(ticket, run_id, digest, final_digest, cwd, commands_json,"
@@ -256,29 +192,13 @@ class OperatorOutcome:
 def results_text(outcome: OperatorOutcome) -> str:
     """The results as the builder reads them in its resumed session."""
 
-    parts = []
-    for item in outcome.results:
-        parts.append(
-            f"$ {item['command']}\nexit code: {item['exit_code']}\n"
-            f"stdout:\n{item['stdout'] or '(empty)'}\nstderr:\n{item['stderr'] or '(empty)'}"
-        )
-    return "\n\n".join(parts)
+    return "\n\n".join(f"$ {item['command']}\nexit code: {item['exit_code']}\nstdout:\n{item['stdout'] or '(empty)'}"
+                       f"\nstderr:\n{item['stderr'] or '(empty)'}" for item in outcome.results)
 
 
-def operator_for(
-    *,
-    enabled: bool,
-    env: Mapping[str, str] | None = None,
-    secret_names: Iterable[str] = (),
-    repo: Any = None,
-    base_branch: str = "main",
-) -> tuple[Any, str]:
-    """The project's command executor, or None, with a one-line explanation either way.
-
-    No model is involved, so any project can turn it on; it only needs the
-    operator's checkout for git commands and Harbor's configured repository
-    URL for a fetch or push (see harbor.permission_executor).
-    """
+def operator_for(*, enabled: bool, env: Mapping[str, str] | None = None, secret_names: Iterable[str] = (),
+                 repo: Any = None, base_branch: str = "main") -> tuple[Any, str]:
+    """The project's command executor (no model is involved), or None, with a one-line explanation."""
 
     if not enabled:
         return None, "off (set [decisions] delegate_permissions = true to let Harbor run permission-blocked commands)"
@@ -290,37 +210,14 @@ def operator_for(
 
 
 def github_operator_env(child_env: Mapping[str, str], environ: Mapping[str, str]) -> dict[str, str]:
-    """The builder's GitHub settings, plus the project's token under the variable it names.
-
-    Like every GitHub-facing part of Harbor (harbor.github_token), the executor
-    uses one token per project: the variable ``HARBOR_GITHUB_TOKEN_ENV``
-    names. It only ever reaches git's fetch or push, as a header passed by
-    environment; no delegated command gets it. Nothing is copied to the GitHub
-    CLI's own variables, because Harbor never runs it.
-    """
+    """The builder's GitHub settings plus the project's token (one per project, #50), for git's fetch and push only."""
 
     env = {str(k): str(v) for k, v in child_env.items()}
-    name = env.get("HARBOR_GITHUB_TOKEN_ENV", "")
-    token = environ.get(name, "") if name else ""
-    if token:
-        env[name] = token
+    if (name := env.get("HARBOR_GITHUB_TOKEN_ENV", "")) and environ.get(name):
+        env[name] = environ[name]
     return env
 
 
-__all__ = [
-    "MAX_DELEGATIONS_PER_TICKET",
-    "OperatorOutcome",
-    "blocker_commands",
-    "claim",
-    "finish",
-    "github_operator_env",
-    "is_delegable",
-    "operator_for",
-    "receipts_schema",
-    "redact",
-    "request_digest",
-    "final_digest",
-    "mark_resumed",
-    "results_text",
-    "secret_values",
-]
+__all__ = ["MAX_DELEGATIONS_PER_TICKET", "OperatorOutcome", "blocker_commands", "claim", "final_digest", "finish",
+           "github_operator_env", "is_delegable", "mark_resumed", "operator_for", "receipts_schema", "redact",
+           "request_digest", "results_text", "secret_values"]

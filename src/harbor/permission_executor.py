@@ -1,37 +1,11 @@
-"""Harbor runs a builder's permission-blocked commands itself: no model, no shell.
+"""Harbor runs a builder's permission-blocked commands itself: argv lists, no shell, no model.
 
-Each command was checked by :mod:`harbor.operator_guard`. Harbor plans it
-again, then runs it with ``subprocess``: an argv list, ``shell=False``, in a
-new process group, one command at a time. Output is read incrementally up to
-a byte cap; a command that exceeds the cap or its timeout is killed with its
-whole process group. Exit codes and output are the processes' own, redacted
-before Harbor stores them or hands them to the builder.
-
-**Files never pass through a builder-controlled path.** A command that reads
-or writes a worktree file (``adb push``/``install``/``pull``,
-``adb exec-out screencap -p > FILE``, ``xcrun simctl io … screenshot``,
-``curl -o``) works on a private copy in a fresh ``mkdtemp`` directory (mode
-0700) under Harbor's state directory, which no sandboxed builder can write.
-Harbor itself moves the file between that directory and the worktree. It
-walks from the worktree root one component at a time with ``O_NOFOLLOW``
-directory descriptors (``openat`` style), so a symlink anywhere on the path,
-however late it appears, fails the open instead of being followed. An input
-must be a regular file with one link (no FIFO, device or hard link). An output
-is created fresh with ``O_CREAT | O_EXCL | O_NOFOLLOW``; an existing target
-must be a regular single-link file, which Harbor unlinks first.
-
-**Race model.** The builder is blocked while this runs, but Harbor does not
-rely on that: every worktree path is resolved through descriptors at the
-moment of use, so a concurrent rename or symlink swap makes the copy fail
-rather than reach outside the worktree. Commands never receive a worktree
-path, and non-git commands run with the private directory as their cwd.
-
-**git** runs only through :mod:`harbor.safe_git`: verified and pinned git
-directories, hooks, fsmonitor, ``ext::``, submodules, ssh commands, credential
-helpers and redirects off, and no global or system config. ``fetch`` and
-``push`` go to the project's configured URL with only the project token (an
-``http.extraheader`` in git's environment). **curl** is pinned to an address
-Harbor resolved and found public, with no ``.curlrc`` and no redirects.
+Each command runs in its own process group with capped output and a timeout,
+and the whole group is killed afterwards. A command never sees a worktree
+path. It writes into a fresh private directory, and Harbor copies the file in
+through ``O_NOFOLLOW`` directory descriptors at the moment of use. git runs
+only through :mod:`harbor.safe_git`, to the project's configured URL, with
+only the project token.
 """
 
 from __future__ import annotations
@@ -41,24 +15,17 @@ import os
 import selectors
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from harbor.operator_guard import (
-    COMMAND_TIMEOUT_SECONDS,
-    REMOTE,
-    Plan,
-    blocked_address,
-    plan_command,
-    worktree_path,
-)
+from harbor.operator_guard import COMMAND_TIMEOUT_SECONDS, REMOTE, Plan, plan_command, worktree_path
 from harbor.permission_delegation import _ALWAYS_SECRET, OperatorOutcome, redact, secret_values, truncate
 
 # What the commands Harbor runs may see: where programs and platform tools
@@ -69,7 +36,7 @@ ENV_PASSTHROUGH = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ",
 GIT_NEUTRAL = ("-c", "credential.helper=", "-c", "core.sshCommand=", "-c", "uploadpack.packObjectsHook=",
                "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always")
 MAX_CAPTURE_BYTES = 1 << 20  # stdout plus stderr kept from one command
-MAX_FILE_BYTES = 200 << 20  # a file copied into or out of the worktree
+MAX_FILE_BYTES = 200 << 20  # a file a command writes for the worktree
 
 
 class _Unsafe(ValueError):
@@ -98,11 +65,10 @@ def _walk(worktree: Path, relative: str) -> tuple[int, str]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-    except OSError as exc:
+    except BaseException as exc:
         os.close(fd)
-        raise _Unsafe(f"{relative}: a directory on the way is missing or is a symlink ({exc.strerror})") from exc
-    except BaseException:
-        os.close(fd)
+        if isinstance(exc, OSError):
+            raise _Unsafe(f"{relative}: a directory on the way is missing or is a symlink ({exc.strerror})") from exc
         raise
     return fd, parts[-1]
 
@@ -116,59 +82,27 @@ def _copy(src: int, dst: int) -> None:
         os.write(dst, chunk)
 
 
-def read_into(worktree: Path, relative: str, dest: Path) -> None:
-    """Copy a regular, single-link worktree file to ``dest`` (Harbor's private directory)."""
-
-    parent, name = _walk(worktree, relative)
-    try:
-        try:
-            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        except OSError as exc:
-            raise _Unsafe(f"{relative} cannot be opened without following a link ({exc.strerror})") from exc
-        try:
-            info = os.fstat(src)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise _Unsafe(f"{relative} is not a regular file with a single link")
-            dst = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                _copy(src, dst)
-            finally:
-                os.close(dst)
-        finally:
-            os.close(src)
-    finally:
-        os.close(parent)
-
-
 def write_from(source: Path, worktree: Path, relative: str) -> None:
     """Create ``relative`` in the worktree with ``source``'s bytes, replacing only a regular single-link file."""
 
-    src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
+    with ExitStack() as stack:
+        src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, src)
         if not stat.S_ISREG(os.fstat(src).st_mode):
             raise _Unsafe("the command did not produce a regular file")
         parent, name = _walk(worktree, relative)
+        stack.callback(os.close, parent)
+        with suppress(FileNotFoundError):
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise _Unsafe(f"{relative} exists and is not a regular file with a single link")
+            os.unlink(name, dir_fd=parent)
         try:
-            try:
-                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                info = None
-            if info is not None:
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise _Unsafe(f"{relative} exists and is not a regular file with a single link")
-                os.unlink(name, dir_fd=parent)
-            try:
-                dst = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
-            except OSError as exc:
-                raise _Unsafe(f"{relative} changed while Harbor was writing it ({exc.strerror})") from exc
-            try:
-                _copy(src, dst)
-            finally:
-                os.close(dst)
-        finally:
-            os.close(parent)
-    finally:
-        os.close(src)
+            dst = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
+        except OSError as exc:
+            raise _Unsafe(f"{relative} changed while Harbor was writing it ({exc.strerror})") from exc
+        stack.callback(os.close, dst)
+        _copy(src, dst)
 
 
 def run_bounded(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout: float,
@@ -227,14 +161,11 @@ def run_bounded(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
 class CommandExecutor:
     """Runs checked commands for permission blockers. Nothing here asks a model anything."""
 
-    # The project's GitHub settings (HARBOR_GIT_FETCH_URL, HARBOR_GITHUB_TOKEN_ENV and
-    # the token under that name), from github_operator_env.
-    env: Mapping[str, str] = field(default_factory=dict)
+    env: Mapping[str, str] = field(default_factory=dict)  # github_operator_env: fetch URL and project token
     secret_names: tuple[str, ...] = ()
     repo: Path | None = None  # the operator's checkout; a worktree's git metadata must belong to it
     base_branch: str = "main"
-    # Where private per-command directories are made (default: $XDG_STATE_HOME/harbor/permission-runs).
-    private_root: Path | None = None
+    private_root: Path | None = None  # default: $XDG_STATE_HOME/harbor/permission-runs
     timeout_seconds: float = COMMAND_TIMEOUT_SECONDS
     model: str = ""  # receipts keep a model column; Harbor's own runs leave it empty
 
@@ -303,10 +234,6 @@ class CommandExecutor:
 
     def _execute(self, plan: Plan, cwd: Path, worktree: Path, private: Path) -> tuple[int, str, str]:
         argv, stdout_file, output = list(plan.argv), None, None
-        for number, (index, word) in enumerate(plan.inputs):
-            copy = private / f"input-{number}{PurePosixPath(word).suffix}"
-            read_into(worktree, worktree_path(word, cwd, worktree), copy)
-            argv[index] = str(copy)
         if plan.output is not None:
             index, word = plan.output
             output = (private / f"output{PurePosixPath(word).suffix}", worktree_path(word, cwd, worktree))
@@ -318,8 +245,6 @@ class CommandExecutor:
             argv, env, run_in = self._git(plan, worktree)
         else:
             env, run_in = self.environment(private), private
-            if plan.kind == "curl":
-                argv = self._curl(plan, argv)
         found = shutil.which(argv[0], path=env.get("PATH", os.defpath))
         if found is None:
             raise _Unsafe(f"{argv[0]} is not installed on Harbor's PATH")
@@ -330,7 +255,7 @@ class CommandExecutor:
         return code, out, err
 
     def _git(self, plan: Plan, worktree: Path) -> tuple[list[str], dict[str, str], Path]:
-        from harbor.safe_git import IGNORE_SUBMODULES, git_argv, git_env, safe_path, worktree_git_dirs
+        from harbor.safe_git import git_argv, git_env, safe_path, worktree_git_dirs
 
         if self.repo is None:
             raise _Unsafe("Harbor does not know the project's checkout, so it runs no git here")
@@ -340,8 +265,6 @@ class CommandExecutor:
         env.update(GIT_DIR=str(git_dir), GIT_COMMON_DIR=str(common), GIT_WORK_TREE=str(work),
                    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         args = list(plan.argv[1:])
-        if args[0] == "status":
-            args.insert(1, IGNORE_SUBMODULES)
         if plan.network:
             url = str(self.env.get("HARBOR_GIT_FETCH_URL") or "")
             if urlsplit(url).scheme != "https":
@@ -357,24 +280,5 @@ class CommandExecutor:
             env.update(_auth_env(url, self._token() or None))
         return git_argv(*GIT_NEUTRAL, *args, network=plan.network), env, work
 
-    def _curl(self, plan: Plan, argv: list[str]) -> list[str]:
-        pins = []
-        for url in plan.urls:
-            parts = urlsplit(url)
-            host, port = parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80)
-            try:
-                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            except OSError as exc:
-                raise _Unsafe(f"cannot resolve {host}: {exc}") from exc
-            addresses = sorted({info[4][0] for info in infos})
-            if not addresses or any(blocked_address(address) for address in addresses):
-                raise _Unsafe(f"{host} resolves to a loopback, link-local, private or reserved address")
-            first = addresses[0]
-            pins += ["--resolve", f"{host}:{port}:{'[' + first + ']' if ':' in first else first}"]
-        # -q first: no .curlrc. No redirects, no globs, http(s) only, pinned to the checked address.
-        return ["curl", "-q", "--proto", "=http,https", "--max-redirs", "0", "-g",
-                "--max-filesize", str(MAX_FILE_BYTES), *pins, *argv[1:]]
 
-
-__all__ = ["CommandExecutor", "ENV_PASSTHROUGH", "GIT_NEUTRAL", "read_into", "run_bounded", "ticket_branch",
-           "write_from"]
+__all__ = ["CommandExecutor", "ENV_PASSTHROUGH", "GIT_NEUTRAL", "run_bounded", "ticket_branch", "write_from"]
