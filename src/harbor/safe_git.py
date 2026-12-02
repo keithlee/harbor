@@ -306,9 +306,13 @@ def run_git_batch(repo: str | Path, *args: str, input: bytes, timeout: float | N
 
 def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout: float | None = None,
                      check: bool = False, environ: Mapping[str, str] | None = None,
-                     index_file: str | Path | None = None, input: str | None = None) -> subprocess.CompletedProcess[str]:
+                     index_file: str | Path | None = None, input: str | None = None,
+                     errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened, credential-free git in a builder ``worktree`` of ``repo``, pinned to verified git dirs.
 
+    With ``errors`` (``"replace"``, say) output is decoded as UTF-8 with that
+    handler, so a caller reading path names survives non-UTF-8 names; without
+    it, the locale encoding is used strictly, as before.
     Raises :class:`UnsafeGitDirectory` without running git when the worktree's
     metadata does not belong to ``repo``.  ``index_file`` replaces the
     worktree's own index (which the builder can write) with one Harbor made.
@@ -328,7 +332,8 @@ def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout
     scratch = ("-c", "core.splitIndex=false", "-c", "index.skipHash=false") if index_file is not None else ()
     return subprocess.run(
         git_argv(*scratch, *args), cwd=str(work), env=env, input=input,
-        capture_output=True, text=True, timeout=timeout, check=check,
+        capture_output=True, text=True, encoding="utf-8" if errors else None, errors=errors,
+        timeout=timeout, check=check,
     )
 
 

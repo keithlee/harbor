@@ -64,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands.choices["status"].add_argument("--json", action="store_true", help="print machine-readable status")
     commands.choices["facts"].add_argument("--json", action="store_true", help="print machine-readable PR facts")
+    decisions = commands.add_parser("decisions", help="audit the auto-accept risk decisions Harbor recorded")
+    decision_commands = decisions.add_subparsers(dest="decisions_command", required=True)
+    audit = decision_commands.add_parser(
+        "audit", help="list every recorded auto-accept classification, accepted or escalated (read-only)",
+    )
+    audit.add_argument("project", nargs="?", default=None, help="only this Harbor project (default: all)")
+    audit.add_argument("--since", default=None, help="only decisions since 7d, 12h, 30m or an ISO date/time")
+    audit.add_argument("--risk", choices=("low", "medium", "high"), default=None, help="only this risk level")
+    audit.add_argument("--json", action="store_true", help="print the records as JSON")
     answer = commands.add_parser("answer")
     answer.add_argument("escalation")
     answer.add_argument("text", nargs="+", help="the answer; include Citation: path:line when you have one")
@@ -806,6 +815,12 @@ async def _doctor(project_name: str) -> int:
     print(f"Workflow: {workflow.package} · {workflow.digest}")
     print(f"Models: {workflow.models_path} · controller {controller['model']} · First Mate {workflow.config['first_mate']['model']}")
     print(f"Merge authority: {workflow.config['delivery']['merge_mode']} (cooperative)")
+    from harbor.auto_accept import describe, policy_from_config
+    from harbor.decision_risk import describe_rules
+    auto_accept_policy = policy_from_config(workflow.config)
+    print(describe(auto_accept_policy))
+    if auto_accept_policy.enabled:
+        print(describe_rules(auto_accept_policy.risk_rules))
     github: dict[str, Any] | None = None
     provider = getattr(config, "builder_provider", "codex")
     if provider == "claude":
@@ -1124,10 +1139,17 @@ async def _start(
             fetch_url=_harbor_fetch_url(config),
             github_profile=profile,
         )
+    if getattr(supervisor, "unblock_ladder", None) is not None:
+        # Always set, workflow or not: the ladder's audit rows and hook
+        # receipts are filed under this project.  (An embedded test double
+        # may not take attributes.)
+        try:
+            supervisor.unblock_ladder.workflow_project = config.name
+        except (AttributeError, TypeError):
+            pass
     workflow = getattr(production_dispatcher, "workflow", None)
     if workflow is not None:
         supervisor.unblock_ladder.workflow = workflow
-        supervisor.unblock_ladder.workflow_project = config.name
     # Install the operator callbacks before the first poll can wake a builder.
     # ``Supervisor.start`` delivers started-mode wakes in the background, so
     # heartbeat and observation output are visible from the first long run.
@@ -1247,6 +1269,36 @@ async def _facts(project_name: str, *, as_json: bool = True) -> int:
         if github_client is not None:
             await github_client.close()
         db.close()
+
+
+def _decisions_audit(project: str | None, *, since: str | None, risk: str | None, as_json: bool) -> int:
+    """``harbor decisions audit``: the recorded risk classifications, oldest first."""
+
+    from harbor import decision_risk
+
+    try:
+        cutoff = decision_risk.parse_since(since)
+    except ValueError as exc:
+        print(f"Harbor: {exc}", file=sys.stderr)
+        return 2
+    path = _db_path()
+    rows: list = []
+    if path.is_file():
+        # Read-only: auditing never migrates or writes the ledger.
+        import sqlite3
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            rows = decision_risk.records(connection, project=project, since=cutoff, risk=risk)
+        except sqlite3.Error as exc:
+            print(f"Harbor: cannot read the ledger {path}: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            connection.close()
+    if as_json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        print(decision_risk.format_records(rows))
+    return 0
 
 
 async def _answer(escalation_id: str, text: str, *, project_name: str | None = None) -> int:
@@ -1490,6 +1542,8 @@ async def _async_main(args: argparse.Namespace) -> int:
             lease.release()
     if args.command == "facts":
         return await _facts(args.project, as_json=getattr(args, "json", True))
+    if args.command == "decisions":
+        return _decisions_audit(args.project, since=args.since, risk=args.risk, as_json=args.json)
     if args.command == "answer":
         return await _answer(args.escalation, " ".join(args.text), project_name=args.project)
     if args.command == "linear" and args.linear_command == "show":
