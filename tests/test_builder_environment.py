@@ -357,6 +357,24 @@ def test_a_runners_own_writable_roots_are_checked_for_every_builder(tmp_path: Pa
         builder.refuse_writable((builder.bin_dir.parent.parent,))
 
 
+def test_the_factory_refuses_a_builder_whose_writable_roots_reach_the_shim(tmp_path: Path, monkeypatch) -> None:
+    # Start only checks the configured worktree root; each builder's own
+    # writable roots (its worktree, its ledger and git directories) are checked
+    # when the factory builds it. Removing that per-builder check in
+    # build_production_dispatcher's factory must fail this test.
+    cfg, registry, ledger, db, dispatcher, factory = _started(tmp_path, monkeypatch)
+    try:
+        ok = tmp_path / "wt"
+        ok.mkdir()
+        shim_dir = Path(factory(ok, Wake(ticket={"identifier": "SAMPLE-1"}, action="build")).environment()["HARBOR_BIN"]).parent
+        # A worktree that contains the shim directory: this builder could write the shim.
+        reaching = shim_dir.parent
+        with pytest.raises(ValueError, match=f"inside {reaching.resolve()}, which builders can write"):
+            factory(reaching, Wake(ticket={"identifier": "SAMPLE-2"}, action="build"))
+    finally:
+        db.close()
+
+
 def test_an_executable_planted_on_the_builder_path_is_not_launched(tmp_path: Path, monkeypatch) -> None:
     # A builder that writes ``codex`` into a directory on its own PATH must not
     # get it run (unsandboxed, with the token) as the next builder process.
