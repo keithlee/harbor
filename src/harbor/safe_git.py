@@ -134,7 +134,10 @@ def git_env(*, network: bool = False, environ: Mapping[str, str] | None = None) 
             env[key] = value
     if "PATH" in env:
         env["PATH"] = safe_path(env["PATH"])
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    # ``GIT_NO_LAZY_FETCH``: a partial clone fetches a missing object from its
+    # promisor remote, running that remote's ``uploadpack`` from a config the
+    # builder can write.  Harbor never needs a lazy fetch.
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     if network:
         # The system config is root-owned and is where macOS sets
         # ``credential.helper=osxkeychain``; a fetch still needs it.
@@ -217,6 +220,24 @@ def worktree_git_dirs(worktree: str | Path, repo: str | Path) -> tuple[Path, Pat
     return work, admin, common
 
 
+def _remote_program_overrides(*, environ: Mapping[str, str] | None = None) -> list[str]:
+    """Pin the ssh command a ``fetch`` runs, whatever the repository config says.
+
+    The repository config is shared with builder worktrees, so a builder
+    that set ``core.sshCommand`` there would have Harbor run its command on
+    the host.  The operator's own global setting is kept, read from the
+    global config file alone.  (``remote.<name>.uploadpack`` cannot be
+    overridden with ``-c``: git uses the first value it reads.  ``run_git``
+    passes ``--upload-pack`` instead.)
+    """
+
+    configured = subprocess.run(
+        git_argv("config", "--global", "--get", "core.sshCommand"), cwd="/", env=git_env(environ=environ),
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    return ["-c", f"core.sshCommand={configured or 'ssh'}"]
+
+
 def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: bool = False,
             environ: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened git in the operator's repository ``repo``.
@@ -227,8 +248,14 @@ def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: b
     """
 
     network = args[:1] == ("fetch",) or args[:2] == ("worktree", "add")
+    overrides: list[str] = []
+    if args[:1] == ("fetch",):
+        overrides = _remote_program_overrides(environ=environ)
+        # Never the builder-writable ``remote.<name>.uploadpack``, which local
+        # and ssh transports run through the shell.
+        args = ("fetch", "--upload-pack=git-upload-pack", *args[1:])
     return subprocess.run(
-        git_argv("-C", str(repo), *args, network=network),
+        git_argv("-C", str(repo), *overrides, *args, network=network),
         cwd=str(repo), env=git_env(network=network, environ=environ),
         capture_output=True, text=True, timeout=timeout, check=check,
     )

@@ -704,6 +704,26 @@ def protected_paths_at_base(repo_path: str | Path, base_sha: str, *, timeout: fl
     return _parse_protected_paths(objects.read([oid], "blob")[oid].decode("utf-8", "replace"))
 
 
+def refuse_partial_clone(repo_path: str | Path, *, timeout: float | None = 10) -> None:
+    """Fail closed when the operator's repository is configured as a partial clone.
+
+    Harbor never makes the operator's repository partial.  The setting lives
+    in the config the builder can write, and with it any read of a missing
+    object would fetch from a promisor remote whose commands are the
+    builder's.  ``GIT_NO_LAZY_FETCH`` stops that fetch; this refuses the
+    repository outright.
+    """
+
+    configured = run_git(repo_path, "config", "--get", "extensions.partialClone", timeout=timeout)
+    if configured.returncode == 0:
+        raise ChangedPathsUnobservable(
+            f"{repo_path} is configured as a partial clone (extensions.partialClone={configured.stdout.strip()}),"
+            " which Harbor never sets up"
+        )
+    if configured.returncode != 1:
+        raise ChangedPathsUnobservable(f"cannot read the configuration of {repo_path}: {configured.stderr.strip()}")
+
+
 def _differs(work: Path, path: str, mode: str, oid: str, algorithm: str) -> bool:
     """Whether the work tree's ``path`` is not the base entry ``(mode, oid)``, hashed by Harbor, not git.
 
@@ -789,6 +809,7 @@ def observed_changed_paths(
     base is Harbor's recorded commit, never a ref the builder can move.
     """
 
+    refuse_partial_clone(repo_path, timeout=timeout)
     objects = _VerifiedObjects(repo_path, base_sha, timeout=timeout)
     base = objects.tree()
     work = worktree_git_dirs(worktree, repo_path)[0]
@@ -818,10 +839,11 @@ def observed_changed_paths(
         git("update-index", "-z", "--index-info", input=listing)
         paths += git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
                      base_sha, "HEAD", "--", fresh=False)
-        paths += git("ls-files", "-z", "--others", "--exclude-standard")
+        untracked = git("ls-files", "-z", "--others", "--exclude-standard")
         specs = _protected_pathspecs(protected)
         if specs:
-            paths += git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *specs)
+            untracked += git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *specs)
+        paths += untracked
     try:
         hidden = hidden_index_entries(worktree, repo_path, timeout=timeout)
     except subprocess.CalledProcessError as exc:
@@ -1619,6 +1641,7 @@ class UnblockLadder:
             # Prove the worktree's git metadata is this repository's before
             # anything else, without running git.
             worktree_git_dirs(run_repo, repo)
+            refuse_partial_clone(repo)
             base_sha = recorded_base_sha(self.db, repo, run_repo, ticket_id)
             if base_sha is None:
                 raise ChangedPathsUnobservable(

@@ -121,7 +121,7 @@ def assert_clean_env(calls: list[dict], *, pinned: bool = True) -> None:
         assert not leaked, f"{argv} got Harbor's secrets: {leaked}"
         assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
         assert {k for k in env if k.startswith("GIT_")} <= {
-            "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS",
+            "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH",
             "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
         if "GIT_INDEX_FILE" in env:  # only ever Harbor's own scratch index, outside the worktree
             assert "harbor-unblock-index-" in env["GIT_INDEX_FILE"], argv
@@ -259,7 +259,7 @@ def test_worktree_create_keeps_credentials_only_for_fetch_and_worktree_add(proje
     for call in network:
         assert call["env"].get("GH_TOKEN") == TOKEN  # the operator's credential helper may need it
         assert "LINEAR_API_KEY" not in call["env"] and "ANTHROPIC_API_KEY" not in call["env"]
-        assert not {k for k in call["env"] if k.startswith("GIT_")} - {"GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS"}
+        assert not {k for k in call["env"] if k.startswith("GIT_")} - {"GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH"}
     assert_clean_env([c for c in spy if c not in network], pinned=False)
 
 
@@ -321,7 +321,7 @@ def test_git_env_keeps_only_what_local_git_needs() -> None:
                "GIT_DIR": "/evil", "GIT_CONFIG_PARAMETERS": "'core.fsmonitor=/evil'", "GIT_SSH_COMMAND": "evil"}
     local = git_env(environ=environ)
     assert local == {"PATH": "/bin", "HOME": "/h", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-                     "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+                     "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
     network = git_env(network=True, environ=environ)
     assert network["GH_TOKEN"] == TOKEN and network["STRIPE_SECRET"] == "x"
     assert not {"LINEAR_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GIT_DIR", "GIT_CONFIG_PARAMETERS",

@@ -633,3 +633,67 @@ def test_a_symlinked_agents_md_that_leaves_the_tree_fails_closed(project, target
     with pytest.raises(ChangedPathsUnobservable, match="AGENTS.md"):
         handle(project, run={"id": "r", "worktree": str(wt)}, protected=(), ticket="SAMPLE-3")
     assert project.calls == []
+
+
+# --- no lazy fetch, upload-pack or ssh command of the builder's runs on the host --------------
+
+
+def plant_lazy_fetch(p: SimpleNamespace) -> Path:
+    """Make the shared repository a partial clone whose promisor remote runs a builder command."""
+
+    marker = p.tmp / "upload-pack-ran"
+    for key, value in (("core.repositoryformatversion", "1"), ("extensions.partialClone", "evil"),
+                       ("remote.evil.url", str(p.remote)), ("remote.evil.promisor", "true"),
+                       ("remote.evil.uploadpack", f"touch '{marker}'; git-upload-pack")):
+        git(p.checkout, "config", key, value)
+    return marker
+
+
+@pytest.mark.parametrize("missing", ["worktree_head", "base_object"])
+def test_a_lazy_fetch_never_runs_the_builders_upload_pack(project, missing) -> None:
+    marker = plant_lazy_fetch(project)
+    base = git(project.checkout, "rev-parse", "origin/main")
+    if missing == "worktree_head":
+        admin = Path(git(project.wt, "rev-parse", "--path-format=absolute", "--git-dir"))
+        (admin / "HEAD").write_text("ab" * 20 + "\n")
+    else:
+        tree = git(project.checkout, "rev-parse", "origin/main^{tree}")
+        loose = project.checkout / ".git" / "objects" / tree[:2] / tree[2:]
+        loose.chmod(0o644)
+        loose.unlink()
+    with pytest.raises(ChangedPathsUnobservable):
+        observed_changed_paths(project.wt, project.checkout, base, ())
+    assert not marker.exists(), "Harbor ran the builder's upload-pack through a lazy fetch"
+
+
+def test_the_ladder_refuses_a_partial_clone_harbor_did_not_make(project) -> None:
+    marker = plant_lazy_fetch(project)
+    (project.wt / "src" / "app.py").write_text("print('changed')\n")
+    with pytest.raises(ChangedPathsUnobservable, match="partialClone"):
+        handle(project)
+    assert project.calls == [] and not marker.exists()
+
+
+def test_fetching_the_base_never_runs_the_builders_upload_pack(project) -> None:
+    marker = project.tmp / "remote-command-ran"
+    git(project.checkout, "config", "remote.origin.uploadpack", f"touch '{marker}'; git-upload-pack")
+    project.manager.create("SAMPLE-9")
+    assert not marker.exists(), "Harbor ran a builder-configured upload-pack"
+
+
+def test_a_fetch_never_runs_the_builders_ssh_command(project) -> None:
+    from harbor.safe_git import run_git
+
+    marker = project.tmp / "ssh-command-ran"
+    git(project.checkout, "config", "remote.viassh.url", "ssh://127.0.0.1:1/nothing.git")
+    git(project.checkout, "config", "core.sshCommand", f"touch '{marker}'; false")
+    run_git(project.checkout, "fetch", "--quiet", "viassh", timeout=30)  # fails: nothing listens on port 1
+    assert not marker.exists(), "Harbor ran a builder-configured ssh command"
+
+
+def test_every_harbor_git_call_disables_lazy_fetch() -> None:
+    from harbor.safe_git import git_env
+
+    assert git_env()["GIT_NO_LAZY_FETCH"] == "1"
+    assert git_env(network=True)["GIT_NO_LAZY_FETCH"] == "1"
+
