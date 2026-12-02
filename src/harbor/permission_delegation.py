@@ -314,14 +314,14 @@ class ClaudeOperator:
     process_runner: ProcessRunner | None = None
 
     def command(self) -> list[str]:
-        from harbor.runner.claude import BUILDER_PERMISSION_MODE
+        from harbor.runner.claude import FIRST_MATE_PERMISSION_MODE
         # The operator exists to run what the builder's sandbox refused, so it
         # runs unsandboxed; auto mode's classifier decides each command.
         settings = {"sandbox": {"enabled": False}}
         command = [
             self.executable, "--print", "--output-format", "json",
             "--model", self.model,
-            "--permission-mode", BUILDER_PERMISSION_MODE, "--tools", OPERATOR_TOOLS,
+            "--permission-mode", FIRST_MATE_PERMISSION_MODE, "--tools", OPERATOR_TOOLS,
             "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
             "--disable-slash-commands", "--settings", json.dumps(settings),
             "--json-schema", json.dumps(RESULT_SCHEMA),
