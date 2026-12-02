@@ -11,9 +11,11 @@ there is no replacement-session fallback.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import inspect
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -28,7 +30,9 @@ from typing import Any, Literal
 from harbor.db import apply_phase7_migration
 from harbor.facts.remediation import RemediationResult, execute_remediation
 from harbor.resources import runtime_asset
-from harbor.safe_git import hidden_index_entries, main_git_dir, nul_paths, run_git, run_worktree_git, worktree_git_dirs
+from harbor.safe_git import (
+    hidden_index_entries, main_git_dir, nul_paths, run_git, run_git_batch, run_worktree_git, worktree_git_dirs,
+)
 from harbor.wake import apply_phase3_migration
 
 
@@ -586,32 +590,117 @@ def pushed_changed_paths(repo_path: str | Path, base_sha: str, head_sha: str, *,
         return nul_paths(diffed.stdout)
 
 
+class _VerifiedObjects:
+    """Objects of the operator's repository, each checked against its own id before use.
+
+    The object store is shared with every builder worktree, and git does not
+    check a blob's (or commit's) hash when it reads one, so a builder can
+    plant its own content under an id Harbor trusts.  Every object read here
+    is hashed again (SHA-1 or SHA-256, by the length of the recorded base
+    id, never by repository config) and a mismatch fails closed.
+    """
+
+    def __init__(self, repo_path: str | Path, base_sha: str, *, timeout: float | None) -> None:
+        if not _FULL_SHA.fullmatch(base_sha or ""):
+            raise ChangedPathsUnobservable("no recorded base commit for this worktree")
+        self.repo_path, self.base_sha, self.timeout = repo_path, base_sha, timeout
+        self.algorithm = "sha1" if len(base_sha) == 40 else "sha256"
+        self.width = 20 if self.algorithm == "sha1" else 32
+
+    def read(self, oids: Sequence[str], kind: str) -> dict[str, bytes]:
+        oids = list(dict.fromkeys(oids))
+        if not oids:
+            return {}
+        result = run_git_batch(self.repo_path, "cat-file", "--batch", input="".join(f"{oid}\n" for oid in oids).encode(),
+                               timeout=self.timeout)
+        if result.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot read objects at base {self.base_sha}: {result.stderr.decode(errors='replace').strip()}"
+            )
+        out, pos, objects = result.stdout, 0, {}
+        for oid in oids:
+            newline = out.find(b"\n", pos)
+            header = out[pos:newline].decode(errors="replace").split() if newline >= 0 else []
+            if len(header) != 3 or header[0] != oid or not header[2].isdigit():
+                raise ChangedPathsUnobservable(f"cannot read object {oid} at base {self.base_sha}")
+            size = int(header[2])
+            body = out[newline + 1:newline + 1 + size]
+            pos = newline + 1 + size + 1
+            digest = hashlib.new(self.algorithm, b"%s %d\0" % (header[1].encode(), len(body)) + body).hexdigest()
+            if len(body) != size or digest != oid:
+                raise ChangedPathsUnobservable(f"object {oid} at base {self.base_sha} does not match its hash")
+            if header[1] != kind:
+                raise ChangedPathsUnobservable(f"object {oid} at base {self.base_sha} is a {header[1]}, not a {kind}")
+            objects[oid] = body
+        return objects
+
+    def tree(self, *, recursive: bool = True) -> dict[str, tuple[str, str]]:
+        """``{path: (mode, oid)}`` for every non-tree entry of the base commit's tree."""
+
+        commit = self.read([self.base_sha], "commit")[self.base_sha]
+        first = commit.split(b"\n", 1)[0].decode(errors="replace")
+        root = first[5:] if first.startswith("tree ") else ""
+        if not _FULL_SHA.fullmatch(root) or len(root) != len(self.base_sha):
+            raise ChangedPathsUnobservable(f"base commit {self.base_sha} names no tree")
+        entries: dict[str, tuple[str, str]] = {}
+        level = [("", root)]
+        while level:
+            bodies = self.read([oid for _, oid in level], "tree")
+            deeper = []
+            for prefix, oid in level:
+                body, pos = bodies[oid], 0
+                while pos < len(body):
+                    space = body.index(b" ", pos)
+                    nul = body.index(b"\0", space)
+                    mode = body[pos:space].decode(errors="replace")
+                    name = body[space + 1:nul].decode("utf-8", "surrogateescape")
+                    child = body[nul + 1:nul + 1 + self.width].hex()
+                    pos = nul + 1 + self.width
+                    if name in {"", ".", "..", ".git"} or "/" in name or len(child) != 2 * self.width:
+                        raise ChangedPathsUnobservable(f"base tree {oid} has an entry git would not check out: {name!r}")
+                    if mode == "40000":
+                        if recursive:
+                            deeper.append((f"{prefix}{name}/", child))
+                    else:
+                        entries[f"{prefix}{name}"] = (mode, child)
+            level = deeper
+        return entries
+
+
+_FILE_MODES = {"100644", "100755"}
+
+
 def protected_paths_at_base(repo_path: str | Path, base_sha: str, *, timeout: float | None = 10) -> tuple[str, ...]:
     """The AGENTS.md ``protected_paths`` of the operator's repository at ``base_sha``.
 
     Read from the commit, in the operator's checkout, never from the builder's
     worktree: a builder that edits or deletes its AGENTS.md must not be able
-    to drop its own protections.  Fails closed when the commit cannot be read.
+    to drop its own protections.  Every object on the way (commit, trees,
+    blob) is checked against its id, so a planted object fails closed rather
+    than drop protections.  An AGENTS.md that is a symlink is followed to a
+    file of the same base tree; one that leads anywhere else fails closed.
     """
 
-    if not _FULL_SHA.fullmatch(base_sha or ""):
-        raise ChangedPathsUnobservable("no recorded base commit for this worktree")
-    listed = run_git(repo_path, "ls-tree", "-z", "--full-tree", base_sha, "AGENTS.md", "agents.md", timeout=timeout)
-    if listed.returncode != 0:
-        raise ChangedPathsUnobservable(f"cannot read AGENTS.md at base {base_sha}: {listed.stderr.strip()}")
-    blobs: dict[str, str] = {}
-    for record in nul_paths(listed.stdout):
-        meta, _, name = record.partition("\t")
-        fields = meta.split()
-        if len(fields) == 3 and fields[1] == "blob":
-            blobs[name] = fields[2]
-    blob = blobs.get("AGENTS.md") or blobs.get("agents.md")
-    if blob is None:
+    objects = _VerifiedObjects(repo_path, base_sha, timeout=timeout)
+    top = objects.tree(recursive=False)
+    name = "AGENTS.md" if "AGENTS.md" in top else "agents.md" if "agents.md" in top else None
+    if name is None:
         return ()
-    shown = run_git(repo_path, "cat-file", "blob", blob, timeout=timeout)
-    if shown.returncode != 0:
-        raise ChangedPathsUnobservable(f"cannot read AGENTS.md at base {base_sha}: {shown.stderr.strip()}")
-    return _parse_protected_paths(shown.stdout)
+    mode, oid = top[name]
+    if mode == "120000":
+        target = objects.read([oid], "blob")[oid].decode("utf-8", "surrogateescape")
+        resolved = posixpath.normpath(target)
+        entry = None
+        if target and not target.startswith("/") and resolved not in {".", ".."} and not resolved.startswith("../"):
+            entry = (top if "/" not in resolved else objects.tree()).get(resolved)
+        if entry is None or entry[0] not in _FILE_MODES:
+            raise ChangedPathsUnobservable(
+                f"{name} at base {base_sha} is a symlink to {target!r}, which is not a file of the base tree"
+            )
+        mode, oid = entry
+    elif mode not in _FILE_MODES:
+        raise ChangedPathsUnobservable(f"{name} at base {base_sha} is not a file (mode {mode})")
+    return _parse_protected_paths(objects.read([oid], "blob")[oid].decode("utf-8", "replace"))
 
 
 def _protected_pathspecs(patterns: Iterable[str]) -> list[str]:

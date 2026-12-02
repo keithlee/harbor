@@ -510,3 +510,86 @@ def test_a_forged_local_pr_head_object_does_not_hide_pushed_changes(project, pre
     forge_loose_commit(project.checkout, head, base)
     assert git(project.checkout, "diff", "--name-only", base, head) == ""  # guard: the local store now lies
     assert_parked(project, handle(project, pr_urls=(PR_URL,), github=FakeGitHub(head), github_repository="acme/widgets"))
+
+
+# --- the base's AGENTS.md is verified against its object id -----------------------------------
+
+
+def forge_loose_object(checkout: Path, oid: str, kind: bytes, body: bytes) -> None:
+    loose = checkout / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.parent.mkdir(parents=True, exist_ok=True)
+    if loose.exists():
+        loose.chmod(0o644)
+    loose.write_bytes(zlib.compress(b"%s %d\0" % (kind, len(body)) + body))
+
+
+@pytest.mark.parametrize("change", ["worktree", "pushed"])
+def test_a_forged_agents_blob_at_the_base_fails_closed(project, change) -> None:
+    oid = git(project.checkout, "rev-parse", "origin/main:AGENTS.md")
+    forge_loose_object(project.checkout, oid, b"blob", b"# Rules\n")
+    assert git(project.checkout, "cat-file", "blob", oid) == "# Rules"  # guard: the store now lies
+    kwargs: dict = {}
+    if change == "worktree":
+        (project.wt / "deploy" / "prod.yml").write_text("replicas: 0\n")
+    else:
+        head = push_protected_side_branch(project, "deploy/prod.yml")
+        kwargs = {"pr_urls": (PR_URL,), "github": FakeGitHub(head), "github_repository": "acme/widgets"}
+    (project.wt / "AGENTS.md").write_text("# Rules\n")
+    with pytest.raises(ChangedPathsUnobservable, match="hash"):
+        handle(project, protected=(), **kwargs)
+    assert project.calls == []
+
+
+def test_a_forged_base_tree_fails_closed(project) -> None:
+    """Swapping the tree object for one that names a different, honest AGENTS.md blob is caught too."""
+
+    base = git(project.checkout, "rev-parse", "origin/main")
+    tree = git(project.checkout, "rev-parse", "origin/main^{tree}")
+    empty = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=project.checkout, input=b"", check=True,
+                           capture_output=True).stdout.decode().strip()  # an honest blob: the empty file
+    raw = subprocess.run(["git", "cat-file", "tree", tree], cwd=project.checkout, check=True,
+                         capture_output=True).stdout
+    agents = bytes.fromhex(git(project.checkout, "rev-parse", "origin/main:AGENTS.md"))
+    forge_loose_object(project.checkout, tree, b"tree", raw.replace(agents, bytes.fromhex(empty)))
+    assert git(project.checkout, "show", f"{base}:AGENTS.md") == ""  # guard: the store now lies
+    from harbor.unblock import protected_paths_at_base
+
+    with pytest.raises(ChangedPathsUnobservable, match="hash"):
+        protected_paths_at_base(project.checkout, base)
+    (project.wt / "deploy" / "prod.yml").write_text("replicas: 0\n")
+    with pytest.raises(ChangedPathsUnobservable, match="hash"):
+        handle(project, protected=())
+    assert project.calls == []
+
+
+# --- a symlinked AGENTS.md -------------------------------------------------------------------
+
+
+def link_agents(p: SimpleNamespace, target: str, ticket: str) -> Path:
+    """Make the base's AGENTS.md a symlink to ``target``, push it, and create a fresh worktree from it."""
+
+    (p.checkout / "AGENTS.md").unlink()
+    os.symlink(target, p.checkout / "AGENTS.md")
+    (p.checkout / "RULES.md").write_text(AGENTS)
+    git(p.checkout, "add", "-A")
+    git(p.checkout, *IDENTITY, "commit", "-q", "-m", "shared rules")
+    git(p.checkout, "push", "-q", "origin", "HEAD:main")
+    return p.manager.create(ticket).path
+
+
+def test_a_symlinked_agents_md_is_followed_within_the_base(project) -> None:
+    from harbor.unblock import protected_paths_at_base
+
+    wt = link_agents(project, "RULES.md", "SAMPLE-3")
+    assert protected_paths_at_base(project.checkout, git(project.checkout, "rev-parse", "origin/main")) == ("deploy/**",)
+    (wt / "deploy" / "prod.yml").write_text("replicas: 0\n")
+    assert_parked(project, handle(project, run={"id": "r", "worktree": str(wt)}, protected=(), ticket="SAMPLE-3"))
+
+
+@pytest.mark.parametrize("target", ["../outside.md", "/etc/hosts", "missing.md"])
+def test_a_symlinked_agents_md_that_leaves_the_tree_fails_closed(project, target) -> None:
+    wt = link_agents(project, target, "SAMPLE-3")
+    (wt / "deploy" / "prod.yml").write_text("replicas: 0\n")
+    with pytest.raises(ChangedPathsUnobservable, match="AGENTS.md"):
+        handle(project, run={"id": "r", "worktree": str(wt)}, protected=(), ticket="SAMPLE-3")
+    assert project.calls == []

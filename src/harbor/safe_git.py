@@ -234,6 +234,15 @@ def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: b
     )
 
 
+def run_git_batch(repo: str | Path, *args: str, input: bytes, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
+    """Run local hardened git in the operator's repository ``repo`` with binary ``input`` and output."""
+
+    return subprocess.run(
+        git_argv("-C", str(repo), *args), cwd=str(repo), env=git_env(), input=input,
+        capture_output=True, timeout=timeout, check=False,
+    )
+
+
 def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout: float | None = None,
                      check: bool = False, environ: Mapping[str, str] | None = None,
                      index_file: str | Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -285,6 +294,6 @@ def hidden_index_entries(worktree: str | Path, repo: str | Path, *, timeout: flo
 
 __all__ = [
     "HARDENING", "IGNORE_SUBMODULES", "LOCAL_HARDENING", "UnsafeGitDirectory", "git_argv", "git_env",
-    "hidden_index_entries", "main_git_dir", "nul_paths", "run_git", "run_worktree_git", "safe_path",
+    "hidden_index_entries", "main_git_dir", "nul_paths", "run_git", "run_git_batch", "run_worktree_git", "safe_path",
     "worktree_git_dirs",
 ]
