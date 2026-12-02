@@ -82,8 +82,9 @@ Harbor's `docs/configurable-workflows.md` ("Auto-accepting the builder's first o
 destructive or access-related choice anywhere but first, since Harbor's keyword checks for those
 match words, not meaning. Keep `recommendation` short and plain, for example "Take option 1
 because it matches the ticket criteria"; conditions, caveats or mentions of other options send the
-question to a human. An auto-accepted answer does not authorize a merge, so `delivery.merge_mode`
-still decides merges.
+question to a human. An auto-accepted answer does not authorize a merge and is not an owner lgtm, so
+`delivery.merge_mode` (or a verified owner lgtm in `pre_merge` readiness) still decides merges. It grants
+no permission beyond what option 1 says.
 First Mate monitors blocked runs and may resume you with an instruction or start a fresh session.
 
 Return the run-result schema with the actual PR URL, status, waiting_on and a concrete next_action.

@@ -425,7 +425,7 @@ It only does so for a decision kind whose `recommended_option_index` is 0 and
 whose option is plain-prose ASCII. It does not do so for a blocker that touches
 a protected path, a merge-ready run, an answer a required `blocker` hook
 blocks, or past `max_auto_accepts` per run. The answer does not authorize a
-merge. Word-matching checks also send a
+merge, is not an owner lgtm, and grants no permission beyond what option 1 says. Word-matching checks also send a
 question to a human when it mentions a protected name, repeats an earlier
 auto-accepted question (80% word overlap), sounds conditional, or uses
 keywords suggesting money, deletion, credentials or gate changes. They match

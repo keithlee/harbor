@@ -1379,3 +1379,34 @@ def test_the_bundled_decision_policy_validator_accepts_an_auto_accepted_option(t
         assert result.action == "resume" and len(harness.resumed) == 1
     finally:
         harness.db.close()
+
+
+# --------------------------------------------------------------------------
+# No merge approval, gate waiver or extra permission (owner lgtm era, #70/#71)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("first_option", [
+    "LGTM, ship it as is",
+    "Approve the pull request",
+    "Run the build outside the sandbox",
+    "Grant the builder network permissions",
+    "Add the package host to the allowlist",
+    "Run the installer with sudo",
+    "Run it unsandboxed",
+])
+def test_options_that_approve_or_widen_permissions_stay_with_a_human(harness, first_option):
+    result = harness.block(blocker("Take the first option.", question="How should Harbor proceed?",
+                                   options=[first_option, "Wait"]))
+    assert result.action == "park" and harness.resumed == [] and harness.receipts() == []
+    assert "merging or lowering a gate" in harness.linear.comments[0][1]
+
+
+def test_the_answer_says_it_is_not_an_owner_approval_or_a_permission_grant(harness):
+    from harbor.pr_events import _is_owner_approval_command
+
+    result = harness.block(blocker("Option 1"))
+    assert result.action == "resume"
+    answer = harness.resumed[-1][1]
+    assert "not an owner lgtm" in answer and "grants no permission" in answer
+    for body in (answer, *(body for _, body in harness.linear.comments)):
+        assert not _is_owner_approval_command({"body": body})

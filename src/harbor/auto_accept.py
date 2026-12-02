@@ -52,7 +52,8 @@ Lexical checks (word matching; they cannot detect meaning):
   option or a question with at least 80% word overlap is left for a human;
   rewordings below that are bounded only by the per-run cap;
 * best-effort keyword heuristics for secrets, credentials, money, deleting
-  data, merging or lowering a gate.  A plain-English synonym ("Empty the
+  data, merging or lowering a gate, approving (``lgtm``), or widening the
+  builder's permissions (sandbox, allowlist, sudo).  A plain-English synonym ("Empty the
   orders table") is not recognised.
 
 Delivery:
@@ -252,13 +253,17 @@ _DOTENV_RE = re.compile(r"(?:^|[\s/'\"`(])\.env\b", re.IGNORECASE)
 # builder past it: merging, pushing to the base branch, branch protection,
 # skipping, disabling or xfailing CI/checks/tests/review, lowering coverage,
 # changing the risk tier, waiving proof, or editing protected paths, CODEOWNERS
-# or the gate configuration.
+# or the gate configuration.  Nor may it read as an approval (an owner
+# ``lgtm`` waives the human-merge gate) or widen what the builder may do
+# (sandbox, permissions, allowlists, sudo).
 _GATE_RE = re.compile(
-    r"\b(?:merg(?:e|es|ed|ing)|automerge|force push(?:es|ed|ing)?|push(?:es|ed|ing)? force|"
+    r"\b(?:merg(?:e|es|ed|ing)|automerge|lgtm|approv(?:e|es|ed|ing|al|als)|"
+    r"(?:un)?sandbox(?:es|ed|ing)?|permissions?|permit(?:s|ted|ting)?|allow ?lists?|whitelists?|sudo|"
+    r"dangerously|privileg(?:e|es|ed)|elevat(?:e|es|ed|ing)|force push(?:es|ed|ing)?|push(?:es|ed|ing)? force|"
     r"push(?:es|ed|ing)?(?: \w+){0,4} (?:to|into|onto) (?:the )?(?:main|master|base|default|trunk|release)|"
     r"branch protection|protect(?:ed|ion|ions)?|rulesets?|bypass(?:es|ed|ing)?|"
     r"skip(?:s|ped|ping)?|disabl(?:e|es|ed|ing)|ignor(?:e|es|ed|ing)|waiv(?:e|es|ed|er|ing)|xfail\w*|"
-    r"overrid(?:e|es|den|ing)|turn off|admin|ci|checks?|reviews?|reviewers?|approvals?|"
+    r"overrid(?:e|es|den|ing)|turn off|admin|ci|checks?|reviews?|reviewers?|"
     r"(?:remov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|comment(?:s|ed|ing)? out)(?: \w+){0,3} tests?|"
     r"coverage|codeowners|risk|risks|proof|proofs|gates?|readiness|workflow toml|agents md|pre merge)\b"
 )
@@ -414,7 +419,8 @@ def sensitive_reason(blocker: Mapping[str, Any]) -> str | None:
     match = _GATE_RE.search(haystack)
     if match is not None:
         return (
-            f"the option may be about merging or lowering a gate (keyword {match.group(0)!r}); Harbor's "
+            f"the option may be about merging or lowering a gate, approving, or widening the builder's "
+            f"permissions (keyword {match.group(0)!r}); Harbor's "
             "best-effort heuristics leave that to a human"
         )
     return None
@@ -801,9 +807,11 @@ def eligibility(db: Any, escalation_id: Any) -> dict[str, Any] | None:
 
 
 MERGE_NOTE = (
-    "This answer does not authorize a merge. The merge gate is unchanged: merge only when the workflow's "
-    "pre_merge readiness allows it (delivery.merge_mode = \"workflow_checked\" and an eligible risk in "
-    "auto_merge_risks); otherwise leave the merge to a human."
+    "This answer does not authorize a merge and is not an owner lgtm: it waives no merge gate. The merge gate "
+    "is unchanged: merge only when the workflow's pre_merge readiness allows it (delivery.merge_mode = "
+    "\"workflow_checked\" and an eligible risk in auto_merge_risks, or a verified owner lgtm on the PR for "
+    "the current head); otherwise leave the merge to a human. It grants no permission beyond what option 1 "
+    "itself says: no sandbox, network, allowlist or tool change."
 )
 
 

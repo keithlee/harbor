@@ -313,7 +313,11 @@ These check fields, characters and ledger state, not meaning.
 - **Merge-ready runs.** A run parked as `outcome = "parked"`,
   `waiting_on = "human"` is not auto-accepted. The answer does not authorize a
   merge: `merge_mode` and `auto_merge_risks` in `pre_merge` readiness are
-  unchanged, and the answer text says so.
+  unchanged, and the answer text says so. It is not an owner approval either:
+  only a verified owner `lgtm` issue comment on the PR waives the human-merge
+  and risk gates, and Harbor's auto-accept writes only a Linear comment and
+  the escalation's answer. It grants no permission, sandbox, network or
+  tool-access change beyond what option 1 itself says.
 - **Decision validators.** The project's `blocker` hooks (the bundled
   `decision_policy`, and any you add) run on option 1 as the decision, with
   the citation `harbor:auto-accept-first-option:escalation-<id>`, exactly as
@@ -390,7 +394,9 @@ paraphrases.
   bounded only by the per-run cap. An undelivered receipt does not trigger the
   guard.
 - **Keyword heuristics (best-effort).** Words suggesting secrets or
-  credentials, money, deleting data, merging or lowering a gate (push, merge,
+  credentials, money, deleting data, merging or lowering a gate, approving
+  (`lgtm`, approve) or widening the builder's permissions (sandbox,
+  permission, allowlist, sudo) (push, merge,
   land, ship, deploy, release, reset, force, delete, drop, wipe, purge,
   truncate, pay, buy, billing, production, branch, secret, key, token,
   password, credential, env, ci, test, check, coverage, risk, review, protect,
