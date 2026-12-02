@@ -203,30 +203,26 @@ def device_proof_report(platforms: tuple[str, ...] | list[str], system: str | No
 # Wildcards would widen a rule past the one path; a line break would end it.
 _RULE_UNSAFE = "*?[]\n\r"
 
+# Builders run plain ``harbor``: the shim ``harbor start`` puts first on PATH
+# (see ``harbor.builder_env``). One fixed rule, the same for every project.
+HARBOR_BASH_RULE = "Bash(harbor:*)"
 
-def workflow_permissions(invocation: str, package: str | Path | None, helper: str = "") -> list[str]:
+
+def workflow_permissions(package: str | Path | None, *, harbor: bool = True, helper: str = "") -> list[str]:
     """Pre-approvals a Claude builder needs to follow the delivery workflow under ``dontAsk``.
 
-    Sandboxed Bash is auto-allowed, except a command that sets ``PYTHONPATH``
-    or assigns a variable in front of an absolute executable path (directly or
-    through ``/usr/bin/env``), which is exactly what Harbor's runtime
-    invocation and its GitHub helper invocation
-    (harbor.github_rest.builder_helper_invocation) do, so those two prefixes
-    are approved literally. Read, Glob and
-    Grep are limited to the working directory, and the workflow package lives
-    outside the ticket worktree, so it is approved read-only. With
-    ``[builder] sandbox = true`` both still run inside the OS sandbox, so
-    nothing becomes writable or reachable that was not already; with the
-    default (sandbox off) they run with the operator account's access. A value
-    a rule cannot express raises instead of being widened.
+    ``harbor`` approves the fixed ``Bash(harbor:*)`` rule. ``helper`` is the
+    GitHub helper invocation (harbor.github_rest.builder_helper_invocation),
+    which assigns variables in front of an absolute executable path, so it is
+    approved literally. Read, Glob and Grep are limited to the working
+    directory, and the workflow package lives outside the ticket worktree, so it
+    is approved read-only. With ``[builder] sandbox = true`` these still run
+    inside the OS sandbox, so nothing becomes writable or reachable that was not
+    already; with the default (sandbox off) they run with the operator account's
+    access. A value a rule cannot express raises instead of being widened.
     """
 
-    allow: list[str] = []
-    invocation = invocation.strip()
-    if invocation:
-        if any(char in invocation for char in _RULE_UNSAFE):
-            raise ValueError("the Harbor runtime invocation contains a character a permission rule cannot express")
-        allow.append(f"Bash({invocation}:*)")
+    allow: list[str] = [HARBOR_BASH_RULE] if harbor else []
     helper = helper.strip()
     if helper:
         if any(char in helper for char in _RULE_UNSAFE):
@@ -272,8 +268,8 @@ def builder_shell_note(
            "With the Bash sandbox off, commands do not receive its automatic approval. ")
         + "Claude Code refuses many commands that set an environment variable. Refused forms include: "
         "`FOO=1 cmd`, `env FOO=1 cmd`, `/usr/bin/env FOO=1 cmd`, `cd dir && FOO=1 cmd`, `export FOO=1` (alone or "
-        "chained), `set -a; . ./.env.local` and `sh -c 'FOO=1 cmd'`; the only exceptions are Harbor's runtime "
-        "invocation and GitHub helper command, run exactly as given. To give your own build, test or dev-server command a variable, write it to an "
+        "chained), `set -a; . ./.env.local` and `sh -c 'FOO=1 cmd'`; the only exceptions are plain `harbor` "
+        "commands and the GitHub helper command, run exactly as given. To give your own build, test or dev-server command a variable, write it to an "
         "env file in the ticket worktree with the Write tool and let the tool read it: `.env.local` (read by Next.js, "
         "Vite and dotenv; Next.js also reads `.env.development.local`, `.env.production.local` and `.env.test.local`), "
         "or `node --env-file=.env.local script.js` for plain Node. Text that looks like an assignment inside inline "
@@ -340,8 +336,8 @@ class ClaudeRunner(CodexRunner):
     permission_mode = CLAUDE_PERMISSION_MODE_DEFAULT
     # Extra hosts derived from the project's configured endpoints (see sandbox_hosts).
     sandbox_hosts: tuple[str, ...] = ()
-    # The exact ``harbor`` runtime prefix the builder prompt tells it to use.
-    harbor_invocation: str = ""
+    # Approve plain ``harbor`` (Harbor wires this for every production builder).
+    allow_harbor: bool = False
     # The exact GitHub REST helper invocation (harbor.github_rest.builder_helper_invocation).
     github_helper_invocation: str = ""
     # The project's workflow package, which lives outside the ticket worktree.
@@ -378,8 +374,8 @@ class ClaudeRunner(CodexRunner):
     def _workflow_permissions(self) -> list[str]:
         try:
             return [*worktree_permissions(self.worktree),
-                    *workflow_permissions(self.harbor_invocation, self.workflow_package,
-                                          self.github_helper_invocation)]
+                    *workflow_permissions(self.workflow_package, harbor=self.allow_harbor,
+                                          helper=self.github_helper_invocation)]
         except ValueError as exc:
             raise RunnerError(f"refusing a builder permission: {exc}") from exc
 

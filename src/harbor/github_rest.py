@@ -128,7 +128,7 @@ BUILDER_HELPER_ENV = ("HARBOR_GITHUB_API_URL", "HARBOR_GITHUB_REPOSITORY", "HARB
 def builder_helper_invocation(env: Mapping[str, str]) -> str:
     """The exact command a builder runs for this helper, with its configuration pinned in front.
 
-    Like Harbor's CLI runtime invocation it starts with ``/usr/bin/env K=V``,
+    It starts with ``/usr/bin/env K=V``,
     so a Claude builder in ``dontAsk`` mode can run it only through the exact
     ``Bash(<this>:*)`` rule Harbor approves (harbor.runner.claude), and shell
     initialization cannot point it at another API, repository or token. The

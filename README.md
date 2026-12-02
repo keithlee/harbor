@@ -157,6 +157,20 @@ opens the `first-mate>` prompt, starts model-free polling, and schedules any
 eligible builder dispatch in the background so the prompt remains usable
 while an agent works.
 
+`start` also settles the builder environment once: every builder inherits the
+project, registry and ledger paths, the GitHub token variables, and a Harbor
+`harbor` shim first on `PATH` (kept under `~/.local/state/harbor`), so
+builders run plain `harbor workflow check --ticket <ID> --event ...`. Harbor
+refuses a shim location inside a directory its sandbox lets builders write, so
+with `[builder] sandbox = true` (and for Codex builders) a builder cannot change
+the shim. A default Claude builder runs with the Bash sandbox off and can write
+it like any other file the runner account owns; see
+[Claude builder permissions and sandbox](#claude-builder-permissions-and-sandbox).
+`doctor` prints these
+settings (never a token value) and checks that `harbor` resolves to the shim in
+plain, login and interactive shells.
+See [Delivery runtime binding](docs/configurable-workflows.md#delivery-runtime-binding).
+
 Linear and GitHub API credentials are external-service credentials, not model
 calls. Linear uses `LINEAR_API_KEY` or `HARBOR_LINEAR_API_KEY`; the GitHub
 poller uses the project's token (the variable named by `github_token_env`, or
@@ -571,11 +585,15 @@ permission_mode = "dontAsk"
 This pair restores the previous defaults. `permission_mode` accepts `auto` or
 `dontAsk`. Do not set `dontAsk` with the sandbox off: without the sandbox's
 automatic approval it refuses nearly every Bash command except Harbor's
-pre-approved runtime and GitHub helper prefixes.
+pre-approved `harbor` commands and GitHub helper prefix.
 
 Under the default, a Claude builder acts as the runner account: its Bash can
-write the main checkout, `.harbor/`, the project registry, Harbor's ledger and
-the repository's `.git` (hooks, config), and Claude's auto-mode classifier is
+write the main checkout, `.harbor/`, the project registry, Harbor's ledger,
+the builders' `harbor` shim (`~/.local/state/harbor/builder-bin/<id>/harbor`),
+Harbor's own install (its `.venv` Python and source directory), the `codex` and
+`claude` executables on Harbor's `PATH` when the account owns them (for example
+under `/opt/homebrew/bin` or `~/.local/bin`) and the repository's `.git`
+(hooks, config), and Claude's auto-mode classifier is
 the only check. Code Owner review on a tracked `.harbor/` only covers changes
 made through a PR, not these direct writes. On shared machines, or wherever
 that matters, set `sandbox = true` (and `dontAsk` if wanted). See
