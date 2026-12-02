@@ -159,9 +159,14 @@ while an agent works.
 
 `start` also settles the builder environment once: every builder inherits the
 project, registry and ledger paths, the GitHub token variables, and a Harbor
-`harbor` shim first on `PATH` (kept under `~/.local/state/harbor`, outside
-anything a builder can write), so builders run plain
-`harbor workflow check --ticket <ID> --event ...`. `doctor` prints these
+`harbor` shim first on `PATH` (kept under `~/.local/state/harbor`), so
+builders run plain `harbor workflow check --ticket <ID> --event ...`. Harbor
+refuses a shim location inside a directory its sandbox lets builders write, so
+with `[builder] sandbox = true` (and for Codex builders) a builder cannot change
+the shim. A default Claude builder runs with the Bash sandbox off and can write
+it like any other file the runner account owns; see
+[Claude builder permissions and sandbox](#claude-builder-permissions-and-sandbox).
+`doctor` prints these
 settings (never a token value) and checks that `harbor` resolves to the shim in
 plain, login and interactive shells.
 See [Delivery runtime binding](docs/configurable-workflows.md#delivery-runtime-binding).
@@ -562,8 +567,9 @@ automatic approval it refuses nearly every Bash command except Harbor's
 pre-approved `harbor` commands and GitHub helper prefix.
 
 Under the default, a Claude builder acts as the runner account: its Bash can
-write the main checkout, `.harbor/`, the project registry, Harbor's ledger and
-the repository's `.git` (hooks, config), and Claude's auto-mode classifier is
+write the main checkout, `.harbor/`, the project registry, Harbor's ledger,
+the builders' `harbor` shim (`~/.local/state/harbor/builder-bin/<id>/harbor`)
+and the repository's `.git` (hooks, config), and Claude's auto-mode classifier is
 the only check. Code Owner review on a tracked `.harbor/` only covers changes
 made through a PR, not these direct writes. On shared machines, or wherever
 that matters, set `sandbox = true` (and `dontAsk` if wanted). See

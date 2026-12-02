@@ -400,16 +400,24 @@ export SAMPLE_GITHUB_TOKEN="<fine-grained-github-token>"
 that is not a variable name, or that looks like a GitHub token (`ghp_…`,
 `github_pat_…`, and so on), and does not echo it. The token stays in the
 environment and is never written to config, MCP config, the ledger, logs,
-prompts or PR text. Harbor passes builders only the variable's name
-(`HARBOR_GITHUB_TOKEN_ENV`).
+prompts or PR text. The builder's REST helper is told only the variable's
+name (`HARBOR_GITHUB_TOKEN_ENV`) and reads the value from its environment.
 
 Precedence:
 
 1. `github_token_env` is set: only that variable is read. If it is unset or
-   blank, the project has no token. Harbor does not fall back to a broader
-   `GITHUB_TOKEN` or `GH_TOKEN` that happens to be exported.
+   blank, the project has no token. Harbor's readers do not fall back to a
+   broader `GITHUB_TOKEN` or `GH_TOKEN` that happens to be exported.
 2. `github_token_env` is not set: `GITHUB_TOKEN`, then `GH_TOKEN`. This is how
    Harbor behaved before the key existed.
+
+**Known limitation:** this precedence decides which token Harbor and its
+helpers *use*, not which tokens a builder *can see*. A `GITHUB_TOKEN` or
+`GH_TOKEN` exported in the shell that runs `harbor start` still reaches every
+builder process (and its child agents) as an environment variable, even when
+`github_token_env` names a narrower token, and a builder command could read
+and use it. To keep a builder to the project's token, do not export a broader
+`GITHUB_TOKEN`/`GH_TOKEN` in the environment that starts Harbor.
 
 A whitespace-only value counts as unset in every reader.
 
@@ -560,7 +568,8 @@ Unless a statement in this document says it applies "with
   unsandboxed, and Claude Code's auto-mode classifier is the only check on
   what it runs. It can read and write anything that account can, including
   the main checkout, `.harbor/` (and so its own `[builder]` settings), the
-  project registry (`projects.md`), Harbor's ledger directory, and the
+  project registry (`projects.md`), Harbor's ledger directory, the builders'
+  `harbor` shim (`$XDG_STATE_HOME/harbor/builder-bin/<id>/harbor`), and the
   repository's `.git` directory (`hooks/`, `config`). It can also reach any
   network host.
 - **Code Owner review does not bound it.** Branch protection with Code Owner
@@ -1279,6 +1288,11 @@ builder process (and every child agent it starts) inherits it:
   `GH_TOKEN`), with the values Harbor had at start (removed for builders when
   unset then). Values are held in memory and handed only to the builder
   process; they are never written to the shim, config, ledger, prompt or logs.
+  All three are passed, so when `github_token_env` is set, a broader
+  `GITHUB_TOKEN`/`GH_TOKEN` exported at start still reaches the builder. This
+  is a known limitation of the one-token-per-project rule (see
+  [the token precedence](#github-transport-github)); the builder's helpers
+  still use only the project's token.
 
 Harbor launches `codex` / `claude` by the absolute path it finds on its own
 `PATH`, never through the builder's `PATH`, so nothing placed on the builder's
