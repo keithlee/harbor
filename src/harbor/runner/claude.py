@@ -27,19 +27,16 @@ def validate_claude(executable: str, model: str, effort: str | None) -> None:
     attribution_off()  # fail at startup, not on the first dispatch, when HARBOR_CLAUDE_ATTRIBUTION is invalid
 
 
-# First Mate's Claude Code processes (its tool-less answers and triage, and its
-# operator run for permission blockers) always run in ``auto`` mode, whatever a
-# project sets for its builders with ``[builder] permission_mode``. The operator
-# needs it: under ``dontAsk`` it would refuse every command it exists to run,
-# and the auto-mode classifier is the gate for each one.
+# First Mate's Claude Code processes (its tool-less answers and triage) always
+# run in ``auto`` mode, whatever a project sets for its builders with
+# ``[builder] permission_mode``. They get no tools, so the mode grants nothing.
 FIRST_MATE_PERMISSION_MODE = "auto"
 
 
 def claude_read_only(executable: str, model: str, effort: str | None) -> list[str]:
     """First Mate's answer and triage invocation: no tools at all, in ``auto`` mode.
 
-    The empty ``--tools`` keeps an answer read-only; the mode only matches
-    First Mate's operator run.
+    The empty ``--tools`` keeps an answer read-only.
     """
     command = [
         executable, "--print", "--verbose", "--output-format", "stream-json", "--model", model,

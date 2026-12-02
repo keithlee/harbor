@@ -1333,101 +1333,103 @@ the worktree), and the denial as `evidence`. An `env_blocker` that names
 denial is treated the same way.
 
 With `[decisions] delegate_permissions = false` (the default), a person is
-asked, as before. With `true`, the unblock ladder first hands the commands to
-First Mate's *operator* run:
+asked, as before. With `true`, the unblock ladder first checks the commands
+against an allowlist and, when every one passes, **Harbor runs them itself**.
+No model takes part: there is no operator model to talk into anything, and the
+exit codes and output Harbor records are the processes' own.
 
-- It runs Claude Code in `auto` permission mode with only the `Bash` tool and
-  **without the builder's sandbox**. The auto-mode classifier is the safety
-  gate for every command.
-- The working directory is the ticket worktree (or `cwd` inside it). The
-  environment is minimal, not Harbor's whole one: `PATH`, `HOME`, the user,
-  shell and locale variables, `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`JAVA_HOME`/
-  `DEVELOPER_DIR`, Claude Code's own sign-in variables if you use them, the
-  `HARBOR_*` variables `harbor start` was launched with (except
-  `HARBOR_LINEAR_API_KEY`), and the project's GitHub token under the variable
-  the REST helper reads (`github_token_env`, else `GITHUB_TOKEN`/`GH_TOKEN`;
-  see the token rules above). Nothing is copied to the GitHub CLI's variables.
-  `GIT_CEILING_DIRECTORIES` keeps git inside the worktree, and `TMPDIR` is a
-  private per-ticket directory. Harbor redacts every token value it passes, and
-  any credential-looking value of its own environment, from the prompt, the
-  receipt, the builder's resume text and the Linear comment.
-- It uses First Mate's model when First Mate runs on Claude, otherwise the
-  controller's model when builders run on Claude. Codex has no equivalent of
-  `auto` mode between a read-only sandbox and full access, so with neither
-  provider on Claude the option stays off and `harbor doctor` fails.
-- Harbor records a receipt in the ledger table `permission_delegations`, with
-  the exit codes and output (each stream truncated to 4,000 characters). It
+- **Execution.** One command at a time, with `subprocess` (an argv list, no
+  shell), from the ticket worktree (or `cwd` inside it), outside the builder's
+  sandbox, each stopped after 300 seconds. The environment is minimal: `PATH`
+  (without any entry inside the worktree), `HOME`, the user and locale,
+  `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`JAVA_HOME`/`DEVELOPER_DIR`, and a private
+  per-ticket `TMPDIR`. No Harbor setting and no credential is passed to a
+  command. The first command that fails a check stops the run and goes to a
+  person; a command that runs and exits non-zero is reported, and the rest
+  still run.
+- **Receipts.** Harbor records a receipt in the ledger table
+  `permission_delegations`, with the commands, exit codes and output (each
+  stream truncated to 4,000 characters). Commands and output are redacted of
+  every token value and of its reversed, hex and base64 spellings first. It
   posts a short Linear comment and resumes the same builder session with the
   results.
 
-Before anything runs, Harbor checks the commands against an allowlist
-(`src/harbor/operator_guard.py`). It runs them only when every program and
-argument has a shape on the list, and otherwise asks a person:
+Before anything runs, Harbor checks each command (`src/harbor/operator_guard.py`):
 
-- Plain argv-style commands only, joined by `;`, `&&`, `||` or `|`, with `>`,
-  `>>`, `<` and `2>&1` redirects. No `$` variables or command substitution, no
-  unquoted globs, braces or `~`, no subshells, background jobs, here-documents
-  or line breaks, and no `VAR=value` prefix.
-- Programs by name only, never by path, so no script in the worktree runs.
+- **One program per command.** No `;`, `&&`, `||`, `|`, subshells, background
+  jobs or here-documents: give each step as its own entry. The only redirects
+  are `> FILE`, `>> FILE` and `2>&1`, which Harbor applies itself (it opens the
+  file with `O_NOFOLLOW`). No `$` or backtick expansion, unquoted globs,
+  braces or `~`, and no `VAR=value` prefix.
+- **Programs by name only, never by path**, so no script in the worktree runs.
   The allowed programs and shapes:
   - file and text tools: `ls`, `cat`, `head`, `tail`, `wc`, `mkdir`, `touch`,
-    `cp`, `mv`, `rm` (each with a fixed set of flags), `printf`, `echo`,
-    `true`, `pwd` and `sleep N`;
+    `rm` (each with a fixed set of flags), `cp` and `mv` of one regular file
+    (no directories), `printf`, `echo`, `true`, `pwd` and `sleep N` (at most
+    60 seconds);
   - git: `status`, `log` (plain revisions only), `rev-parse`, `branch
-    --show-current`, `fetch <remote> [<branch>]`, and exactly
-    `git push <remote> HEAD:refs/heads/harbor/<ticket>`, the branch Harbor
-    created for the ticket. No git option before the subcommand, and no other
-    push flag, refspec or spelling, so no force, delete, mirror, hook skip or
-    push to another branch;
+    --show-current`, `fetch origin [<branch>]`, and exactly
+    `git push origin HEAD:refs/heads/harbor/<ticket>`, the branch Harbor
+    created for the ticket;
   - adb: `devices`, `get-state`, `get-serialno`, `wait-for-device`,
     `exec-out screencap -p`, `shell screencap -p <device path>`,
     `shell input tap|swipe|keyevent|text` with numbers or plain words,
     `pull <device path> <path>`, `push <path> <device path>`,
-    `install <file.apk>` and `logcat -d`, with an optional `-s <serial>`;
+    `install [-r] [-t] [-d] <file.apk>` and `logcat -d`, with an optional
+    `-s <serial>`;
   - `xcrun simctl list` and `xcrun simctl io <booted|UDID> screenshot <path>`;
-  - curl GET requests to `http(s)` URLs with `-s`, `-S`, `-f`, `-L`, `-I`,
-    `-i`, `-o PATH`, `-w` (text and `%{variables}` only), `-m`/`--max-time`,
-    `--retry` and `--connect-timeout`. No request body, method, header,
-    config file or upload.
+  - curl GET requests to `http(s)` URLs with `-s`, `-S`, `-f`, `-I`, `-i`,
+    `-o PATH`, `-w` (text and `%{variables}` only), `-m`/`--max-time`,
+    `--retry` and `--connect-timeout`. No redirects, request body, method,
+    header, config file, upload or URL glob.
+
   Everything else is refused: shells, interpreters, package runners and
-  installers (`npx`, `npm`, `pip`, `brew`, `uv`), build tools (`make`,
-  `./gradlew`), containers, scripts, `find`, `tar`, `ln`, and any program that
-  takes a command to run.
-- Every path argument and redirect target is resolved with symlinks followed.
-  It must stay inside the ticket worktree or the operator's per-ticket temp
-  directory, and may not overlap a protected path: a match, a file inside a
-  protected directory, or a directory that contains one (so `rm -rf schemas`
-  and `rm -rf .` are refused when `schemas/**` is protected).
-- No GitHub CLI. Every `gh` command is refused, because Harbor never runs
+  installers, build tools (`make`, `./gradlew`), containers, scripts, `find`,
+  `tar`, `ln`, and any program that takes a command to run.
+- **Paths.** Every path argument and redirect target must stay inside the
+  ticket worktree or the per-ticket temp directory. It may not name `.git`,
+  overlap a protected path (so `rm -rf schemas` and `rm -rf .` are refused when
+  `schemas/**` is protected), or be or pass through a symlink. Harbor checks
+  this when the blocker arrives and **again immediately before each command
+  runs**, so a link created or moved in between is refused.
+- **git.** Delegated git runs only through `harbor.safe_git`'s hardening.
+  Harbor verifies that the worktree's `.git` points at this project's own
+  `worktrees/<name>` directory, and pins `GIT_DIR`, `GIT_COMMON_DIR` and
+  `GIT_WORK_TREE`. Hooks, fsmonitor, `ext::` transports, submodule recursion,
+  `core.sshCommand`, credential helpers, pack hooks and redirects are off, and
+  the global and system git config are not read. `fetch` and `push` go to the
+  project's own URL from Harbor's configuration (the same https URL device
+  proof fetches from), never to the URL the repository's config gives
+  `origin`. They authenticate with the project's token only, as an
+  `http.extraheader` passed by environment (never on the command line). A
+  repository whose config rewrites URLs (`url.*.insteadOf`) is refused.
+- **curl.** Literal loopback, link-local (cloud metadata), private and
+  reserved addresses and `localhost` are refused. A host name is resolved just
+  before curl runs, refused if any address is in those ranges, and curl is
+  pinned to the checked address (`--resolve`), with no `.curlrc` (`-q`), no
+  redirects and http(s) only.
+- **No GitHub CLI.** Every `gh` command is refused, because Harbor never runs
   it: it acts with the operator's own login, not the project's token. A
   builder reaches GitHub through the REST helper command Harbor gives it.
-- No credentials: no credential value inside a command, no `printenv`, `env`
-  or other environment printing, and no word that names a credential variable
-  (`GITHUB_TOKEN`, `SAMPLE_API_KEY` ...).
+- **No credentials.** No credential value, or its reversed, hex or base64
+  spelling, inside a command, no `printenv`, `env` or other environment
+  printing, and no word that names a credential variable (`GITHUB_TOKEN`,
+  `SAMPLE_API_KEY` ...).
 - At most 10 commands, each at most 2,000 characters.
-
-Delegated git runs with repository hooks, `core.fsmonitor`, `ext::`
-transports, replacement objects and submodule recursion turned off (through
-`GIT_CONFIG_*` in the operator's environment), and the operator's `PATH` has
-no entry inside the worktree. Command output is redacted of every token value
-and of its reversed, hex and base64 spellings before it is stored or shown.
-The allowlist checks the command text only. What a remote, a device or a web
-server does in response is outside it, so the auto-mode classifier remains
-the final check.
 
 Harbor also asks a person when:
 
 - the same commands already ran for the ticket and the builder is blocked
   again (redelivering the very same blocked result after a successful resume
   is a no-op);
-- the ticket has already used its 3 operator runs;
-- First Mate refuses, the classifier denies a command, or the run fails.
+- the ticket has already used its 3 delegated runs;
+- a check fails immediately before a command runs, or a program is missing.
 
-**What a new user needs:** Claude Code on `PATH` (or `HARBOR_CLAUDE_EXECUTABLE`),
-First Mate or the builder on Claude, and `delegate_permissions = true`. Restart
-`harbor start` after changing the setting. `harbor doctor` prints the result as
-`Permission delegation:`. Verified on macOS with Claude Code 2.1.332; not run on
-Linux or against GitHub Enterprise Server.
+**What a new user needs:** `delegate_permissions = true`, then restart
+`harbor start`. No model provider is needed. `harbor doctor` prints the result
+as `Permission delegation:`. A delegated `fetch` or `push` also needs the
+project's GitHub repository and token configured. Verified on macOS with
+throwaway repositories; not run on Linux or against GitHub Enterprise Server.
 
 ## Verification map
 

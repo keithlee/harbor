@@ -453,16 +453,18 @@ First Mate decisions do not relax PR proof, review or merge gates.
 
 When a builder's sandbox or permissions deny a command, the builder reports a
 `permission_blocker` with the exact commands. With
-`[decisions] delegate_permissions = true` (off by default), First Mate runs them
-in the ticket worktree outside the builder sandbox, using Claude Code in `auto`
-permission mode. Harbor records a receipt and resumes the same builder session
-with the output. Harbor checks the commands against an allowlist first: basic
-file and text tools, read-only git, `git push <remote> HEAD:refs/heads/harbor/<ticket>`
-(the ticket's own branch only), adb and `xcrun simctl` device commands that
-start no program of the builder's, and curl GET requests. Every path must be
-inside the worktree and off protected paths, with no scripts, interpreters,
-package managers, variables, globs, environment printing or GitHub CLI.
-Anything else, repeats, more than 3 runs per ticket, and First Mate refusals go
+`[decisions] delegate_permissions = true` (off by default), Harbor runs them
+itself, outside the builder sandbox: one command at a time with no shell and no
+model, in the ticket worktree, with a minimal environment that holds no
+credential. Harbor records a receipt with the real exit codes and redacted
+output, and resumes the same builder session with them. Each command must be
+on an allowlist first: basic file and text tools, read-only git,
+`git push origin HEAD:refs/heads/harbor/<ticket>` (sent to the project's own
+configured URL with the project token only), adb and `xcrun simctl` device
+commands that start no program of the builder's, and curl GET requests to
+public addresses. Paths must stay inside the worktree, off `.git`, protected
+paths and symlinks, checked again just before each command runs. Anything
+else, repeats, more than 3 runs per ticket, and checks that fail at run time go
 to a person.
 See `docs/configurable-workflows.md` ("Permission blockers").
 

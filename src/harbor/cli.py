@@ -237,16 +237,18 @@ PERMISSION_BLOCKER_INSTRUCTIONS = (
     "permitted`, a write outside the allowed paths, a network host the sandbox blocks, or "
     "`adb`/`xcrun simctl` unable to reach their service), do not ask a person to widen your permissions and do "
     "not retry with other tricks. First finish everything else you can. Then return status `blocked` with "
-    "`blocker.kind = \"permission_blocker\"`, `blocker.commands` = the exact shell commands you need run, in "
-    "order, `blocker.cwd` = the directory to run them in (relative to the worktree, or null for its root), and "
+    "`blocker.kind = \"permission_blocker\"`, `blocker.commands` = the exact commands you need run, in "
+    "order, one program per entry (no `&&`, `|` or `;`), `blocker.cwd` = the directory to run them in "
+    "(relative to the worktree, or null for its root), and "
     "`blocker.evidence` = the literal denial. Harbor delegates only an allowlist: basic file and text tools "
-    "(`ls`, `cat`, `mkdir`, `cp`, `mv`, `rm`, `printf` ...), read-only git, "
+    "(`ls`, `cat`, `mkdir`, `rm`, `printf`, and `cp`/`mv` of single files ...), read-only git, "
     "`git push origin HEAD:refs/heads/harbor/<ticket>` (your own branch, exactly that form), adb "
-    "screenshot, input, pull and install commands, `xcrun simctl` list and screenshots, and curl GET requests. Every path stays inside the ticket "
-    "worktree; no scripts, interpreters, package managers, build tools, `$` variables, globs, `~`, credentials, "
-    "environment printing or the GitHub CLI (use the GitHub helper command instead). Anything else goes to a "
-    "person. If the project allows it, Harbor has First "
-    "Mate run them outside your sandbox and resumes this session with their exit codes and output; otherwise a "
+    "screenshot, input, pull and install commands, `xcrun simctl` list and screenshots, and curl GET requests "
+    "to public hosts. Every path stays inside the ticket worktree, never `.git` or a symlink; no scripts, "
+    "interpreters, package managers, build tools, `$` variables, globs, `~`, credentials, environment "
+    "printing or the GitHub CLI (use the GitHub helper command instead). Anything else goes to a person. If "
+    "the project allows it, Harbor runs them itself outside your sandbox and resumes this session with their "
+    "exit codes and output; otherwise a "
     "person is asked. For every other blocker kind set `commands` and `cwd` to null."
 )
 
@@ -756,20 +758,16 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
 
 
 def permission_operator(config: Any, workflow: Any, env: Any = None) -> tuple[Any, str, bool]:
-    """First Mate's operator for permission blockers: (operator or None, report line, configuration ok).
+    """Harbor's command executor for permission blockers: (executor or None, report line, configuration ok).
 
-    Off unless ``[decisions] delegate_permissions = true``. When it is on but
-    cannot run (no Claude provider, no Claude Code executable), the line says
-    why and ``ok`` is False so ``harbor doctor`` fails closed; permission
-    blockers then escalate to a person as before.
+    Off unless ``[decisions] delegate_permissions = true``. No model runs the
+    commands (harbor.permission_executor), so it needs no Claude provider.
     """
 
-    import shutil
     from harbor.permission_delegation import github_operator_env, operator_for
 
     environ = os.environ if env is None else env
     enabled = bool(((workflow.config or {}).get("decisions") or {}).get("delegate_permissions", False))
-    executable = environ.get("HARBOR_CLAUDE_EXECUTABLE", "claude")
     github_env: dict[str, str] = {}
     secret_names: list[str] = []
     if enabled:
@@ -778,19 +776,9 @@ def permission_operator(config: Any, workflow: Any, env: Any = None) -> tuple[An
         secret_names = [name for name in (github["token_env"], getattr(PipelineProfile.from_project(config),
                                                                         "github_token_env", None)) if name]
     operator, line = operator_for(
-        enabled=enabled,
-        firstmate_provider=getattr(config, "firstmate_provider", "codex"),
-        firstmate_model=str(getattr(config, "firstmate_model", "") or ""),
-        firstmate_effort=getattr(config, "firstmate_effort", None),
-        builder_provider=getattr(config, "builder_provider", "codex"),
-        builder_model=str(getattr(config, "builder_model", "") or ""),
-        builder_effort=getattr(config, "builder_effort", None),
-        executable=executable,
-        env=github_env,
-        secret_names=secret_names,
+        enabled=enabled, env=github_env, secret_names=secret_names,
+        repo=getattr(config, "repo_path", None), base_branch=_pipeline_setting(config, "base_branch", "main"),
     )
-    if operator is not None and shutil.which(executable) is None:
-        return None, f"off: Claude Code executable {executable!r} unavailable", False
     return operator, line, operator is not None or not enabled
 
 
