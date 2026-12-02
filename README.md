@@ -489,14 +489,10 @@ A resumed decision stays `resume_pending` until a later successful delivery
 result shows progress. `/status --full` includes stop reason and retry receipts.
 First Mate decisions do not relax PR proof, review or merge gates.
 
-When a builder's sandbox stops it reaching the project's remote, a device or
-the iOS Simulator, it reports a `permission_blocker` with the exact commands.
-With `[decisions] delegate_permissions = true` (off by default), Harbor runs
-them itself: one program at a time, with no shell, no model and no credential.
-The allowed commands are `git fetch origin`,
-`git push origin HEAD:refs/heads/harbor/<ticket>`, adb device and screenshot
-commands, and `xcrun simctl` screenshots. Harbor then resumes the builder with
-the real output. Anything else goes to a person.
+When a sandbox blocks a builder's `git push`, `adb` or `xcrun simctl`, it
+reports a `permission_blocker`. With `[decisions] delegate_permissions = true`,
+Harbor runs those allowlisted commands itself (no shell, no model, no
+credential) and resumes the builder with their output.
 See `docs/configurable-workflows.md` ("Permission blockers").
 
 #### First Mate monitor and recover

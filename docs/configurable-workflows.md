@@ -1667,52 +1667,48 @@ needed. Verified on macOS with Codex CLI 0.170.0's seatbelt (`codex sandbox`)
 against a throwaway repository; the Claude sandbox and Linux were checked
 through the generated settings only.
 
-**Permission blockers (opt-in).** When a sandboxed builder's `adb`, `xcrun
-simctl` or `git push` is denied, it reports `kind = "permission_blocker"` with
-the exact `commands`, a `cwd` and the denial as `evidence`. An `env_blocker`
-that names `commands` and reports a denial is handled the same way. With
-`[decisions] delegate_permissions = true` (default `false`), **Harbor runs them
-itself** when every command is on the allowlist (`src/harbor/operator_guard.py`).
-No model takes part, and no shell is used:
-
-- `git fetch origin [<branch>]`, and exactly `git push origin HEAD:refs/heads/harbor/<ticket>`;
-- adb `devices`, `get-state`, `get-serialno`, `wait-for-device` and
-  `logcat -d`; `exec-out screencap -p > FILE`, `shell screencap -p <device
-  path>` and `shell input tap|swipe|keyevent|text` (numbers or plain words);
-  and `pull <device path> FILE`;
-- `xcrun simctl list` and `xcrun simctl io <booted|UDID> screenshot FILE`.
-
-Nothing else is delegated: no file tools, curl or scripts.
+**Permission blockers (opt-in).** When a sandboxed builder's `git push`,
+`adb` or `xcrun simctl` is denied, it reports `kind = "permission_blocker"`
+with the exact `commands`, a `cwd` and the denial. With `[decisions]
+delegate_permissions = true`, **Harbor runs them itself** if every command is
+on the allowlist (`src/harbor/operator_guard.py`), with no model and no shell.
+The allowlist is `git fetch origin [<branch>]`; exactly
+`git push origin HEAD:refs/heads/harbor/<ticket>`; adb `devices`, `get-state`,
+`get-serialno`, `wait-for-device`, `logcat -d`, `shell screencap`,
+`shell input` (numbers or plain words), `pull <device path> FILE` and
+`exec-out screencap -p > FILE`; and `xcrun simctl list` and
+`io <device> screenshot FILE`. No file tools, curl or scripts are delegated.
 
 - **Files.** Harbor reads no worktree file.
-  - A command writes its `FILE` into a fresh private directory (`mkdtemp`, mode
+  - A command writes its `FILE` into a fresh private directory (`mkdtemp`,
     0700, under `$XDG_STATE_HOME/harbor/permission-runs`, refused unless it is
     Harbor's own).
-  - Harbor then copies the file into the worktree itself, through `O_NOFOLLOW`
-    directory descriptors and `O_EXCL | O_NOFOLLOW`.
-  - The file may not be in `.git` or a protected path, and may replace only a
-    regular single-link file. It is capped at 200 MiB.
-- **Race model.** Paths are resolved through descriptors at the moment of use,
-  never checked once and trusted later. A concurrent rename or symlink swap,
-  even by a background process the builder left running, makes the copy fail
-  rather than reach outside the worktree.
-- **Bounds.** Each command runs in its own process group, with 1 MiB of
-  output kept. The group is killed on that cap, the file cap, 300 seconds, or
-  the command's exit.
-- **git** runs through `harbor.safe_git` (verified, pinned git directories;
-  hooks, `core.sshCommand`, credential helpers, redirects and global config
-  off) and only to the project's configured https URL, with only the project
-  token as an `http.extraheader`. A repository that rewrites URLs is refused.
+  - Harbor then writes a temp file beside the target through `O_NOFOLLOW`
+    directory descriptors and renames it over the target, so a link swapped in
+    is replaced, never written through.
+  - An existing target must be a regular single-link file outside `.git` and
+    the protected paths. Output over 200 MiB stops the command, and the old
+    file stays.
+- **Race model.** Paths are opened through descriptors at the moment of use,
+  never checked once and trusted later.
+- **Bounds.** Each command runs in its own process group, with stdin
+  `/dev/null` and 1 MiB of output kept. The group is killed on a cap, after 300
+  seconds, and when the command exits.
+- **git.**
+  - git runs through `harbor.safe_git`: git directories are verified and
+    pinned, and hooks, `core.sshCommand`, credential helpers, redirects and the
+    global config are off.
+  - It reaches only the project's configured https URL, with only the project
+    token as an `http.extraheader`.
+  - A repository that rewrites URLs is refused.
 - **Credentials.** A command's environment holds only `PATH`, `HOME`, the
   user, the locale and the Android and Xcode tool variables. A command that
-  contains or names a credential, or prints the environment, is refused, and
-  everything stored or resumed is redacted.
+  contains or names a credential, or prints the environment, is refused.
+  Everything stored or posted, refusals included, is redacted.
 
 A person decides when a command is off the list, a check fails at run time,
-the same commands ran before, or the ticket has used its 3 runs.
-
-`harbor doctor` prints `Permission delegation:`. This was verified on macOS
-with throwaway repositories and a fake `adb`, not on Linux or real devices.
+the same commands ran before, or the ticket has used its 3 runs. Verified on
+macOS with throwaway repositories and a fake `adb`.
 
 ## Verification map
 

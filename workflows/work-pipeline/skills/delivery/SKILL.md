@@ -89,13 +89,9 @@ question to a human. An auto-accepted answer does not authorize a merge and is n
 no permission beyond what option 1 says.
 First Mate monitors blocked runs and may resume you with an instruction or start a fresh session.
 
-When your sandbox stops you reaching the project's remote, a device or the iOS Simulator, never ask a
-person to widen your permissions. Finish everything else, then report `kind = "permission_blocker"` with
-`commands` (one program each, no `&&`, `|`, `;` or `$`), `cwd` and the literal denial as `evidence`.
-Harbor runs only `git fetch origin`, `git push origin HEAD:refs/heads/harbor/<ticket>`, adb device and
-screenshot commands and `xcrun simctl` screenshots, never file tools, curl or scripts; with
-`decisions.delegate_permissions = true` it runs them itself and resumes you with their output. Other
-blocker kinds set `commands` and `cwd` to null.
+When your sandbox blocks `git push`/`fetch`, adb or `xcrun simctl`, finish everything else, then report
+`kind = "permission_blocker"` with `commands` (one program each, no `&&`, `|`, `;` or `$`), `cwd` and the
+denial as `evidence`; never ask a person to widen your permissions. Other kinds set them to null.
 
 Return the run-result schema with the actual PR URL, status, waiting_on and a concrete next_action.
 Stop child agents and commands before reporting completion. Harbor owns worktree cleanup; never force-remove it.

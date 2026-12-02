@@ -16,11 +16,8 @@ from pathlib import Path, PurePosixPath
 
 MAX_COMMANDS = 10
 MAX_COMMAND_CHARS = 2_000
-# Each command Harbor runs is stopped, with its whole process group, after this long.
-COMMAND_TIMEOUT_SECONDS = 300
-# The only remote name a delegated fetch or push may spell; Harbor maps it to
-# the project's configured URL, never to what the repository's config says.
-REMOTE = "origin"
+COMMAND_TIMEOUT_SECONDS = 300  # then Harbor kills the command's whole process group
+REMOTE = "origin"  # the only remote a fetch or push may name; Harbor maps it to the project's configured URL
 
 _SHELL_CHARS = set(";&|<()$`\n\r")
 _FILE_TOOLS = {"ls", "cat", "head", "tail", "wc", "mkdir", "touch", "cp", "mv", "rm", "ln", "printf", "echo",
@@ -36,8 +33,8 @@ _SIM_DEVICE = re.compile(r"booted|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[
 
 
 
-class _Refused(ValueError):
-    """A command Harbor will not delegate; the message says why."""
+class _Refused(ValueError):  # a command Harbor will not delegate; the message says why
+    pass
 
 
 @dataclass
@@ -126,16 +123,18 @@ def plan_command(command: str, *, base_branch: str = "main", ticket_branch: str 
         raise _Refused("a command is longer than Harbor delegates")
     if any(value and value in command for value in secrets):
         raise _Refused("a command contains a credential value")
-    if secrets:
-        from harbor.permission_delegation import redact  # also its reversed, hex and base64 spellings
-        if redact(command, secrets) != command:
-            raise _Refused("a command contains an encoded credential value")
+    from harbor.permission_delegation import redact  # also its reversed, hex and base64 spellings
+    if secrets and redact(command, secrets) != command:
+        raise _Refused("a command contains an encoded credential value")
     if _SHELL_CHARS & set(command):
         raise _Refused("Harbor runs one program per command with no shell: no ; & | < ( ) $ ` or line breaks")
     try:
         words = shlex.split(command)
     except ValueError as exc:
-        raise _Refused(f"cannot parse {command!r}: {exc}") from exc
+        raise _Refused(f"cannot parse the command: {exc}") from exc
+    joined = " ".join(words)  # a token split by quotes ("ghp_a""bc") is whole again here
+    if secrets and (any(value and value in joined for value in secrets) or redact(joined, secrets) != joined):
+        raise _Refused("a command contains a credential value")
     if words and words[0] in _FILE_TOOLS:
         raise _Refused(f"{words[0]}: file work inside the worktree is the builder's own; Harbor delegates no file "
                        "tools (only git, adb and xcrun simctl)")
@@ -170,8 +169,6 @@ def plan_command(command: str, *, base_branch: str = "main", ticket_branch: str 
 def worktree_path(word: str, cwd: Path, worktree: Path) -> str:
     """``word`` as a path relative to the worktree, checked lexically: inside it, and never ``.git``."""
 
-    if "://" in word or word.startswith("file:"):
-        raise _Refused(f"not a worktree path: {word}")
     relative = os.path.relpath(os.path.normpath(cwd / word), worktree)
     parts = PurePosixPath(relative).parts
     if relative.startswith("..") or os.path.isabs(relative) or not parts or parts == (".",):
@@ -186,10 +183,8 @@ def command_refusal(commands: Sequence[str], cwd: Path, worktree: Path, *, prote
     """Why Harbor will not run these commands, or None; ``ticket_branch`` is the only branch a push may update."""
 
     worktree, cwd = worktree.resolve(), Path(os.path.normpath(cwd))
-    if not commands:
-        return "the blocker names no commands"
-    if len(commands) > MAX_COMMANDS:
-        return f"the blocker names {len(commands)} commands; Harbor delegates at most {MAX_COMMANDS}"
+    if not 0 < len(commands) <= MAX_COMMANDS:
+        return f"the blocker names {len(commands)} commands; Harbor delegates 1 to {MAX_COMMANDS}"
     if cwd != worktree and not str(cwd).startswith(str(worktree) + os.sep):
         return f"the requested working directory {cwd} is outside the ticket worktree"
     touched = []
@@ -201,10 +196,10 @@ def command_refusal(commands: Sequence[str], cwd: Path, worktree: Path, *, prote
     except ValueError as exc:
         return str(exc)
     from harbor.unblock import touches_protected_paths
+    probe = worktree.parent / worktree.name.swapcase()
+    if probe != worktree and probe.exists() and os.path.samefile(probe, worktree):  # case-insensitive filesystem
+        touched, protected = [path.casefold() for path in touched], [path.casefold() for path in protected]
     if touches_protected_paths({"paths": touched}, protected_paths=protected):
         return f"a command touches a protected path: {', '.join(touched)}"
     return None
 
-
-__all__ = ["COMMAND_TIMEOUT_SECONDS", "MAX_COMMANDS", "MAX_COMMAND_CHARS", "Plan", "REMOTE", "command_refusal",
-           "plan_command", "worktree_path"]

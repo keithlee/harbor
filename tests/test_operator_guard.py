@@ -32,7 +32,8 @@ REFUSED = {
     "outside the ticket worktree": ["adb pull /sdcard/a.png ../HAN-2/a.png"],
     "git metadata": ["adb pull /sdcard/hook .git/hooks/pre-commit", "adb pull /sdcard/c .git/config"],
     "protected path": ["xcrun simctl io booted screenshot schemas/run-result.json"],
-    "credential": ["adb shell input text ghp_examplesecret123456", "printenv GITHUB_TOKEN"],
+    "credential": ["adb shell input text ghp_examplesecret123456", "printenv GITHUB_TOKEN",
+                   'adb shell input text "ghp_examplesecret""123456"'],  # a token split by quotes
     "prints or changes the environment": ["printenv", "env"],
     "GitHub CLI": ["gh pr merge 1 --squash"],
 }
@@ -64,3 +65,5 @@ def test_push_needs_the_tickets_own_branch_and_paths_resolve_from_cwd(tmp_path):
     assert "outside the ticket worktree" in refusal(tmp_path, "adb pull /sdcard/a ../../HAN-2/a", cwd="app")
     assert "protected path: schemas/a" in refusal(tmp_path, "adb pull /sdcard/a ../schemas/a", cwd="app")
     assert plan_command("adb pull /sdcard/a.png app/a.png").output == (3, "app/a.png")
+    insensitive = (tmp_path.parent / tmp_path.name.swapcase()).exists()  # macOS: SCHEMAS is schemas
+    assert bool(refusal(tmp_path, "adb pull /sdcard/a SCHEMAS/a")) == insensitive

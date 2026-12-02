@@ -60,10 +60,8 @@ require_rationale = true
 # high_keywords = []
 # medium_keywords = []
 # low_patterns = []                 # regexes that lower medium to low, never high
-# true: when the builder's sandbox stops git push/fetch, adb or simctl, Harbor
-# runs the allowlisted commands itself (no model, no shell) OUTSIDE the builder
-# sandbox and resumes the builder with the output.
-# false: a person is asked instead.
+# true: Harbor runs a builder's sandbox-blocked git push/fetch, adb and simctl
+# commands itself (allowlist, no model, no shell); false: a person is asked.
 delegate_permissions = false
 
 [cleanup]

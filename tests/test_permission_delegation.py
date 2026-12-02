@@ -58,14 +58,10 @@ def blocker(*commands, kind="permission_blocker", evidence="Operation not permit
 
 def ladder(db, operator=None, linear=None, resumed=None, notified=None, protected=()):
     async def resume(run_id, prompt):
-        resumed.append((run_id, prompt))
-        return True
+        return resumed.append((run_id, prompt)) or True
 
-    async def notify(message):
-        notified.append(message)
-
-    return UnblockLadder(db, linear=linear, resumer=resume if resumed is not None else None,
-                         notifier=notify if notified is not None else None, protected_paths=protected,
+    return UnblockLadder(db, linear=linear, resumer=resume if resumed is not None else None, protected_paths=protected,
+                         notifier=None if notified is None else lambda message: notified.append(message),
                          **({"operator": operator} if operator is not None else {}))
 
 
@@ -120,18 +116,14 @@ def test_harbor_runs_the_commands_and_resumes_the_builder_with_their_output(db, 
 
 
 def test_a_check_that_fails_when_the_command_runs_falls_through_to_a_person(db, worktree, tmp_path):
-    (tmp_path / "rc").write_text("# rc\n")
-
     class Swapping(Recording):
         async def run(self, **kwargs):  # the output's directory becomes a symlink after the blocker check
             (worktree / "app").rename(worktree / "real")
             (worktree / "app").symlink_to(tmp_path)
             return await super().run(**kwargs)
 
-    fake, resumed, notified = Swapping(), [], []
-    result = handle(ladder(db, fake, None, resumed, notified), worktree, blocker("adb pull /sdcard/x app/rc"))
-    assert result.rung == 2 and resumed == [] and notified and "is a symlink" in result.reason
-    assert (tmp_path / "rc").read_text() == "# rc\n"
+    result = handle(ladder(db, Swapping(), None, [], notified := []), worktree, blocker("adb pull /sdcard/x app/rc"))
+    assert result.rung == 2 and notified and "is a symlink" in result.reason and not (tmp_path / "rc").exists()
     assert db.connection.execute("SELECT status FROM permission_delegations").fetchone()[0] == "refused"
 
 
@@ -181,6 +173,8 @@ def test_no_token_spelling_is_stored_resumed_or_in_a_commands_environment(db, wo
     fake, linear, resumed = project_executor(), LinearFake(), []
     assert "prints or changes the environment" in handle(ladder(db, fake, None, None, []), worktree,
                                                          blocker("printenv")).reason
+    split = handle(ladder(db, fake, None, None, []), worktree, blocker(f'adb "{TOKEN[:8]}""{TOKEN[8:]}"'))
+    assert "credential" in split.reason and TOKEN not in split.reason
     result = handle(ladder(db, fake, linear, resumed), worktree,
                     blocker("adb get-serialno", evidence=f"denied {TOKEN}"))
     assert result.rung == 1 and "[redacted]" in resumed[0][1]

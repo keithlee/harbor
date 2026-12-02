@@ -39,18 +39,17 @@ MAX_CAPTURE_BYTES = 1 << 20  # stdout plus stderr kept from one command
 MAX_FILE_BYTES = 200 << 20  # a file a command writes for the worktree
 
 
-class _Unsafe(ValueError):
-    """A command or file that failed its check at the moment of use."""
+class _Unsafe(ValueError):  # a command or file that failed its check at the moment of use
+    pass
 
 
 def ticket_branch(ticket: str) -> str:
     """The branch Harbor creates for ``ticket`` (harbor.worktree), the only one a delegated push updates."""
 
     from harbor.worktree import WorktreeConfinementError, _safe_ticket
-    try:
+    with suppress(WorktreeConfinementError):
         return f"harbor/{_safe_ticket(ticket)}"
-    except WorktreeConfinementError:
-        return ""
+    return ""
 
 
 def _walk(worktree: Path, relative: str) -> tuple[int, str]:
@@ -83,7 +82,7 @@ def _copy(src: int, dst: int) -> None:
 
 
 def write_from(source: Path, worktree: Path, relative: str) -> None:
-    """Create ``relative`` in the worktree with ``source``'s bytes, replacing only a regular single-link file."""
+    """Write a fresh temp file beside ``relative``, then rename it over (never through) a link swapped in there."""
 
     with ExitStack() as stack:
         src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -96,17 +95,22 @@ def write_from(source: Path, worktree: Path, relative: str) -> None:
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise _Unsafe(f"{relative} exists and is not a regular file with a single link")
-            os.unlink(name, dir_fd=parent)
+        temp = f".{name}.harbor-{os.urandom(8).hex()}"
+        dst = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
         try:
-            dst = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
-        except OSError as exc:
-            raise _Unsafe(f"{relative} changed while Harbor was writing it ({exc.strerror})") from exc
-        stack.callback(os.close, dst)
-        _copy(src, dst)
+            try:
+                _copy(src, dst)
+            finally:
+                os.close(dst)
+            os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temp, dir_fd=parent)
+            raise
 
 
 def run_bounded(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout: float,
-                stdout_file: Path | None = None) -> tuple[int, str, str]:
+                stdout_file: Path | None = None, watch: Path | None = None) -> tuple[int, str, str]:
     """Run ``argv`` in its own process group; cap what it may print or write, and kill the group when done."""
 
     process = subprocess.Popen(list(argv), cwd=str(cwd), env=dict(env), stdin=subprocess.DEVNULL,
@@ -123,6 +127,9 @@ def run_bounded(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeo
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 note = f"Harbor stopped it after {timeout:g}s"
+                break
+            if watch is not None and os.path.exists(watch) and os.path.getsize(watch) > MAX_FILE_BYTES:
+                note = f"Harbor stopped it: output over {MAX_FILE_BYTES >> 20} MiB"
                 break
             for key, _ in selector.select(min(remaining, 1.0)):
                 chunk = os.read(key.fd, 1 << 16)
@@ -249,7 +256,7 @@ class CommandExecutor:
         if found is None:
             raise _Unsafe(f"{argv[0]} is not installed on Harbor's PATH")
         code, out, err = run_bounded([found, *argv[1:]], cwd=run_in, env=env, timeout=self.timeout_seconds,
-                                     stdout_file=stdout_file)
+                                     stdout_file=stdout_file, watch=output[0] if output else None)
         if output is not None and code == 0:
             write_from(output[0], worktree, output[1])
         return code, out, err
@@ -280,5 +287,3 @@ class CommandExecutor:
             env.update(_auth_env(url, self._token() or None))
         return git_argv(*GIT_NEUTRAL, *args, network=plan.network), env, work
 
-
-__all__ = ["CommandExecutor", "ENV_PASSTHROUGH", "GIT_NEUTRAL", "run_bounded", "ticket_branch", "write_from"]

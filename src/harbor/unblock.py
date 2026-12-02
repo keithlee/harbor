@@ -1790,8 +1790,8 @@ class UnblockLadder:
                                   base_branch=self.base_branch, ticket_branch=ticket_branch(ticket_id))
         if refusal is None and not cwd.is_dir():
             refusal = f"the requested working directory {cwd} does not exist"
-        if refusal is not None:
-            return None, f"Harbor did not run the permission-blocked commands: {refusal}"
+        if refusal is not None:  # a refusal can quote the commands, so it is redacted like their output
+            return None, delegation.redact(f"Harbor did not run the permission-blocked commands: {refusal}", secrets)
         connection = getattr(self.db, "connection", None) if self.db is not None else None
         if connection is None:
             return None, "Harbor did not run the permission-blocked commands: no ledger to record a receipt"
