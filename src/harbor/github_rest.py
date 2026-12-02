@@ -183,9 +183,22 @@ class Client:
     def __init__(self, env: Mapping[str, str] | None = None, *, curl: str = "curl", timeout: int = 60) -> None:
         self.env = dict(os.environ if env is None else env)
         self.base = rest_base_url(self.env.get("HARBOR_GITHUB_API_URL") or DEFAULT_REST_URL)
-        name = token_env_name(self.env, self.env.get("HARBOR_GITHUB_TOKEN_ENV"))
+        # Harbor names the project's token variable; then only that one is
+        # used. Run by hand without it, GITHUB_TOKEN, then GH_TOKEN.
+        from harbor.github_token import validate_token_env
+        try:
+            named = validate_token_env(self.env.get("HARBOR_GITHUB_TOKEN_ENV"), where="HARBOR_GITHUB_TOKEN_ENV")
+        except ValueError as exc:  # the message never echoes the value
+            raise GitHubRestError(str(exc)) from None
+        if named:
+            name = named if self.env.get(named, "").strip() else None
+        else:
+            name = token_env_name(self.env)
         if name is None:
-            raise GitHubRestError("no GitHub token in the environment (GITHUB_TOKEN or GH_TOKEN)")
+            raise GitHubRestError(
+                f"no GitHub token in the environment ({named or 'GITHUB_TOKEN or GH_TOKEN'}); "
+                "the project's github_token_env names the variable to export"
+            )
         self._token = self.env[name].strip()
         self.curl = curl
         self.timeout = timeout
@@ -273,7 +286,12 @@ def _refuse_builder_sandbox_change(gh: Any, pulls: str, number: int, sha: str, e
     if not head or head != sha:
         raise GitHubRestError(f"refusing to merge PR #{number}: --sha {sha} is not the PR's current head {head or '(unknown)'}")
     git_dir = env.get("HARBOR_GIT_DIR") or main_git_dir(os.getcwd())
-    name = token_env_name(env, env.get("HARBOR_GITHUB_TOKEN_ENV"))
+    # The same strict rule as Client: once Harbor names a variable, only it.
+    from harbor.github_token import token_name
+    try:
+        name = token_name(env.get("HARBOR_GITHUB_TOKEN_ENV"), env)
+    except ValueError as exc:  # the message never echoes the value
+        raise GitHubRestError(str(exc)) from None
     token = env[name].strip() if name else None
     why: list[str] = []
     facts: dict[str, Any] = {}
