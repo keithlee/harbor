@@ -641,16 +641,21 @@ own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
   `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/fd` and the
   install's own `/dev/tty`. Your terminals (`/dev/ttys*`) can be neither read
   nor written.
-- **Services**: the profile starts from `(deny default)`, and only logging,
-  user lookup, DNS, network configuration and TLS trust services can be
-  reached. So the install cannot use the keychain, `open` (LaunchServices),
-  Apple Events (`osascript`), `launchctl submit`, the SSH agent or any other
-  unix socket. It also gets no information about processes outside the
+- **Services**: the profile starts from `(deny default)` and imports Apple's
+  `system.sb` for the basics, which grants more system services than Harbor's
+  own list (logging, user lookup, DNS, network configuration and TLS trust).
+  For example, `notifyutil` works. Explicitly denied: the keychain, `open`
+  (LaunchServices), Apple Events (`osascript`), `launchctl submit`, the SSH
+  agent and any other unix socket. Listening is denied too, so an install
+  cannot bind or accept a connection on any port. Host network state
+  (`netstat`) and hardware identity (`system_profiler`) are not readable. The
+  interface list and DNS configuration are, because resolution needs them. It also gets no information about processes outside the
   sandbox. `launchctl print`, which would show every launchd job's
   `EnvironmentVariables`, is refused, and so are other processes' command
   lines (`ps`, `KERN_PROCARGS2`).
 - **Network**: outbound TCP to any host and port, except this machine's own
-  loopback services (`localhost`), which are blocked. `sandbox-exec` cannot
+  loopback services (`localhost`), which are blocked. LAN hosts, link-local
+  addresses and cloud metadata endpoints (`169.254.169.254`) are reachable. `sandbox-exec` cannot
   filter by host name, so Harbor cannot limit egress to your registries.
   Anything the install can read can be sent anywhere. That covers the
   worktree, the toolchain and system paths above, the worktree's cache, and

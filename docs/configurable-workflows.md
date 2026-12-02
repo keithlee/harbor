@@ -1148,7 +1148,9 @@ also include every file under top-level `patches/` and under
 the command itself. Harbor also checks the install output: `node_modules`,
 `node_modules/.modules.yaml` after `pnpm`, `node_modules/.package-lock.json`
 after `npm`, `.venv` after `uv`. A marker still absent right after Harbor's own
-successful install does not cause a reinstall every turn. The input list
+successful install does not cause a reinstall every turn. An input that is not a regular file (a FIFO, a
+device) or is larger than 64 MiB is never read. Harbor cannot observe it, so it
+refuses the install with a `dependency_install` blocker rather than guess. The input list
 decides only *when* to reinstall. It is not a security boundary: the sandbox
 below is.
 
@@ -1253,21 +1255,43 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   there would run later, outside any sandbox;
 - no access at all, read or write, to the worktree's `.git` link or the
   repository's git directory;
-- Mach lookups only for notification, user and group lookup, logging, DNS,
-  network configuration, preferences, FSEvents and TLS trust. That leaves no
-  keychain (`securityd`), no LaunchServices (`open`), no launchd job submission
-  and no Apple Events (`osascript`);
+- Mach services: Harbor adds Mach lookups for notification, user and group lookup, logging,
+  DNS, network configuration, preferences, FSEvents and TLS trust. Apple's
+  `system.sb`, which the profile imports for the basics, grants more system
+  services than that list, so it is not a complete allowlist (`notifyutil -p`,
+  for example, works). These are denied explicitly, whatever `system.sb` allows:
+  the keychain (`securityd`), LaunchServices (`open`), Apple Events
+  (`osascript`, `appleevent-send`) and the window server. launchd job
+  submission is refused;
 - no information about processes outside the sandbox: `process-info*` only
   for its own processes, and no `kern.proc*` sysctls. So `launchctl print`
   cannot list launchd jobs or show their `EnvironmentVariables`, and `ps` or
   `KERN_PROCARGS2` cannot show other processes' command lines. A token passed
   on a command line is not visible to an install;
+- no host network state or hardware identity: the `net.inet*`, `net.mptcp`,
+  `net.local`, `net.systm` and `net.link` sysctls (connections and sockets, as
+  `netstat` shows them) are denied, as are `iokit-open` and
+  `iokit-get-properties` (`system_profiler` reports no serial number or model).
+  Still readable: the interface list and addresses (`net.route`, which
+  `os.networkInterfaces()` needs), the network configuration that `configd`
+  serves (`scutil`, DNS settings, needed for resolution), part of the IOKit
+  registry tree that `ioreg` prints without properties, and general `sysctl`
+  values (CPU, memory, OS version);
+- no listening sockets: `network-bind` and `network-inbound` are denied, so an
+  install cannot squat a port, such as Harbor's dashboard port after a
+  restart or an OAuth callback port, that the operator's tools connect to
+  later. A listener started inside the sandbox is not reachable from outside,
+  on loopback or on the LAN. An install that runs a local server, such as a
+  test server in `postinstall`, fails;
 - outbound TCP to any host and port except loopback (`localhost`, so no local
   database, debugging port or Docker TCP socket), and unix-domain sockets only
   for DNS (`/private/var/run/mDNSResponder`). There is no SSH agent, Docker
   socket or other local service. A registry on `localhost` (Verdaccio, for
-  example) is therefore unreachable. `sandbox-exec` network rules accept only `*` or
-  `localhost` as a host, so egress cannot be limited to the registry hosts.
+  example) is therefore unreachable. Every other address is reachable,
+  including LAN hosts, link-local addresses and cloud metadata endpoints such
+  as `169.254.169.254`. On a cloud VM, an install can therefore read the
+  instance's metadata credentials. `sandbox-exec` network rules accept only `*`
+  or `localhost` as a host, so egress cannot be limited to the registry hosts.
   **Remaining exposure:** an install can send anything it can read to any
   host: the worktree, the readable system and toolchain paths, the
   worktree's own cache, and the environment variables that pass the allowlist
