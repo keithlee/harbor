@@ -25,10 +25,13 @@ per-ticket shell prefix:
 The shim lives under ``$XDG_STATE_HOME/harbor/builder-bin`` (default
 ``~/.local/state``). Resolution fails closed if that is inside any directory a
 builder can write: the ledger directory, worktree root, the repository's real
-git directory, the system temporary directories (both sandboxes allow writes
-there), and each runner's own writable roots, checked again for every
-builder. A shim directory holding anything besides ``harbor`` is refused too,
-so a builder can neither edit the shim nor plant another executable beside it.
+git directory, the system temporary directories (Codex's sandbox can write
+them, and a sandboxed Claude builder can write ``/tmp`` with ``allow_tmp``),
+and each runner's own writable roots, checked again for every builder. A shim
+directory holding anything besides ``harbor`` is refused too, so a sandboxed
+builder (Codex, or Claude with ``sandbox = true``) can neither edit the shim
+nor plant another executable beside it. A Claude builder with the sandbox off
+(the default) runs as the operator account and can write the shim anyway.
 """
 
 from __future__ import annotations

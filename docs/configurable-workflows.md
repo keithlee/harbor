@@ -569,9 +569,12 @@ Unless a statement in this document says it applies "with
   what it runs. It can read and write anything that account can, including
   the main checkout, `.harbor/` (and so its own `[builder]` settings), the
   project registry (`projects.md`), Harbor's ledger directory, the builders'
-  `harbor` shim (`$XDG_STATE_HOME/harbor/builder-bin/<id>/harbor`), and the
-  repository's `.git` directory (`hooks/`, `config`). It can also reach any
-  network host.
+  `harbor` shim (`$XDG_STATE_HOME/harbor/builder-bin/<id>/harbor`), Harbor's
+  own install (its `.venv` Python and the source directory on the shim's
+  `PYTHONPATH`), the `codex` and `claude` executables on Harbor's `PATH` when
+  the account owns them (for example under `/opt/homebrew/bin` or
+  `~/.local/bin`), and the repository's `.git` directory (`hooks/`,
+  `config`). It can also reach any network host.
 - **Code Owner review does not bound it.** Branch protection with Code Owner
   review on a tracked `.harbor/` covers only changes that come through a PR.
   A builder that writes `.harbor/` in the main checkout directly is not seen
@@ -1278,7 +1281,8 @@ builder process (and every child agent it starts) inherits it:
   refuses each builder) if that directory is inside one a builder can write:
   the ledger directory, the worktree root, the repository's real git
   directory, or a system temporary directory (`$TMPDIR`, `/tmp`,
-  `/var/folders`, which both builder sandboxes can write). Set
+  `/var/folders`: Codex's `workspace-write` sandbox can write them, and a
+  sandboxed Claude builder can write `/tmp` with `allow_tmp`). Set
   `XDG_STATE_HOME` to an absolute directory elsewhere; a relative value is
   ignored, as the XDG spec says. Harbor also refuses a shim directory that
   holds anything besides `harbor`, and rewrites the shim before each builder
@@ -1295,8 +1299,13 @@ builder process (and every child agent it starts) inherits it:
   still use only the project's token.
 
 Harbor launches `codex` / `claude` by the absolute path it finds on its own
-`PATH`, never through the builder's `PATH`, so nothing placed on the builder's
-`PATH` can stand in for the builder CLI.
+`PATH`, never through the builder's `PATH`, so a `codex` or `claude` placed
+early on the builder's `PATH` is never launched in its place. That protects
+the builder CLI only from a sandboxed builder (`sandbox = true`, and Codex
+builders). A default Claude builder (sandbox off) can write user-owned
+directories on Harbor's own `PATH`, such as `/opt/homebrew/bin` or
+`~/.local/bin`, and so can replace the `codex` or `claude` Harbor launches
+next; see [Trust model](#trust-model).
 
 A running Harbor's environment does not change on its own, so in practice
 this only matters if something inside Harbor changes `os.environ`; to use a new
@@ -1317,9 +1326,14 @@ checks above keep the shim out of reach of sandboxed builders only.
 and Claude Code runs Bash from a snapshot of a login, interactive shell. So the
 prompt tells builders to compare `command -v harbor` with `printenv HARBOR_BIN`
 and, when they differ, to run the absolute shim path written out. A command
-that expands `"$HARBOR_BIN"` is refused by Claude Code's `dontAsk` mode, while
-the written-out path is allowed (checked live with Claude Code 2.1.332; rerun
-it with `uv run python dev/scripts/live_claude_dontask.py`).
+that expands `"$HARBOR_BIN"` is refused by Claude Code's `dontAsk` mode. With
+`sandbox = true`, the written-out path is allowed (checked live with Claude
+Code 2.1.332 and the sandbox on; rerun it with
+`uv run python dev/scripts/live_claude_dontask.py`). There the sandbox's
+automatic approval is what allows it. With the sandbox off, `dontAsk` has only
+Harbor's pre-approved rules (`Bash(harbor:*)` and the GitHub helper), which an
+absolute path does not match, so expect it to be refused (not checked live).
+Under the default `auto` mode the classifier decides.
 
 `harbor doctor <project>` prints the settings (names and paths, never a token
 value) as `Builder environment:` and `Builder PATH:`, writes the same shim, and

@@ -218,8 +218,9 @@ def _builder_environment(config: Any) -> BuilderEnvironment:
 
     ``harbor start`` calls this once (through ``build_production_dispatcher``)
     and every builder process inherits the result; see ``harbor.builder_env``.
-    The shim must stay outside every directory a builder can write: the ledger
-    directory, the worktree root and the repository's git directory.
+    The shim must stay outside every directory a sandboxed builder can write:
+    the ledger directory, the worktree root and the repository's git directory.
+    A Claude builder with the sandbox off (the default) can write it anyway.
     """
 
     from harbor.builder_env import git_common_dir, resolve_builder_environment

@@ -568,8 +568,11 @@ pre-approved `harbor` commands and GitHub helper prefix.
 
 Under the default, a Claude builder acts as the runner account: its Bash can
 write the main checkout, `.harbor/`, the project registry, Harbor's ledger,
-the builders' `harbor` shim (`~/.local/state/harbor/builder-bin/<id>/harbor`)
-and the repository's `.git` (hooks, config), and Claude's auto-mode classifier is
+the builders' `harbor` shim (`~/.local/state/harbor/builder-bin/<id>/harbor`),
+Harbor's own install (its `.venv` Python and source directory), the `codex` and
+`claude` executables on Harbor's `PATH` when the account owns them (for example
+under `/opt/homebrew/bin` or `~/.local/bin`) and the repository's `.git`
+(hooks, config), and Claude's auto-mode classifier is
 the only check. Code Owner review on a tracked `.harbor/` only covers changes
 made through a PR, not these direct writes. On shared machines, or wherever
 that matters, set `sandbox = true` (and `dontAsk` if wanted). See

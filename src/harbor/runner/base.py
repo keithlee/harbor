@@ -57,8 +57,11 @@ def resolve_executable(name: str) -> str:
 
     Given an ``env``, ``subprocess`` looks a bare name up on that env's PATH,
     and the builder environment puts a Harbor directory first there. Resolve it
-    here, against the PATH Harbor itself runs with, so nothing placed on the
-    builder's PATH can stand in for ``codex`` or ``claude``.
+    here, against the PATH Harbor itself runs with, so a ``codex`` or
+    ``claude`` placed first on the builder's PATH is never launched instead.
+    This holds against a sandboxed builder only: a Claude builder with the
+    sandbox off (the default) can write user-owned directories on Harbor's own
+    PATH and replace the CLI there.
     """
 
     if os.sep in name:
