@@ -17,10 +17,15 @@ per-ticket shell prefix:
   ``command -v harbor`` with ``printenv HARBOR_BIN`` and, when they differ, to
   run that absolute path written out (Claude Code's dontAsk mode refuses a
   command that expands ``$HARBOR_BIN``).
-- The GitHub token variables (``github_token_env``, then ``GITHUB_TOKEN`` /
-  ``GH_TOKEN``), set to the values Harbor had at start, and removed when
-  unset then. Values are held only in memory and handed to the builder
-  process; they are never written to the shim, config, ledger, prompt or logs.
+- The project's GitHub token (see ``harbor.github_token``). With
+  ``github_token_env`` set, only that variable, and ``GITHUB_TOKEN``,
+  ``GH_TOKEN``, ``GH_ENTERPRISE_TOKEN`` and ``GITHUB_ENTERPRISE_TOKEN`` are
+  removed (unless one of them is the configured variable), so a broader token
+  exported where Harbor starts never reaches a builder or its child agents.
+  Without ``github_token_env``, ``GITHUB_TOKEN`` and ``GH_TOKEN``. Each is set
+  to the value Harbor had at start, and removed when unset then. Values are
+  held only in memory and handed to the builder process; they are never
+  written to the shim, config, ledger, prompt or logs.
 
 The shim lives under ``$XDG_STATE_HOME/harbor/builder-bin`` (default
 ``~/.local/state``). Resolution fails closed if that is inside any directory a
@@ -47,7 +52,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harbor.github_token import DEFAULT_TOKEN_ENVS, validate_token_env
+
 SHIM_NAME = "harbor"
+# GitHub token variables tools in a builder read on their own (git credential
+# helpers and GitHub's CLI among them). With ``github_token_env`` set, builders
+# get none of them unless one is the configured variable.
+BROAD_TOKEN_ENVS = ("GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 _RESOLVED_MARKER = "HARBOR-RESOLVED:"
 
 
@@ -166,6 +177,8 @@ class BuilderEnvironment:
     shim_text: str
     base_path: str
     token_env: str | None = None
+    # The project's github_token_env ('' when it names none).
+    configured_token_env: str = ""
     # Each token variable's value at start (None: unset then). Never shown:
     # not in repr, reports or the shim.
     tokens: tuple[tuple[str, str | None], ...] = field(default=(), repr=False, compare=False)
@@ -207,7 +220,12 @@ class BuilderEnvironment:
     def report(self) -> list[str]:
         """``harbor doctor`` lines: names and paths only, never a secret value."""
 
-        token = (f"{self.token_env} (value not shown)" if self.token_env else "none set")
+        if self.configured_token_env:
+            # Only the project's own variable: builders get no other token.
+            token = (f"{self.configured_token_env} (value not shown)" if self.token_env
+                     else f"{self.configured_token_env} (not set)")
+        else:
+            token = (f"{self.token_env} (value not shown)" if self.token_env else "none set")
         return [
             f"Builder environment: HARBOR_PROJECT={self.project} · HARBOR_PROJECTS_FILE={self.registry} · "
             f"HARBOR_DB_PATH={self.db_path}",
@@ -220,7 +238,7 @@ def resolve_builder_environment(
     *,
     db_path: Path,
     environ: Mapping[str, str] | None = None,
-    token_names: Sequence[str] = (),
+    github_token_env: str = "",
     writable_roots: Sequence[str | Path] = (),
 ) -> BuilderEnvironment:
     """Resolve the builder environment for ``config`` once.
@@ -228,9 +246,8 @@ def resolve_builder_environment(
     Fails closed without a registry, or when the shim directory would be
     inside one of ``writable_roots`` (directories a builder can write) or a
     system temporary directory.
-    ``token_names`` are the token variable names in preference order; each is
-    pinned to its current value (or to unset), and the first one set is named
-    in reports.
+    ``github_token_env`` is the project's token variable ('' for none): see
+    :func:`builder_tokens`.
     """
 
     env = os.environ if environ is None else environ
@@ -245,8 +262,8 @@ def resolve_builder_environment(
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     bin_dir = shim_root(env) / digest
     refuse_inside(bin_dir, (ledger.parent, *writable_roots, *temporary_roots(env)))
-    names = tuple(dict.fromkeys(name for name in token_names if name))
-    tokens = tuple((name, env.get(name) or None) for name in names)
+    configured = validate_token_env(github_token_env)
+    tokens = builder_tokens(configured, env)
     token_env = next((name for name, value in tokens if value), None)
     return BuilderEnvironment(
         project=str(config.name),
@@ -256,8 +273,29 @@ def resolve_builder_environment(
         shim_text=text,
         base_path=str(env.get("PATH") or os.defpath),
         token_env=token_env,
+        configured_token_env=configured,
         tokens=tokens,
     )
+
+
+def builder_tokens(configured: str, environ: Mapping[str, str]) -> tuple[tuple[str, str | None], ...]:
+    """The token variables builders get, each pinned to its value now (``None``: removed).
+
+    With ``configured`` (the project's ``github_token_env``) set, that variable
+    alone, and every broader GitHub token variable removed, so the one token
+    per project holds for what a builder can *see*, not just for what Harbor's
+    readers use. Otherwise ``GITHUB_TOKEN`` then ``GH_TOKEN``, as before
+    ``github_token_env`` existed. A whitespace-only value counts as unset.
+    """
+
+    def pinned(name: str) -> str | None:
+        value = environ.get(name)
+        return value if value and value.strip() else None
+
+    if configured:
+        return ((configured, pinned(configured)),
+                *((name, None) for name in BROAD_TOKEN_ENVS if name != configured))
+    return tuple((name, pinned(name)) for name in DEFAULT_TOKEN_ENVS)
 
 
 def shell_modes(user_shell: str | None = None) -> tuple[tuple[str, tuple[str, ...]], ...]:
