@@ -1166,14 +1166,24 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
 - file reads only from an allowlist (`install_sandbox.SYSTEM_READ_PATHS`,
   `HOME_TOOLCHAINS`, `toolchain_paths`):
   - the worktree, the private `TMPDIR`, the worktree's own cache and the
-    run's empty npm user config;
-  - system and developer-tool paths: `/System`, `/usr`, `/bin`, `/sbin`,
-    `/opt`, `/nix`, `/dev`, `/private/etc`, `/Library/Developer`,
-    `/Library/Frameworks`, `/Applications/Xcode.app` and the like, plus the
-    Xcode selection link and license plist that `xcrun` checks for node-gyp's
-    `python3` and `clang`;
-  - every directory on Harbor's `PATH`. Outside `$HOME` the prefix above
-    each `bin` is allowed too (`lib/node_modules`). Under `$HOME` only the
+    run's empty npm user and global config files;
+  - system and developer-tool paths: `/System`, `/usr` (except
+    `/usr/local/etc` and `/usr/local/var`), `/bin`, `/sbin`, `/nix/store`,
+    `/private/etc`, `/Library/Developer`, `/Library/Frameworks`,
+    `/Applications/Xcode.app` and the like, plus the Xcode selection link and
+    license plist that `xcrun` checks for node-gyp's `python3` and `clang`;
+  - under `/opt`, only each prefix's `bin`, `sbin`, `Cellar`, `Caskroom`,
+    `opt`, `lib`, `libexec`, `include`, `share` and `Frameworks`. Never `etc`
+    (Homebrew's global `npmrc`, service config) or `var` (databases, logs).
+    TLS certificates under `etc/openssl*` and `etc/ca-certificates` are
+    re-allowed;
+  - the devices `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`,
+    `/dev/fd/*`, `/dev/dtracehelper` and `/dev/tty`. `/dev/ttys*` (the
+    operator's terminals) are denied, so an install cannot read keystrokes or
+    write into a terminal;
+  - every directory on Harbor's `PATH`. Outside `$HOME` the toolchain
+    subdirectories of the prefix above each `bin` are allowed too
+    (`lib/node_modules`, `share`, `include`), never its `etc` or `var`. Under `$HOME` only the
     exact directory is allowed (`~/.cargo/bin`, never `~/.cargo`;
     `~/.local/bin`, never `~/.local`). A tool there that is a symlink into a
     directory not listed here cannot run: put its real directory on `PATH`;
@@ -1185,8 +1195,9 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   The rest of `$HOME` is unreadable: other repositories and their `.env`,
   shell history, browser data, `~/.cargo/credentials.toml`,
   `~/.terraform.d`, `~/.gradle`, `~/.config/*` tokens. `file-read-metadata`
-  (`stat`) is allowed everywhere so paths resolve, which reveals whether a
-  named path exists, and its size, but not its contents or a directory listing.
+  (`stat`, `readlink`) is allowed everywhere so paths resolve. That reveals
+  whether a named path exists, its size and a symlink's target, but not its
+  contents or a directory listing.
   These stay denied even if a `PATH` entry contains them: the credential
   locations `.ssh`, `.gnupg`, `.config/gh`, `.config/git`, `.gitconfig`,
   `.git-credentials`, `.netrc`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pypirc`,
@@ -1195,16 +1206,29 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   `Library/Keychains`, `Library/Cookies`, `.cargo/credentials*`,
   `.local/share/uv/credentials` and `.config/uv/credentials`, plus the
   operator's main checkout, Harbor's package, Harbor's virtualenv and the
-  ledger's directory. Files named `credentials` (bare or `.toml`, `.json`,
-  `.yml`, `.yaml`, `.ini`, `.cfg` or `.xml`), `.netrc`, `.pypirc` and
-  `.git-credentials` are denied wherever they are, except inside the worktree
-  and its cache;
+  ledger's directory. Some files are denied by name wherever they are, except
+  inside the worktree and its cache:
+  - `credentials` (bare or `.toml`, `.json`, `.yml`, `.yaml`, `.ini`, `.cfg`
+    or `.xml`), `.netrc`, `.pypirc` and `.git-credentials`;
+  - package managers' own global config: `npmrc` and `.npmrc` (a Node
+    install's `etc/npmrc` under nvm, asdf or Homebrew), `pip.conf` and
+    `pip.ini` (a Python install's), `.yarnrc`, `.yarnrc.yml`, `bunfig.toml` and
+    `.bunfig.toml`, and Poetry's `auth.toml`;
+  - `.env` and `.env.*`.
+
+  Any other file in an allowed directory is readable. That includes a script
+  in `~/.local/bin` that embeds a token, so keep secrets out of `PATH`
+  directories.
+
+  npm's built-in `lib/node_modules/npm/npmrc` stays readable. npm gets empty,
+  read-only user and global config files (`npm_config_userconfig`,
+  `npm_config_globalconfig`), and pip gets `PIP_CONFIG_FILE=/dev/null`;
 - file writes only to the worktree, the worktree's own package cache
   (`~/.harbor/install-cache/worktrees/<hash of the worktree path>/`, set through `npm_config_cache`,
   `npm_config_store_dir`, `npm_config_devdir`, `XDG_CACHE_HOME`,
   `UV_CACHE_DIR`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`,
-  `PIP_CACHE_DIR` and `COREPACK_HOME`), a private `TMPDIR`, and `/dev/null`
-  and ttys. No two worktrees share a cache, `COREPACK_HOME` included: an
+  `PIP_CACHE_DIR` and `COREPACK_HOME`), a private `TMPDIR`, `/dev/null` and
+  the install's own `/dev/tty`. No two worktrees share a cache, `COREPACK_HOME` included: an
   install writes its cache, and a cache another worktree's install read later
   would let one ticket's builder plant code (an npm `script-shell`, a
   corepack shim) in another's install. The empty npm user config
@@ -1221,6 +1245,11 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   network configuration, preferences, FSEvents and TLS trust. That leaves no
   keychain (`securityd`), no LaunchServices (`open`), no launchd job submission
   and no Apple Events (`osascript`);
+- no information about processes outside the sandbox: `process-info*` only
+  for its own processes, and no `kern.proc*` sysctls. So `launchctl print`
+  cannot list launchd jobs or show their `EnvironmentVariables`, and `ps` or
+  `KERN_PROCARGS2` cannot show other processes' command lines. A token passed
+  on a command line is not visible to an install;
 - outbound TCP to any host and port except loopback (`localhost`, so no local
   database, debugging port or Docker TCP socket), and unix-domain sockets only
   for DNS (`/private/var/run/mDNSResponder`). There is no SSH agent, Docker
@@ -1377,7 +1406,9 @@ install scripts and can be sent out over the open network: registry tokens,
 `npm_config_*` auth, proxy URLs with credentials, and package index URLs
 such as `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL` or `UV_INDEX_URL` written as
 `https://user:secret@host/`. Harbor passes those unchanged, because a private
-index needs them. Keep only registry-scoped tokens there.
+index needs them. `COREPACK_NPM_REGISTRY` is the exception: Harbor strips its
+`user:secret@`, because `COREPACK_NPM_TOKEN` (dropped) is how Corepack
+authenticates. Keep only registry-scoped tokens there.
 
 **`harbor doctor`.** It prints one `Dependency installs:` line: the command
 and when it runs, whether the pre-turn reinstall is on, and the install sandbox

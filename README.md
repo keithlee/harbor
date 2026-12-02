@@ -597,8 +597,10 @@ own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
   worktree's `.git` link and the repository's git directory can be neither
   read nor written, so an install cannot plant git hooks.
 - **Reads** are an allowlist: the worktree, its private cache, system and
-  developer-tool paths (`/System`, `/usr`, `/bin`, `/sbin`, `/opt`,
-  `/private/etc`, `/Library/Developer`, Xcode and similar), and Node, Python and
+  developer-tool paths (`/System`, `/usr`, `/bin`, `/sbin`, `/private/etc`,
+  `/Library/Developer`, Xcode and similar), only the toolchain directories of
+  `/opt` prefixes (`bin`, `sbin`, `Cellar`, `opt`, `lib`, `include`, `share` and
+  the like, never `etc` or `var`), and Node, Python and
   package-manager installs. Those are the directories on Harbor's `PATH` (outside
   `$HOME`, with the prefix above each `bin`; under `$HOME`, only that exact
   directory, so `~/.cargo/bin` does not open `~/.cargo`) and known
@@ -612,21 +614,34 @@ own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
   `~/.config/gh`, `~/.harbor`, `~/.npmrc` and others), the operator's main
   checkout and Harbor's own code, virtualenv and ledger stay denied even if a
   `PATH` entry contains them. So do files named `credentials`,
-  `credentials.toml` (and `.json`, `.yml`, `.ini`, ...), `.netrc`, `.pypirc` and
-  `.git-credentials`, wherever they sit outside the worktree. That includes
-  `~/.cargo/credentials.toml` and `~/.local/share/uv/credentials/`.
+  `credentials.toml` (and `.json`, `.yml`, `.ini`, ...), `.netrc`, `.pypirc`,
+  `.git-credentials`, `npmrc`, `.npmrc`, `pip.conf`, `pip.ini`, `.yarnrc`,
+  `.yarnrc.yml`, `bunfig.toml` and `auth.toml`, wherever they sit outside the
+  worktree. That includes `~/.cargo/credentials.toml`,
+  `~/.local/share/uv/credentials/`, a Node install's own `etc/npmrc` (nvm,
+  asdf, Homebrew) and a Python install's `pip.conf`. npm gets empty user and
+  global config files instead, and pip gets `PIP_CONFIG_FILE=/dev/null`, so a
+  token in your global npm or pip config does not apply to these installs.
+  `/usr/local/etc` and `/usr/local/var` are closed, except TLS certificates
+  under `etc/openssl*` and `etc/ca-certificates`. Devices are limited to
+  `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/fd` and the
+  install's own `/dev/tty`. Your terminals (`/dev/ttys*`) can be neither read
+  nor written.
 - **Services**: the profile starts from `(deny default)`, and only logging,
   user lookup, DNS, network configuration and TLS trust services can be
   reached. So the install cannot use the keychain, `open` (LaunchServices),
   Apple Events (`osascript`), `launchctl submit`, the SSH agent or any other
-  unix socket.
+  unix socket. It also gets no information about processes outside the
+  sandbox. `launchctl print`, which would show every launchd job's
+  `EnvironmentVariables`, is refused, and so are other processes' command
+  lines (`ps`, `KERN_PROCARGS2`).
 - **Network**: outbound TCP to any host and port, except this machine's own
   loopback services (`localhost`), which are blocked. `sandbox-exec` cannot
   filter by host name, so Harbor cannot limit egress to your registries.
   Anything the install can read can be sent anywhere. That covers the
   worktree, the toolchain and system paths above, the worktree's cache, and
   the environment variables below. Do not put secrets in any of those, such as in a
-  `PATH` directory or in `/opt`.
+  `PATH` directory or in a toolchain directory under `/opt`.
 
 The environment is an allowlist too. Only `PATH`, `HOME`, user and locale
 variables, proxy variables, CA-bundle variables, version-manager roots,
@@ -860,7 +875,7 @@ needs and keeps the delivery instructions opaque.
 | `src/harbor/unblock.py` | Rung 0 remediation, deterministic capability adapters, bounded restart retry, Terra cite-or-escalate, operator parking, and same-session resume. |
 | `src/harbor/worktree.py` | Fresh `origin/main` worktrees, disk/lock safety, install, and verified-merge cleanup. |
 | `src/harbor/dependencies.py` | The pre-turn reinstall: lockfile hashes in the ledger, install-output checks, credential-free install environment, builder note and blocker. |
-| `src/harbor/install_sandbox.py` | The per-run macOS `sandbox-exec` profile every opted-in Harbor-side install runs in: reads limited to the worktree, system and toolchain paths, writes only to the worktree and Harbor's caches, no git metadata, keychain, LaunchServices or launchd; outbound TCP open. |
+| `src/harbor/install_sandbox.py` | The per-run macOS `sandbox-exec` profile every opted-in Harbor-side install runs in: reads limited to the worktree, system and toolchain paths, writes only to the worktree and Harbor's caches, no git metadata, keychain, LaunchServices, launchd job submission or introspection, or other processes' command lines; outbound TCP open except loopback. |
 | `src/harbor/runner/base.py` | Runner lifecycle, deadlines, result normalization, liveness, and orphan handling. |
 | `src/harbor/runner/codex.py` | Persistent Luna `codex exec`/`resume` in the isolated worktree. |
 | `src/harbor/runner/stream.py` | JSONL event parsing and final run-result extraction. |
@@ -907,7 +922,8 @@ needs and keeps the delivery instructions opaque.
   included, runs in Harbor's own `sandbox-exec` install sandbox. That sandbox reads
   only the worktree, system and toolchain paths, writes only to the worktree
   and Harbor's private caches, and has no git metadata, keychain,
-  LaunchServices or launchd. Its environment is an allowlist. Outbound TCP is
+  LaunchServices, launchd job submission or introspection (`launchctl print`)
+  or view of other processes. Its environment is an allowlist. Outbound TCP is
   open to any host, so what it can read (including registry tokens) can be
   sent out. On Linux the pre-turn reinstall is refused.
 - A Claude builder with the Bash sandbox enabled can use local ports or the
