@@ -203,7 +203,10 @@ def classify_text(
         add("medium", "not_plain_prose", f"uncertain: the option {prose[3:] if prose.startswith('it ') else prose}")
     if len(option_text.split()) > LONG_OPTION_WORDS:
         add("medium", "long_option", f"uncertain: the option is longer than {LONG_OPTION_WORDS} words")
-    match = aa.AMBIGUOUS_GATE_WORD_RE.search(own)
+    # Only outside a gate context: when the gate rule matched, the word is
+    # already explained (and high), so this reason would be false.
+    in_gate_context = any(item.rule == "merge_approval_gate_or_permissions" for item in matches)
+    match = None if in_gate_context else aa.AMBIGUOUS_GATE_WORD_RE.search(own)
     if match:
         add("medium", "ambiguous_gate_word",
             f"the option uses a word that can be about a gate or access (keyword {match.group(0)!r}) "

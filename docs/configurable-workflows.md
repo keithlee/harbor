@@ -480,11 +480,15 @@ paraphrases.
   permission, allowlist, sudo) (push, merge,
   land, ship, deploy, release, reset, force, delete, drop, wipe, purge,
   truncate, pay, buy, billing, production, branch, secret, key, token,
-  password, credential, env, ci, test, check, coverage, risk, review, protect,
-  codeowners and more; names are split on `_ - . /`, so `STRIPE_SECRET_KEY`
-  counts) send the question to a human. A plain-English synonym ("Empty the
-  orders table", "Add a service fee to every order") is not recognised and can
-  be auto-accepted. That is why the opt-out above exists.
+  password, credential, env, ci, coverage, risk, protect, codeowners and more;
+  names are split on `_ - . /`, so `STRIPE_SECRET_KEY` counts) send the
+  question to a human. Words that are about a gate only in some sentences
+  (test, check, review, skip, ignore, access, automatically, tier, verify) are
+  medium risk on their own, so they also go to a human unless a
+  `[decisions.risk] low_patterns` entry lowers them; in a gate context ("skip
+  the checks") they are high. A plain-English synonym ("Empty the orders
+  list", "Add a service fee to every order") is not recognised and can be
+  auto-accepted. That is why the opt-out above exists.
 
 `harbor doctor` prints the effective setting and risk rules. An invalid value
 fails workflow loading.

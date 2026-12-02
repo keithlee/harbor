@@ -417,14 +417,30 @@ def test_decisions_audit_is_read_only(tmp_path, monkeypatch, capsys):
     from harbor.cli import main
 
     db_path = tmp_path / "harbor.db"
-    sqlite3.connect(db_path).close()  # an empty ledger: no decision_audit table
+    sqlite3.connect(db_path).close()  # an empty, WRITABLE ledger: no decision_audit table
     monkeypatch.setenv("HARBOR_DB_PATH", str(db_path))
-    db_path.chmod(0o444)
-    try:
-        assert main(["decisions", "audit"]) == 0
-        assert capsys.readouterr().out.strip() == "No auto-accept decisions recorded."
-    finally:
-        db_path.chmod(0o644)
+    real_connect = sqlite3.connect
+    opened: list[tuple[str, bool]] = []
+
+    def spy(database, *args, **kwargs):
+        connection = real_connect(database, *args, **kwargs)
+        # Probe the connection the CLI got: only a read-only open refuses a
+        # write on a writable file (``mode=rwc`` or a plain path would not).
+        try:
+            connection.execute("CREATE TABLE harbor_probe(x)")
+            connection.execute("DROP TABLE harbor_probe")
+            writable = True
+        except sqlite3.OperationalError:
+            writable = False
+        opened.append((str(database), writable))
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", spy)
+    assert main(["decisions", "audit"]) == 0
+    monkeypatch.setattr(sqlite3, "connect", real_connect)
+    assert capsys.readouterr().out.strip() == "No auto-accept decisions recorded."
+    assert opened and all(not writable for _, writable in opened), opened
+    assert all("mode=ro" in database for database, _ in opened), opened
     tables = sqlite3.connect(db_path).execute("SELECT name FROM sqlite_master").fetchall()
     assert tables == []
 
@@ -623,3 +639,9 @@ def test_audit_writes_take_the_ledger_lock(tmp_path):
 ])
 def test_review_paraphrases(option, level):
     assert classify_text(option).level == level
+
+
+def test_a_gate_context_match_does_not_also_claim_outside_a_gate_context():
+    result = classify_text("Skip the failing CI check")
+    assert result.level == "high" and "ambiguous_gate_word" not in result.rules
+    assert not any("outside a gate context" in reason for reason in result.reasons)

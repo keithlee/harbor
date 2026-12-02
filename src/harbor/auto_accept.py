@@ -60,7 +60,7 @@ Lexical checks (word matching; they cannot detect meaning):
 * best-effort keyword heuristics for secrets, credentials, money, deleting
   data, merging or lowering a gate, approving (``lgtm``), or widening the
   builder's permissions (sandbox, allowlist, sudo).  A plain-English synonym ("Empty the
-  orders table") is not recognised.
+  orders list") is not recognised.
 
 Delivery:
 
