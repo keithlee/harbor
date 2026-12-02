@@ -242,7 +242,8 @@ class CodexRunner(BaseRunner):
             env[ENDPOINT_ENV] = self._playwright_endpoint
         return env
 
-    async def _prepare_dependencies(self, context, *, authorized: bool) -> tuple[str, RunResult | None]:
+    async def _prepare_dependencies(self, context, *, authorized: bool,
+                                    authorize: Callable[[], None] | None = None) -> tuple[str, RunResult | None]:
         """Run the pre-turn install: the prompt note, or the result of a turn Harbor refused to start.
 
         Only an authorized launch installs: without a launch authorization
@@ -264,6 +265,10 @@ class CodexRunner(BaseRunner):
         dependencies.log(self.ticket or context.run_id, check)
         if not check.failed:
             return dependencies.builder_note(check), None
+        if authorize is not None:
+            # The install took a while: a ticket stopped or a run superseded meanwhile
+            # gets no blocker, no blocked run and no escalation (this raises).
+            authorize()
         summary = f"Harbor did not start this builder turn: before it, Harbor {check.line()}"
         result = RunResult(
             status="blocked", summary=summary, waiting_on="human",
@@ -289,7 +294,9 @@ class CodexRunner(BaseRunner):
             # before_spawn again at spawn, after the install, which can take
             # minutes: a ticket stopped meanwhile does not launch.
             getattr(before_spawn, "check", before_spawn)()
-        note, refused = await self._prepare_dependencies(context, authorized=before_spawn is not None)
+        note, refused = await self._prepare_dependencies(
+            context, authorized=before_spawn is not None,
+            authorize=getattr(before_spawn, "check", before_spawn) if before_spawn is not None else None)
         if refused is not None:
             return refused
         if note:

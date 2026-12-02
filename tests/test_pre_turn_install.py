@@ -776,3 +776,39 @@ def test_doctor_prints_the_dependency_install_line(tmp_path: Path) -> None:
 
     out = run_doctor(tmp_path, "codex", None, workflow_extra="").stdout
     assert "Dependency installs: install_command none; nothing to install" in out, out
+
+
+def test_a_ticket_stopped_during_a_failed_install_is_not_marked_blocked(tmp_path: Path) -> None:
+    """N1 (round 6): the failed-install path re-checks the launch before recording a blocker or escalating."""
+
+    setup = Setup(tmp_path)
+    (setup.worktree / "pnpm-lock.yaml").write_text("changed\n")
+    (tmp_path / "fail-install").write_text("")
+
+    def authorize() -> None:
+        if "install" in setup.events():
+            raise RuntimeError("ticket is stopped")
+
+    with pytest.raises(RuntimeError, match="ticket is stopped"):
+        asyncio.run(setup.runner().start("Build SAMPLE-1", run_id="run-1", before_spawn=authorize))
+    assert setup.events() == ["install"]
+
+
+def test_the_post_install_hashing_runs_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """N7 (round 6): hashing a large worktree after the install must not stall the supervisor's loop."""
+
+    import threading
+
+    setup = Setup(tmp_path)
+    (setup.worktree / "pnpm-lock.yaml").write_text("changed\n")
+    threads: list[bool] = []
+    original = dependencies.input_hashes
+
+    def spy(*args, **kwargs):
+        threads.append(threading.current_thread() is threading.main_thread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dependencies, "input_hashes", spy)
+    setup.turn()
+    assert setup.events() == ["install", "launch"]
+    assert threads and not any(threads), threads

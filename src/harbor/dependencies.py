@@ -20,7 +20,8 @@ worktree. Harbor does not try to tell reviewed code from builder code. Every
 install it runs goes through Harbor's own install sandbox
 (``harbor.install_sandbox``), where that code reads only the worktree, system
 and toolchain paths, cannot write outside the worktree and Harbor's private
-caches, touch git metadata, or reach the keychain, LaunchServices or launchd.
+caches, touch git metadata, reach the keychain or LaunchServices, submit or
+inspect launchd jobs, or see other processes.
 Its environment is an allowlist (``install_environment``), the package manager is resolved
 by absolute path from Harbor's own ``PATH``, and pnpm may not switch to the
 package-manager version the worktree names. Where there is no install sandbox
@@ -730,9 +731,10 @@ async def prepare_dependencies(
     check = dict(command=command, reasons=tuple(reasons), scripts=scripts != "off",
                  isolation=getattr(isolation, "name", "an install sandbox"), ran_command=effective)
     if returncode == 0:
+        # Hash again, off the event loop: the install may rewrite its own lockfile (pnpm, uv).
+        after = await asyncio.to_thread(input_hashes, target, command)
         with lock:
-            # Hash again: the install may rewrite its own lockfile (pnpm, uv).
-            record(connection, target, command, status="installed", project=project)
+            record(connection, target, command, status="installed", inputs=after, project=project)
         return DependencyCheck("installed", returncode=0, **check)
     from harbor.url_credentials import redact_userinfo
     error = redact_userinfo(output[-_ERROR_CHARS:]) or f"exit code {returncode} with no output"
