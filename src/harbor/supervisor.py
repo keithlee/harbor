@@ -228,6 +228,19 @@ def _switch_snapshot(connection: Any, run_id: str) -> Callable[[], None]:
     return restore
 
 
+class LaunchAuthorization:
+    """A builder launch's authorization: ``check()`` tests it; calling it also runs the launch step."""
+
+    def __init__(self, check: Callable[[], None], before: Callable[[], None] | None = None) -> None:
+        self.check = check
+        self._before = before
+
+    def __call__(self) -> None:
+        self.check()
+        if self._before is not None:
+            self._before()
+
+
 class WorktreeDispatcher:
     """Small adapter from deterministic ``Wake`` values to delivery seams.
 
@@ -404,25 +417,24 @@ class WorktreeDispatcher:
     def _launch_authorization(
         self, identifier: str, run_id: str | None, before: Callable[[], None] | None = None,
         *, current: bool = True,
-    ) -> Callable[[], None]:
+    ) -> "LaunchAuthorization":
         """The launch authorization every builder spawn goes through.
 
-        It re-checks, at spawn time, that the ticket is still in this
+        Calling it re-checks, at spawn time, that the ticket is still in this
         supervisor's scope and (with ``current``) that ``run_id`` is still its
-        current run, then runs the caller's own authorization
-        (``before_launch``). A new dispatch creates its run, so it checks scope
-        only. Runners install dependencies only after it passes
-        (harbor.runner.codex).
+        current run, then runs the caller's own launch step (``before_launch``).
+        A new dispatch creates its run, so it checks scope only. ``check()`` is
+        the same test without the launch step: runners call it before the
+        pre-turn install, then call the authorization itself again at spawn,
+        after the install (harbor.runner.codex).
         """
 
-        def authorize() -> None:
+        def check() -> None:
             if not self._in_scope(identifier) or (current and not self._run_is_current(identifier, run_id)):
                 raise RuntimeError(f"the launch for {identifier} is no longer authorized: "
                                    "the ticket left this scope or its run was superseded")
-            if before is not None:
-                before()
 
-        return authorize
+        return LaunchAuthorization(check, before)
 
     def _execution_lock(self, identifier: str) -> asyncio.Lock:
         """Return the per-ticket lock used by every builder handoff."""

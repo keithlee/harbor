@@ -305,7 +305,9 @@ def test_a_refused_launch_never_installs(tmp_path: Path) -> None:
     assert calls == ["authorize"] and setup.events() == []
 
 
-def test_an_authorized_launch_installs_after_authorizing_once(tmp_path: Path) -> None:
+def test_an_authorized_launch_is_authorized_again_after_the_install(tmp_path: Path) -> None:
+    """B3: the install can take minutes, so the spawn re-checks the launch after it."""
+
     setup = Setup(tmp_path)
     (setup.worktree / "pnpm-lock.yaml").write_text("changed\n")
     order: list[str] = []
@@ -314,8 +316,40 @@ def test_an_authorized_launch_installs_after_authorizing_once(tmp_path: Path) ->
         order.append("authorize:" + ",".join(setup.events()))
 
     asyncio.run(setup.runner().start("Build SAMPLE-1", run_id="run-1", before_spawn=authorize))
-    assert order == ["authorize:"]  # once, and before the install
+    assert order == ["authorize:", "authorize:install"]  # before the install, and again before the spawn
     assert setup.events() == ["install", "launch"]
+
+
+def test_a_ticket_stopped_during_the_install_never_launches(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+    (setup.worktree / "pnpm-lock.yaml").write_text("changed\n")
+
+    def authorize() -> None:
+        if "install" in setup.events():
+            raise RuntimeError("ticket is stopped")
+
+    with pytest.raises(RuntimeError, match="ticket is stopped"):
+        asyncio.run(setup.runner().start("Build SAMPLE-1", run_id="run-1", before_spawn=authorize))
+    assert setup.events() == ["install"]  # installed, then refused at spawn: no builder launch
+
+
+def test_the_dispatcher_authorization_checks_without_side_effects_before_the_install(tmp_path: Path) -> None:
+    """The pre-install check must not run the caller's launch step (replace_session) twice."""
+
+    from harbor.supervisor import WorktreeDispatcher
+
+    steps: list[str] = []
+    dispatcher = WorktreeDispatcher(SimpleNamespace(), lambda *a: None, project="Sample")
+    dispatcher._in_scope = lambda identifier: True
+    dispatcher._run_is_current = lambda identifier, run_id: True
+    authorization = dispatcher._launch_authorization("SAMPLE-1", "run-1", lambda: steps.append("replace_session"))
+    authorization.check()
+    assert steps == []
+    authorization()
+    assert steps == ["replace_session"]
+    dispatcher._run_is_current = lambda identifier, run_id: False
+    with pytest.raises(RuntimeError, match="no longer authorized"):
+        authorization.check()
 
 
 def test_a_launch_without_authorization_never_installs(tmp_path: Path) -> None:

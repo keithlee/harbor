@@ -283,19 +283,12 @@ class CodexRunner(BaseRunner):
     async def _execute(self, context, instruction, *, resume, before_spawn: Callable[[], None] | None = None):
         if self.dependency_preparer is not None and before_spawn is not None:
             # Authorize the launch first (a stopped ticket or a superseded recovery
-            # raises here), so a refused launch never triggers an unsandboxed install.
-            # The launch path then calls before_spawn once per spawn, as before;
-            # only the first call, made here, is not repeated.
-            before_spawn()
-            authorize = before_spawn
-            pending = True
-
-            def before_spawn() -> None:
-                nonlocal pending
-                if pending:
-                    pending = False
-                    return
-                authorize()
+            # raises here), so a refused launch never triggers an install. A
+            # dispatcher authorization has a side-effect-free check(); a plain
+            # callable is called as is. Either way the launch path calls
+            # before_spawn again at spawn, after the install, which can take
+            # minutes: a ticket stopped meanwhile does not launch.
+            getattr(before_spawn, "check", before_spawn)()
         note, refused = await self._prepare_dependencies(context, authorized=before_spawn is not None)
         if refused is not None:
             return refused

@@ -633,7 +633,8 @@ async def _run_async(command: Sequence[str], cwd: Path, env: Mapping[str, str], 
         try:
             code = await asyncio.to_thread(_wait, process, timeout)
         except BaseException:
-            # Operator exit or supervisor shutdown: never leave an install running.
+            # Operator exit or supervisor shutdown: kill the install's process group.
+            # A descendant that left the group (setsid) survives, still sandboxed.
             _kill_group(process)
             raise
         text = _read_output(output)
