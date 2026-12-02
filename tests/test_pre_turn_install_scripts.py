@@ -791,3 +791,128 @@ def test_an_install_cannot_reach_this_hosts_local_tcp_services(tmp_path: Path) -
         assert "rc=0" not in result.stdout
     finally:
         server.close()
+
+
+# --- round 6: terminals, launchd job introspection, global package-manager config -----------------
+
+
+@needs_sandbox
+def test_an_install_cannot_open_the_operators_terminals(tmp_path: Path) -> None:
+    """B1 (round 6): a same-user pty (an operator's terminal) can be neither read nor written."""
+
+    master, slave = os.openpty()
+    tty = os.ttyname(slave)
+    try:
+        script = (f'exec 3<{tty} 2>/dev/null && echo read-opened; exec 4<>{tty} 2>/dev/null && echo rw-opened; '
+                  f'echo typed > {tty} 2>/dev/null && echo wrote; ls /dev/ >/dev/null 2>&1 && echo listed-dev; '
+                  'head -c 4 /dev/urandom | wc -c; echo x > /dev/null && echo devnull-ok')
+        result = run_in_install_sandbox(tmp_path, script)
+        print(result.stdout, result.stderr)
+        for marker in ("read-opened", "rw-opened", "wrote", "listed-dev"):
+            assert marker not in result.stdout, marker
+        assert "devnull-ok" in result.stdout and result.stdout.split()[0] == "4"
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@needs_sandbox
+def test_an_install_cannot_read_launchd_job_environments(tmp_path: Path) -> None:
+    """B2 (round 6): `launchctl print gui/<uid>/<label>` would expose every job's EnvironmentVariables."""
+
+    import uuid
+
+    label = f"com.harbor.test.{uuid.uuid4().hex[:12]}"
+    plist = tmp_path / f"{label}.plist"
+    plist.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+        f"<key>Label</key><string>{label}</string>"
+        "<key>ProgramArguments</key><array><string>/usr/bin/true</string></array>"
+        "<key>EnvironmentVariables</key><dict><key>GITHUB_TOKEN</key><string>launchd-planted-secret</string></dict>"
+        "</dict></plist>\n")
+    domain = f"gui/{os.getuid()}"
+    loaded = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    if loaded.returncode != 0:
+        pytest.skip(f"cannot bootstrap a test LaunchAgent here: {loaded.stderr.strip()}")
+    try:
+        direct = subprocess.run(["/bin/launchctl", "print", f"{domain}/{label}"], capture_output=True, text=True)
+        assert "launchd-planted-secret" in direct.stdout  # the job is real and readable outside
+        result = run_in_install_sandbox(
+            tmp_path, f"/bin/launchctl print {domain}/{label} 2>&1; /bin/launchctl print {domain} 2>&1 | wc -c")
+        print(result.stdout[-500:], result.stderr)
+        assert "launchd-planted-secret" not in result.stdout
+        assert int(result.stdout.split()[-1]) < 1000, "the gui domain's job list was readable"
+    finally:
+        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
+
+
+GLOBAL_CONFIGS = (
+    ".nvm/versions/node/v20.11.0/etc/npmrc", ".asdf/installs/nodejs/20.11.0/etc/npmrc",
+    ".pyenv/versions/3.12.1/pip.conf", ".pyenv/versions/3.12.1/pip.ini", ".volta/tools/user/.npmrc",
+    ".local/bin/.yarnrc.yml", ".bun/bin/bunfig.toml", ".bun/bin/.env", ".local/bin/.env.local",
+)
+
+
+@needs_sandbox
+def test_global_package_manager_config_is_unreadable(tmp_path: Path, home: Path) -> None:
+    """B3 (round 6): a toolchain's own npmrc / pip.conf holds registry tokens; so does Homebrew's etc."""
+
+    bins = [home / ".nvm/versions/node/v20.11.0/bin", home / ".pyenv/shims", home / ".local/bin", home / ".bun/bin"]
+    for directory in bins:
+        directory.mkdir(parents=True, exist_ok=True)
+    for relative in GLOBAL_CONFIGS:
+        (home / relative).parent.mkdir(parents=True, exist_ok=True)
+        (home / relative).write_text("//registry.npmjs.org/:_authToken=planted-global-token\n")
+    homebrew_etc = sorted(p for p in Path("/opt/homebrew/etc").glob("*") if p.is_file()) if Path("/opt/homebrew/etc").is_dir() else []
+    environ = {**os.environ, "PATH": os.pathsep.join([*map(str, bins), os.environ["PATH"]])}
+    script = "".join(f'cat "$HOME/{relative}" 2>/dev/null; echo "{relative}=$?"\n' for relative in GLOBAL_CONFIGS)
+    script += "".join(f'head -c0 "{path}" 2>/dev/null; echo "{path}=$?"\n' for path in homebrew_etc[:3])
+    script += 'ls /opt/homebrew/var >/dev/null 2>&1; echo "homebrew-var=$?"\n'
+    result = run_in_install_sandbox(tmp_path, script, environ)
+    print(result.stdout, result.stderr)
+    assert "planted-global-token" not in result.stdout
+    for relative in [*GLOBAL_CONFIGS, *map(str, homebrew_etc[:3])]:
+        assert f"{relative}=0" not in result.stdout, relative
+    assert "homebrew-var=0" not in result.stdout
+
+
+def test_package_managers_get_empty_global_config(tmp_path: Path) -> None:
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    _, env, cleanup = install_sandbox.MacSandbox(caches=tmp_path / "cache").prepare(
+        ["/usr/bin/true"], worktree, {"PATH": "/usr/bin", "HOME": str(tmp_path),
+                                      "COREPACK_NPM_REGISTRY": "https://user:corepack-secret@registry.example.test/"})
+    try:
+        for name in ("npm_config_globalconfig", "npm_config_userconfig"):
+            assert Path(env[name]).read_text() == "" and not os.access(env[name], os.W_OK)
+        assert env["PIP_CONFIG_FILE"] == os.devnull
+        assert "corepack-secret" not in env["COREPACK_NPM_REGISTRY"]
+        assert env["COREPACK_NPM_REGISTRY"] == "https://registry.example.test/"
+    finally:
+        cleanup()
+
+
+@needs_sandbox
+def test_an_install_cannot_read_other_processes_environments(tmp_path: Path) -> None:
+    """KERN_PROCARGS2 on a process outside the sandbox returns its command line (a token passed as an argument)."""
+
+    victim = subprocess.Popen(["/bin/sh", "-c", "sleep 60; : procargs-secret"], env={"PATH": "/usr/bin:/bin"})
+    try:
+        reader = tmp_path / "wt" / "SAMPLE-1" / "procargs.py"
+        reader.parent.mkdir(parents=True, exist_ok=True)
+        reader.write_text(
+            "import ctypes, sys\nlibc = ctypes.CDLL(None)\n"
+            "mib = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))  # CTL_KERN, KERN_PROCARGS2\n"
+            "size = ctypes.c_size_t(65536); buf = ctypes.create_string_buffer(65536)\n"
+            "rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)\n"
+            "print('rc', rc, 'leaked', b'procargs-secret' in buf.raw[:size.value])\n")
+        import time
+        time.sleep(0.5)  # let the victim finish exec
+        outside = subprocess.run(["/usr/bin/python3", "-I", str(reader), str(victim.pid)], capture_output=True, text=True)
+        assert "leaked True" in outside.stdout, outside.stdout + outside.stderr
+        result = run_in_install_sandbox(tmp_path, f"/usr/bin/python3 -I {reader} {victim.pid} 2>/dev/null")
+        print(result.stdout, result.stderr)
+        assert "leaked True" not in result.stdout and "rc" in result.stdout
+    finally:
+        victim.kill()
