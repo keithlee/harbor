@@ -18,15 +18,17 @@ install's code cannot reach anything valuable, whatever it runs:
   roots under ``$HOME``. The rest of ``$HOME`` is unreadable; credential
   locations, the operator's main checkout and Harbor's own code, ledger and
   virtualenv stay denied even inside an allowed path. ``stat`` works everywhere;
-* **IPC**: the profile starts from ``(deny default)``, so only a short list of
-  system services can be looked up: no keychain (``securityd``), no
-  LaunchServices (``open``), no Apple Events (``osascript``), no launchd job
-  submission, no unix-domain sockets except DNS (no ssh agent, no Docker), and
-  no information about processes outside the sandbox (``launchctl print``,
-  other processes' command lines);
+* **IPC**: the profile starts from ``(deny default)`` and imports ``system.sb``,
+  which grants more Mach services than ``MACH_SERVICES`` (``notifyutil`` works).
+  Explicitly denied: the keychain (``securityd``), LaunchServices (``open``),
+  Apple Events (``osascript``), launchd job submission, unix-domain sockets
+  except DNS (no ssh agent, no Docker), information about processes outside
+  the sandbox (``launchctl print``, other processes' command lines), host
+  network state (``net.inet*`` sysctls), IOKit, and listening sockets;
 * **devices**: ``/dev/null``, ``/dev/zero``, the random devices, ``/dev/fd``
   and the install's own ``/dev/tty``; never ``/dev/ttys*`` (a terminal);
-* **network**: outbound TCP to any host except loopback. ``sandbox-exec`` cannot filter by host
+* **network**: outbound TCP to any host except loopback (LAN, link-local and
+  ``169.254.169.254`` included). ``sandbox-exec`` cannot filter by host
   name, so whatever the install can read (the worktree, the allowed paths, the
   allowlisted environment, including registry tokens) can be sent anywhere.
 
@@ -108,8 +110,9 @@ TOOL_CACHE_VARIABLES = {
     "PLAYWRIGHT_BROWSERS_PATH": "ms-playwright", "CYPRESS_CACHE_FOLDER": "Cypress", "ELECTRON_CACHE": "electron",
     "electron_config_cache": "electron-builder", "PUPPETEER_CACHE_DIR": "puppeteer",
 }
-# The only Mach services an install may look up: logging, notifications, user
-# and DNS lookups, network configuration, and TLS trust evaluation.
+# Mach services Harbor allows: logging, notifications, user and DNS lookups,
+# network configuration, and TLS trust evaluation. Not a complete allowlist:
+# the imported system.sb grants others; DENIED_MACH_SERVICES are refused anyway.
 MACH_SERVICES = (
     "com.apple.system.notification_center", "com.apple.system.opendirectoryd.libinfo",
     "com.apple.system.opendirectoryd.membership", "com.apple.system.logger", "com.apple.logd",
@@ -280,6 +283,12 @@ class Profile:
             "(allow sysctl-read)",
             # kern.proc* (KERN_PROC, KERN_PROCARGS2) returns other processes' command lines.
             '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+            # Nor the host's network state (netstat: connections, routes, interfaces)
+            # or its hardware registry (system_profiler, ioreg).
+            # (Interfaces, net.route, stay readable: os.networkInterfaces() needs them.)
+            '(deny sysctl-read (sysctl-name-prefix "net.inet") (sysctl-name-prefix "net.mptcp")'
+            ' (sysctl-name-prefix "net.local") (sysctl-name-prefix "net.systm") (sysctl-name-prefix "net.link"))',
+            "(deny iokit-open iokit-get-properties)",
             "(allow ipc-posix-shm* ipc-posix-sem*)",
             "(allow pseudo-tty)",
             f"(allow mach-lookup {services})",
@@ -288,7 +297,9 @@ class Profile:
             "(allow network-outbound (remote tcp))",
             # Not this host's own services (a local database, a debugging port, Docker's TCP socket).
             '(deny network-outbound (remote ip "localhost:*"))',
-            "(allow network-bind network-inbound (local ip))",
+            # No listening sockets: an install must not squat a port (a dashboard or an
+            # OAuth callback) that the operator's tools later connect to.
+            "(deny network-bind network-inbound)",
             f"(allow network-outbound {sockets})",
             "(allow system-socket)",
             # Reads are an allowlist: system and toolchain paths only. stat() works

@@ -916,3 +916,63 @@ def test_an_install_cannot_read_other_processes_environments(tmp_path: Path) -> 
         assert "leaked True" not in result.stdout and "rc" in result.stdout
     finally:
         victim.kill()
+
+
+# --- round 7: no listening sockets, host information, bounded input reads ---------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@needs_sandbox
+@pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])
+def test_a_listener_started_by_an_install_is_unreachable_from_outside(tmp_path: Path, address: str) -> None:
+    """B1 (round 7): an install must not squat a port (a dashboard or OAuth callback port) that outside tools use."""
+
+    import time
+
+    port = _free_port()
+    worktree = tmp_path / "wt" / "SAMPLE-1"
+    worktree.mkdir(parents=True)
+    sandbox = install_sandbox.MacSandbox(caches=tmp_path / "cache")
+    env = dependencies.install_environment(worktree=worktree)
+    argv, env, cleanup = sandbox.prepare(
+        ["/bin/sh", "-c", f"/usr/bin/nc -l {address} {port} >/dev/null 2>&1 & sleep 4; kill $! 2>/dev/null; true"],
+        worktree, env)
+    process = subprocess.Popen(argv, cwd=worktree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        reached = False
+        for target in ("127.0.0.1",):
+            with socket.socket() as client:
+                client.settimeout(1)
+                try:
+                    client.connect((target, port))
+                    reached = True
+                except OSError:
+                    pass
+        assert not reached, f"a listener the install started on {address}:{port} accepted an outside connection"
+    finally:
+        process.wait(timeout=10)
+        cleanup()
+
+
+@needs_sandbox
+def test_an_install_cannot_read_host_network_state(tmp_path: Path) -> None:
+    """N3 (round 7): netstat (net.* sysctls) and system_profiler (IOKit) describe the host, not the install."""
+
+    outside = subprocess.run(["/usr/sbin/netstat", "-an"], capture_output=True, text=True).stdout
+    assert outside.count("\n") > 10, outside[:500]  # connections and sockets are listed outside
+    result = run_in_install_sandbox(tmp_path, "/usr/sbin/netstat -an 2>/dev/null; echo ===; "
+                                              "/usr/sbin/system_profiler SPHardwareDataType 2>/dev/null; "
+                                              "node -e 'console.log(\"cpus\", require(\"os\").cpus().length)' 2>&1")
+    print(result.stdout[-1500:], result.stderr[-500:])
+    netstat, profile = result.stdout.split("===", 1)
+    assert netstat.count("\n") <= 6, netstat[:500]  # only section headers inside
+    import re
+    assert not re.search(r"Serial Number[^:]*: (?!Unavailable)\S", profile), profile  # no hardware identity
+    if shutil.which("node"):
+        assert "cpus " in profile  # node's os module still works
