@@ -1115,8 +1115,10 @@ in Harbor's own install sandbox:
 2. **Before each builder turn**, Claude and Codex alike (`harbor.dependencies`),
    when the turn needs it. This happens only after the launch is authorized.
    Every dispatcher launch carries an authorization that re-checks scope and,
-   for a resume, that the run is still current. A runner given no
-   authorization skips the install (fail closed).
+   for a resume, that the run is still current. Harbor checks it before the
+   install, then again immediately before the spawn. An install can take
+   minutes, and a ticket stopped or a run superseded meanwhile does not
+   launch. A runner given no authorization skips the install (fail closed).
 
 **When it reinstalls.** Harbor compares the worktree's dependency inputs with
 the hashes in its ledger (`dependency_installs`, keyed by worktree path, never
@@ -1163,13 +1165,18 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
 - `(deny default)`, then process, signal and sysctl basics;
 - file reads only from an allowlist (`install_sandbox.SYSTEM_READ_PATHS`,
   `HOME_TOOLCHAINS`, `toolchain_paths`):
-  - the worktree, the private `TMPDIR` and Harbor's caches;
+  - the worktree, the private `TMPDIR`, the worktree's own cache and the
+    run's empty npm user config;
   - system and developer-tool paths: `/System`, `/usr`, `/bin`, `/sbin`,
     `/opt`, `/nix`, `/dev`, `/private/etc`, `/Library/Developer`,
     `/Library/Frameworks`, `/Applications/Xcode.app` and the like, plus the
     Xcode selection link and license plist that `xcrun` checks for node-gyp's
     `python3` and `clang`;
-  - every directory on Harbor's `PATH`, plus the prefix above each `bin`;
+  - every directory on Harbor's `PATH`. Outside `$HOME` the prefix above
+    each `bin` is allowed too (`lib/node_modules`). Under `$HOME` only the
+    exact directory is allowed (`~/.cargo/bin`, never `~/.cargo`;
+    `~/.local/bin`, never `~/.local`). A tool there that is a symlink into a
+    directory not listed here cannot run: put its real directory on `PATH`;
   - known version-manager roots under `$HOME`: `.nvm/versions`, `.volta`,
     `.asdf/installs`, mise, fnm, `.local/share/uv/python`, `Library/pnpm`,
     `.local/bin`, `.bun/bin`, `.pyenv/versions`, `.cargo/bin`,
@@ -1185,15 +1192,25 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   `.git-credentials`, `.netrc`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pypirc`,
   `.docker`, `.kube`, `.aws`, `.azure`, `.config/gcloud`, `.config/op`,
   `.config/hub`, `.claude*`, `.codex*`, `.harbor*`, `.anthropic`,
-  `Library/Keychains` and `Library/Cookies`, plus the operator's main
-  checkout, Harbor's package, Harbor's virtualenv and the ledger's directory;
-- file writes only to the worktree, Harbor's private package caches
-  (`~/.harbor/install-cache`, set through `npm_config_cache`,
+  `Library/Keychains`, `Library/Cookies`, `.cargo/credentials*`,
+  `.local/share/uv/credentials` and `.config/uv/credentials`, plus the
+  operator's main checkout, Harbor's package, Harbor's virtualenv and the
+  ledger's directory. Files named `credentials` (bare or `.toml`, `.json`,
+  `.yml`, `.yaml`, `.ini`, `.cfg` or `.xml`), `.netrc`, `.pypirc` and
+  `.git-credentials` are denied wherever they are, except inside the worktree
+  and its cache;
+- file writes only to the worktree, the worktree's own package cache
+  (`~/.harbor/install-cache/worktrees/<hash of the worktree path>/`, set through `npm_config_cache`,
   `npm_config_store_dir`, `npm_config_devdir`, `XDG_CACHE_HOME`,
   `UV_CACHE_DIR`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`,
   `PIP_CACHE_DIR` and `COREPACK_HOME`), a private `TMPDIR`, and `/dev/null`
-  and ttys. Playwright, Cypress, Electron and Puppeteer downloads go to
-  `~/.harbor/install-cache/tools/<worktree hash>/` (`PLAYWRIGHT_BROWSERS_PATH`,
+  and ttys. No two worktrees share a cache, `COREPACK_HOME` included: an
+  install writes its cache, and a cache another worktree's install read later
+  would let one ticket's builder plant code (an npm `script-shell`, a
+  corepack shim) in another's install. The empty npm user config
+  (`npm_config_userconfig`) is a new read-only file per run, next to the
+  profile and outside every writable path. Playwright, Cypress, Electron and
+  Puppeteer downloads go to the same per-worktree cache (`tools/`: `PLAYWRIGHT_BROWSERS_PATH`,
   `CYPRESS_CACHE_FOLDER`, `ELECTRON_CACHE`, `electron_config_cache`,
   `PUPPETEER_CACHE_DIR`). The operator's `~/Library/Caches` and `~/.cache` are
   never writable: a trojan Chromium, `Cypress.app` or node-gyp `common.gypi`
@@ -1204,20 +1221,24 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   network configuration, preferences, FSEvents and TLS trust. That leaves no
   keychain (`securityd`), no LaunchServices (`open`), no launchd job submission
   and no Apple Events (`osascript`);
-- outbound TCP to any host and port, and unix-domain sockets only for DNS
-  (`/private/var/run/mDNSResponder`). There is no SSH agent, Docker socket or
-  other local service. `sandbox-exec` network rules accept only `*` or
+- outbound TCP to any host and port except loopback (`localhost`, so no local
+  database, debugging port or Docker TCP socket), and unix-domain sockets only
+  for DNS (`/private/var/run/mDNSResponder`). There is no SSH agent, Docker
+  socket or other local service. A registry on `localhost` (Verdaccio, for
+  example) is therefore unreachable. `sandbox-exec` network rules accept only `*` or
   `localhost` as a host, so egress cannot be limited to the registry hosts.
   **Remaining exposure:** an install can send anything it can read to any
-  host: the worktree, the readable system and toolchain paths, Harbor's shared
-  caches, and the environment variables that pass the allowlist below
-  (registry tokens, `npm_config_*` auth, proxy URLs with embedded
-  credentials).
+  host: the worktree, the readable system and toolchain paths, the
+  worktree's own cache, and the environment variables that pass the allowlist
+  below (registry tokens, `npm_config_*` auth, proxy URLs and package index
+  URLs with embedded credentials).
 
 The caches are Harbor's own, never your `~/.npm` or pnpm store, because an
 install may write its cache. A cache that your own tools read later, outside
-any sandbox, would be a way out. Harbor's caches are used only by Harbor's
-sandboxed installs.
+any sandbox, would be a way out. Each worktree's cache is used only by that
+worktree's sandboxed installs. The cost is disk space and download time: each
+worktree fills its own cache, and Harbor does not yet remove a worktree's cache
+when it removes the worktree.
 
 Around the sandbox, Harbor passes an allowlisted environment (see
 **Environment** below), which drops its own credentials, every `GIT_*`
@@ -1232,7 +1253,9 @@ the worktree. It pins pnpm's version with
 field and a builder-set registry cannot make pnpm download and run another
 version. It runs the install in its own process group, with output going to a
 file rather than a pipe, under a hard deadline. On timeout, or on operator exit,
-the whole group is killed, and a descendant that escaped the group cannot hold
+the whole group is killed. A descendant that left the group (`setsid`, a double
+fork) is not killed and can keep running after the install returns, still
+inside the install sandbox. Because output goes to a file, it cannot hold
 Harbor past the deadline.
 
 Proven live with real npm 10 and pnpm 10
@@ -1351,8 +1374,10 @@ are Harbor's own credentials (`GITHUB_TOKEN`, `GH_TOKEN`, `LINEAR_API_KEY`, the
 model keys, and the variable `HARBOR_GITHUB_TOKEN_ENV` or `github_token_env`
 names), even where a name would otherwise pass. What does pass is visible to
 install scripts and can be sent out over the open network: registry tokens,
-`npm_config_*` auth, and proxy URLs with credentials. Keep only registry-scoped
-tokens there.
+`npm_config_*` auth, proxy URLs with credentials, and package index URLs
+such as `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL` or `UV_INDEX_URL` written as
+`https://user:secret@host/`. Harbor passes those unchanged, because a private
+index needs them. Keep only registry-scoped tokens there.
 
 **`harbor doctor`.** It prints one `Dependency installs:` line: the command
 and when it runs, whether the pre-turn reinstall is on, and the install sandbox

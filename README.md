@@ -583,21 +583,26 @@ cannot prove that this code was reviewed, so Harbor does not try. On macOS it
 runs every install it starts, at worktree creation and before a turn, under its
 own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
 
-- **Writes** go only to the worktree and to Harbor's private package caches
-  (`~/.harbor/install-cache`: npm cache, pnpm store, uv, Yarn, bun, node-gyp,
-  corepack), and to a private `TMPDIR`. Playwright, Cypress, Electron and
-  Puppeteer downloads are pointed at a directory private to the worktree inside
-  that cache (`PLAYWRIGHT_BROWSERS_PATH`, `CYPRESS_CACHE_FOLDER`,
+- **Writes** go only to the worktree, to a package cache private to that
+  worktree (`~/.harbor/install-cache/worktrees/<hash>/`: npm cache, pnpm store,
+  uv, Yarn, bun, node-gyp, corepack), and to a private `TMPDIR`. No two
+  worktrees share a cache, so one ticket's install cannot plant code that
+  another ticket's install runs. The empty npm user config Harbor gives npm is
+  new for every run, read-only and outside every writable path. Playwright,
+  Cypress, Electron and Puppeteer downloads also go to that private cache
+  (`PLAYWRIGHT_BROWSERS_PATH`, `CYPRESS_CACHE_FOLDER`,
   `ELECTRON_CACHE`, `electron_config_cache`, `PUPPETEER_CACHE_DIR`). Your own
   `~/Library/Caches` and `~/.cache` are never writable, so an install cannot
   plant a browser or a node-gyp header that your tools run later. The
   worktree's `.git` link and the repository's git directory can be neither
   read nor written, so an install cannot plant git hooks.
-- **Reads** are an allowlist: the worktree, Harbor's private caches, system
-  and developer-tool paths (`/System`, `/usr`, `/bin`, `/sbin`, `/opt`,
+- **Reads** are an allowlist: the worktree, its private cache, system and
+  developer-tool paths (`/System`, `/usr`, `/bin`, `/sbin`, `/opt`,
   `/private/etc`, `/Library/Developer`, Xcode and similar), and Node, Python and
-  package-manager installs. Those are the directories on Harbor's `PATH` (with
-  the prefix above each `bin`) and known version-manager roots under `$HOME`
+  package-manager installs. Those are the directories on Harbor's `PATH` (outside
+  `$HOME`, with the prefix above each `bin`; under `$HOME`, only that exact
+  directory, so `~/.cargo/bin` does not open `~/.cargo`) and known
+  version-manager roots under `$HOME`
   (`.nvm/versions`, `.volta`, `.asdf/installs`, mise, fnm, uv's Pythons,
   `Library/pnpm`, `.local/bin`, `.bun/bin`, `.pyenv/versions`, `.cargo/bin` and
   similar). Everything else under `$HOME` is unreadable, including other
@@ -606,17 +611,21 @@ own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
   sizes can be probed, but not contents. Credential locations (`~/.ssh`,
   `~/.config/gh`, `~/.harbor`, `~/.npmrc` and others), the operator's main
   checkout and Harbor's own code, virtualenv and ledger stay denied even if a
-  `PATH` entry contains them.
+  `PATH` entry contains them. So do files named `credentials`,
+  `credentials.toml` (and `.json`, `.yml`, `.ini`, ...), `.netrc`, `.pypirc` and
+  `.git-credentials`, wherever they sit outside the worktree. That includes
+  `~/.cargo/credentials.toml` and `~/.local/share/uv/credentials/`.
 - **Services**: the profile starts from `(deny default)`, and only logging,
   user lookup, DNS, network configuration and TLS trust services can be
   reached. So the install cannot use the keychain, `open` (LaunchServices),
   Apple Events (`osascript`), `launchctl submit`, the SSH agent or any other
   unix socket.
-- **Network**: outbound TCP to any host and port. `sandbox-exec` cannot filter
-  by host name, so Harbor cannot limit egress to your registries. Anything the
-  install can read can be sent anywhere. That covers the worktree, the
-  toolchain and system paths above, Harbor's shared package caches, and the
-  environment variables below. Do not put secrets in any of those, such as in a
+- **Network**: outbound TCP to any host and port, except this machine's own
+  loopback services (`localhost`), which are blocked. `sandbox-exec` cannot
+  filter by host name, so Harbor cannot limit egress to your registries.
+  Anything the install can read can be sent anywhere. That covers the
+  worktree, the toolchain and system paths above, the worktree's cache, and
+  the environment variables below. Do not put secrets in any of those, such as in a
   `PATH` directory or in `/opt`.
 
 The environment is an allowlist too. Only `PATH`, `HOME`, user and locale
