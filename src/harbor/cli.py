@@ -1190,14 +1190,18 @@ def _decisions_audit(project: str | None, *, since: str | None, risk: str | None
         print(f"Harbor: {exc}", file=sys.stderr)
         return 2
     path = _db_path()
-    if not path.is_file():
-        rows: list = []
-    else:
-        db = HarborDB(path)
+    rows: list = []
+    if path.is_file():
+        # Read-only: auditing never migrates or writes the ledger.
+        import sqlite3
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
-            rows = decision_risk.records(db, project=project, since=cutoff, risk=risk)
+            rows = decision_risk.records(connection, project=project, since=cutoff, risk=risk)
+        except sqlite3.Error as exc:
+            print(f"Harbor: cannot read the ledger {path}: {exc}", file=sys.stderr)
+            return 2
         finally:
-            db.close()
+            connection.close()
     if as_json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
     else:

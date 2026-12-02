@@ -203,6 +203,11 @@ def classify_text(
         add("medium", "not_plain_prose", f"uncertain: the option {prose[3:] if prose.startswith('it ') else prose}")
     if len(option_text.split()) > LONG_OPTION_WORDS:
         add("medium", "long_option", f"uncertain: the option is longer than {LONG_OPTION_WORDS} words")
+    match = aa.AMBIGUOUS_GATE_WORD_RE.search(own)
+    if match:
+        add("medium", "ambiguous_gate_word",
+            f"the option uses a word that can be about a gate or access (keyword {match.group(0)!r}) "
+            "outside a gate context")
     match = _INTERFACE_RE.search(own)
     if match:
         add("medium", "interface_data_or_dependency",
@@ -387,15 +392,26 @@ def parse_since(value: str | None, *, now: datetime | None = None) -> str | None
 def records(
     db: Any, *, project: str | None = None, since: str | None = None, risk: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Audit rows, oldest first, with the delivery state of auto-accepted ones."""
+    """Audit rows, oldest first, with the delivery state of auto-accepted ones.
+
+    Read-only: it never creates a table, so it can run on a read-only
+    connection; a ledger without ``decision_audit`` has no records.
+    """
 
     connection = _connection(db)
     if connection is None:
         return []
-    initialize(connection)
-    from harbor.auto_accept import initialize as initialize_receipts
-
-    initialize_receipts(connection)
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "decision_audit" not in tables:
+        return []
+    if "auto_accepts" in tables:
+        delivered_sql = (
+            "(SELECT r.delivered FROM auto_accepts r WHERE r.escalation_id = a.escalation_id AND r.source = a.source "
+            " ORDER BY r.id DESC LIMIT 1), "
+            "(SELECT COUNT(*) FROM auto_accepts r WHERE r.escalation_id = a.escalation_id AND r.source = a.source) "
+        )
+    else:
+        delivered_sql = "NULL, 0 "
     where, args = [], []
     if project:
         where.append("a.project = ?")
@@ -411,10 +427,7 @@ def records(
     sql = (
         "SELECT a.id, a.project, a.ticket, a.escalation_id, a.run_id, a.source, a.kind, a.question, a.options_json, "
         "a.chosen_index, a.chosen_option, a.risk, a.rules_json, a.reasons_json, a.decision, a.decision_reason, a.at, "
-        "(SELECT r.delivered FROM auto_accepts r WHERE r.escalation_id = a.escalation_id AND r.source = a.source "
-        " ORDER BY r.id DESC LIMIT 1), "
-        "(SELECT COUNT(*) FROM auto_accepts r WHERE r.escalation_id = a.escalation_id AND r.source = a.source) "
-        "FROM decision_audit a" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY a.at, a.id"
+        + delivered_sql + "FROM decision_audit a" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY a.at, a.id"
     )
     out = []
     for row in connection.execute(sql, args).fetchall():

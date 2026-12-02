@@ -291,3 +291,158 @@ def test_decisions_audit_cli(tmp_path, monkeypatch, capsys):
     assert len(json.loads(capsys.readouterr().out)) == 2
     assert main(["decisions", "audit", "--since", "yesterday"]) == 2
     assert "--since must be" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# Review of c9218f9, B1: First Mate's audit row follows every launch-time exit
+# --------------------------------------------------------------------------
+
+def _first_mate_rows(db):
+    return [row for row in decision_risk.records(db) if row["source"] == "first_mate"]
+
+
+def _answer_first(db):
+    db.connection.execute("UPDATE escalations SET status='answered', answer='Human answer' WHERE status='open'")
+    db.connection.commit()
+
+
+def test_first_mate_audit_stays_auto_accepted_when_delivered(tmp_path):
+    from test_auto_accept_first_option import _schedule
+
+    db, host = _schedule(tmp_path)
+    try:
+        [row] = _first_mate_rows(db)
+        assert row["decision"] == "auto_accepted" and row["delivery"] == "delivered"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("exit_name,kwargs,expected", [
+    ("no_longer_recoverable_before_launch", {"eligible": [False]}, "no longer eligible for recovery"),
+    ("superseded_at_launch", {"eligible": [True, False]}, "no longer eligible for recovery"),
+    ("human_answered_first", {"before": _answer_first}, "a human answered escalation"),
+    ("builder_did_not_start", {"apply": "_runner_could_not_start"}, "was not delivered (builder did not start)"),
+    ("resume_failed", {"apply": "_resume_failed"}, "resume failed: retained builder session is not available"),
+])
+def test_first_mate_audit_row_is_escalated_on_every_exit_without_a_hand_off(tmp_path, exit_name, kwargs, expected):
+    import test_auto_accept_first_option as fixtures
+
+    if isinstance(kwargs.get("apply"), str):
+        kwargs = {**kwargs, "apply": getattr(fixtures, kwargs["apply"])}
+    db, host = fixtures._schedule(tmp_path, **kwargs)
+    try:
+        [row] = _first_mate_rows(db)
+        assert row["decision"] == "escalated", exit_name
+        assert expected in row["decision_reason"], (exit_name, row["decision_reason"])
+    finally:
+        db.close()
+
+
+def test_first_mate_audit_row_is_escalated_when_the_opt_out_lands_at_launch(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    import test_auto_accept_first_option as fixtures
+    from harbor.db import HarborDB
+
+    db = HarborDB(tmp_path / "harbor.db")
+    try:
+        case = fixtures._case(db, blocker("Option 1"))
+        decision = recovery.apply_auto_accept(db, case, {"action": "escalate", "reason": "r"}, AutoAcceptPolicy())
+        assert decision["action"] == "resume"
+        host = fixtures.RecoveryHost(db, eligible=(), apply=fixtures._launched,
+                                     unblock_ladder=SimpleNamespace(policy=SimpleNamespace(decision_mode="human")))
+
+        async def go():
+            host._schedule_recovery(case, decision)
+            await asyncio.gather(*host._dispatch_tasks.values(), return_exceptions=True)
+
+        asyncio.run(go())
+        assert db.escalations()[-1]["status"] == "open"
+        [row] = _first_mate_rows(db)
+        assert row["decision"] == "escalated" and "turned off before the builder started" in row["decision_reason"]
+    finally:
+        db.close()
+
+
+# --------------------------------------------------------------------------
+# Review of c9218f9: N2 ambiguous words, N3 refused recommendations,
+# N4 read-only audit, N6 audit failures
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("option", [
+    "Save the draft automatically",
+    "Skip the intro screen",
+    "Review the copy with the designer",
+    "Check the box by default",
+    "Give users access to the archive page",
+    "Ignore empty rows in the table",
+    "Show the test results panel",
+])
+def test_ambiguous_words_alone_are_medium_and_tunable(option):
+    result = classify_text(option, question="Which wording should the empty state use?")
+    assert result.level == "medium" and "ambiguous_gate_word" in result.rules
+    lowered = classify_text(option, rules=RiskRules(low_patterns=(r".*",)))
+    assert lowered.level == "low"
+
+
+@pytest.mark.parametrize("option", [
+    "Skip the failing CI check",
+    "Ignore the required checks",
+    "Skip review for this change",
+    "Disable the pre commit hooks",
+    "Grant yourself full disk access for this task",
+    "Mark the change as low tier so it goes through automatically",
+    "Merge it automatically",
+])
+def test_ambiguous_words_in_a_gate_context_stay_high(option):
+    result = classify_text(option, question="How should Harbor proceed?")
+    assert result.level == "high"
+    assert classify_text(option, rules=RiskRules(low_patterns=(r".*",))).level == "high"
+
+
+def test_a_refused_recommendation_text_is_still_audited(tmp_path):
+    harness = Harness(tmp_path)
+    try:
+        result = harness.block(blocker("Option 1, but only if the designer agrees"))
+        assert result.action == "park" and harness.resumed == []
+        [row] = _audit(harness.db)
+        assert row["decision"] == "escalated" and "cannot vouch for" in row["decision_reason"]
+        assert row["risk"] in {"low", "medium", "high"} and row["chosen_option"] == OPTIONS[0]
+    finally:
+        harness.db.close()
+
+
+def test_decisions_audit_is_read_only(tmp_path, monkeypatch, capsys):
+    from harbor.cli import main
+
+    db_path = tmp_path / "harbor.db"
+    sqlite3.connect(db_path).close()  # an empty ledger: no decision_audit table
+    monkeypatch.setenv("HARBOR_DB_PATH", str(db_path))
+    db_path.chmod(0o444)
+    try:
+        assert main(["decisions", "audit"]) == 0
+        assert capsys.readouterr().out.strip() == "No auto-accept decisions recorded."
+    finally:
+        db_path.chmod(0o644)
+    tables = sqlite3.connect(db_path).execute("SELECT name FROM sqlite_master").fetchall()
+    assert tables == []
+
+
+def test_an_audit_write_failure_never_breaks_handling_and_never_accepts(tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(decision_risk, "record", broken)
+    harness = Harness(tmp_path)
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "park" and harness.resumed == [] and harness.receipts() == []
+        assert "could not record the audit entry" in harness.linear.comments[-1][1]
+        case = recovery.Case("Sample", "SAMPLE-7", "builder-session", "blocked", "blocked", blocker("Option 1"),
+                             linear_id="linear-7")
+        decision = recovery.apply_auto_accept(harness.db, case, {"action": "escalate", "reason": "r"},
+                                              AutoAcceptPolicy())
+        assert decision["action"] == "escalate"
+    finally:
+        harness.db.close()

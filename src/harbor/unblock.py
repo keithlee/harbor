@@ -471,6 +471,14 @@ def _nul_paths(output: str) -> list[str]:
     return [item for item in output.split("\0") if item]
 
 
+def _audit_escalated(db: Any, audit_id: int | None, reason: str) -> None:
+    """Correct an audit row to ``escalated``; a ledger error never breaks blocker handling."""
+    try:
+        decision_risk.update(db, audit_id, decision="escalated", reason=reason)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _has_blocker_hooks(workflow: Any) -> bool:
     hooks = (getattr(workflow, "config", None) or {}).get("hooks", {}) if workflow else {}
     return any(hook.get("event") == "blocker" and hook.get("mode") != "off" for hook in hooks.values())
@@ -1623,12 +1631,27 @@ class UnblockLadder:
         )
         audit_id = None
         if assessment.risk is not None:
-            audit_id = decision_risk.record(
-                self.db, project=getattr(self, "workflow_project", None), ticket=ticket_id,
-                escalation_id=escalation_id, run_id=run_id, source="ladder", blocker=blocker_value,
-                options=list(assessment.options), classification=assessment.risk,
-                decision="auto_accepted" if assessment.accepted else "escalated", reason=assessment.reason,
-            )
+            # The audit write can never break blocker handling; if it fails,
+            # Harbor does not auto-accept, so no accept goes unaudited.
+            try:
+                audit_id = decision_risk.record(
+                    self.db, project=getattr(self, "workflow_project", None), ticket=ticket_id,
+                    escalation_id=escalation_id, run_id=run_id, source="ladder", blocker=blocker_value,
+                    options=list(assessment.options), classification=assessment.risk,
+                    decision="auto_accepted" if assessment.accepted else "escalated", reason=assessment.reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                audit_id = None
+                if assessment.accepted:
+                    assessment = dataclasses.replace(
+                        assessment, status="refused",
+                        reason=f"Harbor could not record the audit entry for this decision ({exc})",
+                    )
+            else:
+                if assessment.accepted and audit_id is None:
+                    assessment = dataclasses.replace(
+                        assessment, status="refused", reason="Harbor could not record the audit entry for this decision",
+                    )
         if assessment.accepted:
             try:
                 accepted = await self._auto_accept_first_option(
@@ -1639,14 +1662,14 @@ class UnblockLadder:
                 # A human answered while the validators ran: their answer
                 # wins, and Harbor neither comments, notifies nor resumes.
                 why = f"a human answered {label} before Harbor could auto-accept option 1"
-                decision_risk.update(self.db, audit_id, decision="escalated", reason=why)
+                _audit_escalated(self.db, audit_id, why)
                 return UnblockResult(
                     ticket_id, run_id, kind, question, 2, "park", False, searched=searched,
                     remediation=remediation, reason=why, escalation=escalation,
                 )
             if isinstance(accepted, UnblockResult):
                 return accepted
-            decision_risk.update(self.db, audit_id, decision="escalated", reason=accepted)
+            _audit_escalated(self.db, audit_id, accepted)
             assessment = dataclasses.replace(assessment, status="refused", reason=accepted)
         body = (
             f"[harbor] Blocked {ticket_id} after deterministic remediation and rung-1 triage ({label}).\n"

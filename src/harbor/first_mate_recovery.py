@@ -557,12 +557,16 @@ def apply_auto_accept(db: Any, case: Case, decision: Mapping[str, Any], policy: 
                                     # trusted facts ``doubt`` is set and refuses below, with its reason.
                                     validators=trusted["validators"] if trusted else "passed",
                                     validator_note=trusted.get("note", "") if trusted else "")
+    import dataclasses
+    if assessment.accepted and doubt:
+        assessment = dataclasses.replace(assessment, status="refused", reason=doubt)
+    audit_id, audited = _audit(db, case, escalation_id, assessment)
+    if assessment.accepted and not audited:
+        # No unaudited accept: a failed audit write keeps it with a human.
+        assessment = dataclasses.replace(assessment, status="refused",
+                                         reason="Harbor could not record the audit entry for this decision")
     if assessment.status == "not_applicable":
         return decision
-    if assessment.accepted and doubt:
-        import dataclasses
-        assessment = dataclasses.replace(assessment, status="refused", reason=doubt)
-    _audit(db, case, escalation_id, assessment)
     if not assessment.accepted:
         decision["reason"] = f"{decision.get('reason') or 'escalated'}; auto-accept of option 1 not applied: {assessment.reason}"
         return decision
@@ -578,21 +582,40 @@ def apply_auto_accept(db: Any, case: Case, decision: Mapping[str, Any], policy: 
                   f"(First Mate proposed escalate: {decision.get('reason') or 'no reason given'})",
         "auto_accept": {"escalation_id": escalation_id, "option": assessment.option, "method": assessment.method,
                         "question": question, "recommendation": recommendation, "kind": case.kind,
-                        "count": assessment.count, "max_auto_accepts": policy.max_auto_accepts},
+                        "count": assessment.count, "max_auto_accepts": policy.max_auto_accepts,
+                        "audit_id": audit_id},
     }
 
 
-def _audit(db: Any, case: Case, escalation_id: Any, assessment: Any) -> None:
-    """Record First Mate's risk classification and decision for later audit."""
+def _audit(db: Any, case: Case, escalation_id: Any, assessment: Any) -> tuple[int | None, bool]:
+    """Record First Mate's risk classification and decision for later audit.
+
+    Returns ``(row id, recorded)``.  A ledger error never escapes: the caller
+    refuses the auto-accept instead, so nothing is accepted unaudited.
+    """
     from harbor import decision_risk
     if assessment.risk is None:
-        return
-    decision_risk.record(
-        db, project=case.project, ticket=case.ticket, escalation_id=escalation_id, run_id=case.run_id,
-        source="first_mate", blocker=case.blocker, options=list(assessment.options),
-        classification=assessment.risk, decision="auto_accepted" if assessment.accepted else "escalated",
-        reason=assessment.reason,
-    )
+        return None, True
+    try:
+        audit_id = decision_risk.record(
+            db, project=case.project, ticket=case.ticket, escalation_id=escalation_id, run_id=case.run_id,
+            source="first_mate", blocker=case.blocker, options=list(assessment.options),
+            classification=assessment.risk, decision="auto_accepted" if assessment.accepted else "escalated",
+            reason=assessment.reason,
+        )
+    except Exception:  # noqa: BLE001 - the audit must never break recovery
+        return None, False
+    return audit_id, audit_id is not None
+
+
+def audit_escalated(db: Any, decision: Mapping[str, Any], reason: str) -> None:
+    """Correct First Mate's ``auto_accepted`` audit row when nothing reached the builder."""
+    from harbor import decision_risk
+    audit_id = (decision.get("auto_accept") or {}).get("audit_id")
+    try:
+        decision_risk.update(db, audit_id, decision="escalated", reason=reason)
+    except Exception:  # noqa: BLE001 - the audit must never break recovery
+        pass
 
 
 def record_auto_accept(db: Any, case: Case, decision: Mapping[str, Any]) -> None:

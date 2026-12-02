@@ -285,7 +285,7 @@ reasons in the Linear comment. The rules are deterministic word and flag
 checks; they explain themselves but match words, not meaning.
 
 - **High:** the blocker touches or names a protected path; the text is about
-  merging, approving (`lgtm`, sign-off, tier), lowering a gate, or widening the
+  merging, approving (`lgtm`, sign-off, risk tier), lowering a gate, or widening the
   builder's access (sandbox, permissions, network or disk access,
   administrator, yolo); it involves secrets, credentials, money or deleting
   data; it is destructive or irreversible (erase, permanent, rewrite history);
@@ -294,8 +294,12 @@ checks; they explain themselves but match words, not meaning.
 - **Medium (uncertain or consequential):** Harbor could not observe the
   worktree's changed paths; option 1 is not plain prose; it is longer than 25
   words; it changes a data model, public interface, dependency or
-  configuration; or it matches `medium_keywords`. Only the option and
-  recommendation are read for these.
+  configuration; it uses a word that is about a gate only in some sentences
+  (skip, ignore, access, automatically, tier, check, review, test, verify)
+  outside a gate or permission context; or it matches `medium_keywords`. Only
+  the option and recommendation are read for these. In a gate or permission
+  context ("skip the checks", "ignore the required checks", "review gate",
+  "full disk access", "goes through automatically") the same words are high.
 - **Low:** nothing above matched. A `low_patterns` regex that matches option 1
   lowers `medium` to `low`. It never lowers `high`, and never the
   unobserved-paths rule.
@@ -319,8 +323,19 @@ harbor decisions audit [PROJECT] [--since 7d|12h|30m|ISO-DATE] [--risk low|mediu
 
 The listing shows whether each auto-accepted answer reached the builder
 (`delivered`, `not delivered`, `in flight`, or `not recorded`). Use it to tune
-`[decisions.risk]`. Nothing is recorded when auto-accept is off or the
-recommendation is not option 1.
+`[decisions.risk]`. The command only reads the ledger (it opens it
+read-only), and a ledger without the audit table lists no records.
+
+A row is written whenever the builder sets `recommended_option_index = 0`
+for an eligible decision kind with auto-accept on, including when its
+recommendation text is refused (the row is `escalated` with that reason).
+Nothing is recorded when auto-accept is off, the kind is not a decision, or
+the index is not 0. First Mate's `auto_accepted` rows are corrected to
+`escalated`, with the reason, when nothing reached the builder: the opt-out
+was turned on, a human answered first, the ticket was no longer recoverable,
+the resume failed, or the builder did not start. If the audit row itself
+cannot be written, Harbor does not auto-accept; blocker handling carries on
+and the question goes to a human.
 
 #### Structural checks (exact)
 

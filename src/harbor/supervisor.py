@@ -4880,6 +4880,9 @@ class Supervisor:
             if self._first_mate_can_recover(case):
                 # Recovery runs as a tracked task so polling can continue.
                 self._schedule_recovery(case, decision)
+            elif isinstance(decision.get("auto_accept"), Mapping):
+                recovery.audit_escalated(self.db, decision, "the ticket was no longer eligible for recovery "
+                                         "(held, shelved, closed or superseded) before the builder started")
 
     def _auto_accept_withdrawn(self) -> str:
         """Why auto-accept is off now (policy re-read at launch), or ``""``."""
@@ -4925,6 +4928,8 @@ class Supervisor:
                     handed_over = True
 
             observer = SpawnObserver(on_start=on_start)
+            # Why option 1 did not reach the builder, for First Mate's audit row.
+            audit_reason: list[str] = [""]
 
             def before_launch() -> None:
                 nonlocal attempted, answered
@@ -4948,6 +4953,8 @@ class Supervisor:
                     try:
                         recovery.record_auto_accept(self.db, case, decision)
                     except EscalationNotOpen:
+                        audit_reason[0] = (f"a human answered escalation #{auto.get('escalation_id')} before the "
+                                           "builder started")
                         raise _RecoverySuperseded from None
                     answered = True
                 if not attempted:
@@ -4974,12 +4981,15 @@ class Supervisor:
             except AutoAcceptWithdrawn as exc:
                 # Nothing was recorded and no builder started; the escalation
                 # is still open for a human.
+                audit_reason[0] = str(exc)
                 await self._notify_operator(
                     f"recovery-withdrawn:{case.run_id}:{len(case.history)}",
                     f"First Mate auto-accept of option 1 for escalation #{auto.get('escalation_id')} on "
                     f"{case.ticket} was not delivered: {exc}; the escalation stays open.")
                 return
             except _RecoverySuperseded:
+                audit_reason[0] = audit_reason[0] or (
+                    "the ticket was no longer eligible for recovery (held, shelved, closed or superseded)")
                 if attempted:
                     # The committed attempt failed and its model fallback was
                     # refused; nothing else reports that outcome.
@@ -4989,6 +4999,7 @@ class Supervisor:
                         "started: the ticket is no longer eligible for recovery (held, shelved, closed or superseded).")
                 return
             except Exception as exc:
+                audit_reason[0] = f"{decision['action']} failed: {exc}"
                 if not attempted and not self._first_mate_can_recover(case):
                     return
                 if connection is not None:
@@ -5001,6 +5012,12 @@ class Supervisor:
                 if token is not None:
                     SPAWN_OBSERVER.reset(token)
                 self._recovery_tickets.discard(case.ticket)
+                if auto is not None and not handed_over:
+                    # Option 1 never reached a builder: the audit row says so,
+                    # with the real reason, on every exit.
+                    recovery.audit_escalated(self.db, decision, audit_reason[0] or (
+                        recovery.undelivered_reason(decision) if answered else
+                        "the ticket was no longer eligible for recovery before the builder started"))
                 if handed_over:
                     # A builder process started with option 1: announce it on
                     # every exit, including a failure or cancellation later in

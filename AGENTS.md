@@ -49,16 +49,20 @@ questions in the PR:
 
   **Exception (owner decision): auto-accepting a low-risk first option.**
   When a blocked builder recommends its first option, Harbor and First Mate
-  auto-accept it by default, but only when Harbor's deterministic risk
-  classifier rates that option low. Medium- and high-risk options (merging,
-  approval, gates, permission or sandbox widening, protected paths, secrets,
-  money, destructive, irreversible or deploy actions, and anything uncertain)
-  go to a human as before. Every classification, accepted or escalated, is
-  recorded in the ledger for audit (`harbor decisions audit`), and the rules
-  are tunable under `[decisions.risk]`. `auto_accept_first_option = false` or
+  auto-accept it by default, but only when Harbor's risk classifier rates
+  that option low. The classifier is best-effort word matching, not an
+  understanding of meaning: it sends options that mention merging, approval,
+  gates, permission or sandbox widening, protected paths, secrets, money,
+  destructive, irreversible or deploy actions to a human, and anything
+  uncertain too, but a synonym it does not know can still rate low. It is not
+  the safety boundary. The merge gate (`merge_mode`, `auto_merge_risks`,
+  `pre_merge` readiness) and a verified owner `lgtm` remain the real backstop:
+  an auto-accepted answer never authorizes a merge, waives a gate or grants a
+  permission. Every classification, accepted or escalated, is recorded in the
+  ledger for audit (`harbor decisions audit`), and the rules are tunable
+  under `[decisions.risk]`. `auto_accept_first_option = false` or
   `decisions.mode = "human"` opts out. This exception covers only this
-  setting; an auto-accepted answer never authorizes a merge or grants a
-  permission.
+  setting.
 - **Which environments does it cover?** State which of these the change was
   run on, and which it was not:
   - macOS and Linux

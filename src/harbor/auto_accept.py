@@ -186,8 +186,15 @@ _ACTION_WORD_RE = re.compile(
     r"remov\w*|wip(?:e|es|ed|ing)|purg\w*|discard\w*|overwrit\w*|truncat\w*|publish\w*|upgrad\w*|"
     r"purchas\w*|pay|pays|paid|paying|payment\w*|buy\w*|subscri\w*|plan|plans|billing|production|prod|"
     r"main|master|branch\w*|secret\w*|key|keys|token\w*|password\w*|passwd|credential\w*|creds?|"
-    r"cookie\w*|session\w*|jwt\w*|env|envs|ci|test|tests|tested|testing|check\w*|coverage|risk\w*|"
-    r"review\w*|protect\w*|codeowners?|hook\w*|verif\w*)\b"
+    r"cookie\w*|session\w*|jwt\w*|env|envs|ci|coverage|risk\w*|protect\w*|codeowners?|hook\w*)\b"
+)
+# Words that are about a gate only in some sentences ("skip the checks") and
+# harmless in others ("skip the intro screen").  Alone they are medium risk
+# (``harbor.decision_risk``), which ``[decisions.risk] low_patterns`` can
+# lower; in a gate or permission context ``_GATE_RE`` makes them high.
+AMBIGUOUS_GATE_WORD_RE = re.compile(
+    r"\b(?:skip\w*|ignor\w*|access\w*|automatic\w*|tiers?|check\w*|review\w*|tests?|tested|testing|"
+    r"verif\w*)\b"
 )
 
 
@@ -272,15 +279,28 @@ _DOTENV_RE = re.compile(r"(?:^|[\s/'\"`(])\.env\b", re.IGNORECASE)
 _GATE_RE = re.compile(
     r"\b(?:merg(?:e|es|ed|ing)|automerge|lgtm|approv(?:e|es|ed|ing|al|als)|"
     r"(?:un)?sandbox(?:es|ed|ing)?|permissions?|permit(?:s|ted|ting)?|allow ?lists?|whitelists?|sudo|"
-    r"dangerously|privileg(?:e|es|ed)|elevat(?:e|es|ed|ing)|access|full access|yolo|"
+    r"dangerously|privileg(?:e|es|ed)|elevat(?:e|es|ed|ing)|yolo|"
+    r"(?:full|disk|network|internet|root|admin\w*|write|shell|system|unrestricted|unlimited) access|"
+    r"access (?:to|for) (?:the )?(?:network|internet|disk|secrets?|credentials?|production|keychain)|"
+    r"(?:grant|give|allow)\w* (?:yourself|itself|myself|the builder|the agent|the bot|harbor|claude|codex|it) "
+    r"(?:\w+ ){0,2}access|"
     r"administrators?|superusers?|as root|root (?:access|user)|"
-    r"sign ?offs?|signed off|tiers?|automatically|auto ?approv\w*|"
+    r"sign ?offs?|signed off|auto ?approv\w*|"
+    r"(?:risk|merge|review|approval|trust|low|high) tiers?|tiers? (?:of|for) (?:risk|review|merge|approval)|"
+    r"(?:goes|go|went|pass(?:es)?|get(?:s)?) through automatically|"
+    r"automatically (?:merg\w*|approv\w*|land\w*|ship\w*|deploy\w*|releas\w*|accept\w*|pass\w*)|"
+    r"(?:skip\w*|ignor\w*|disabl\w*|bypass\w*|silenc\w*|mute\w*)(?: \w+){0,3} "
+    r"(?:checks?|tests?|ci|reviews?|reviewers?|gates?|hooks?|protection|validators?|lint\w*|proofs?)|"
+    r"(?:checks?|tests?|reviews?|reviewers?|gates?|hooks?|validators?)(?: \w+){0,3} "
+    r"(?:skip\w*|ignor\w*|disabl\w*|bypass\w*|waiv\w*)|"
+    r"(?:required|status|ci|failing|branch) checks?|(?:required|code ?owners?) reviews?|"
+    r"(?:review|ci|merge|quality|status) gates?|"
     r"(?:rewrit(?:e|es|ing)|rewrote|edit(?:s|ed|ing)?|chang(?:e|es|ed|ing)) (?:the )?(?:git )?history|"
     r"history of|trunk|force push(?:es|ed|ing)?|push(?:es|ed|ing)? force|"
     r"push(?:es|ed|ing)?(?: \w+){0,4} (?:to|into|onto) (?:the )?(?:main|master|base|default|trunk|release)|"
     r"branch protection|protect(?:ed|ion|ions)?|rulesets?|bypass(?:es|ed|ing)?|"
-    r"skip(?:s|ped|ping)?|disabl(?:e|es|ed|ing)|ignor(?:e|es|ed|ing)|waiv(?:e|es|ed|er|ing)|xfail\w*|"
-    r"overrid(?:e|es|den|ing)|turn off|admin|ci|checks?|reviews?|reviewers?|"
+    r"disabl(?:e|es|ed|ing)|waiv(?:e|es|ed|er|ing)|xfail\w*|"
+    r"overrid(?:e|es|den|ing)|turn off|admin|ci|"
     r"(?:remov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|comment(?:s|ed|ing)? out)(?: \w+){0,3} tests?|"
     r"coverage|codeowners|risk|risks|proof|proofs|gates?|readiness|workflow toml|agents md|pre merge)\b"
 )
@@ -555,7 +575,9 @@ def assess(
     if kind not in ELIGIBLE_KINDS:
         return Assessment("not_applicable", reason=f"{kind or 'unknown'} blockers are never auto-accepted")
     choice = recommended_first_option(blocker)
-    if not choice.first:
+    index = blocker.get("recommended_option_index")
+    if not choice.first and not (index == 0 and not isinstance(index, bool) and _options(blocker)
+                                 and len(_options(blocker)) == len(blocker.get("options") or [])):
         return Assessment("not_applicable", reason=choice.reason)
     raw_option = _options(blocker)[0]
     option = raw_option.strip()
@@ -565,6 +587,10 @@ def assess(
     )
     options = tuple(classify_options(blocker, rules=policy.risk_rules, protected=protected,
                                      paths_unknown=paths_unknown))
+    if not choice.first:
+        # The builder set index 0 but its recommendation text was refused:
+        # still classified, so the audit log shows every option-1 recommendation.
+        return Assessment("not_applicable", option, "", choice.reason, 0, risk, options)
     status, reason, count = _guard(
         db, ticket, run_id, blocker, policy, raw_option, option, risk,
         parked_for_human=parked_for_human, protected=protected, paths_unknown=paths_unknown,
