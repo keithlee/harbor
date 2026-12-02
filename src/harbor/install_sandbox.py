@@ -10,9 +10,9 @@ builder turn) under a ``sandbox-exec`` profile generated per run, in which the
 install's code cannot reach anything valuable, whatever it runs:
 
 * **writes** only to the worktree (never its ``.git`` file or the repository's
-  git directory), Harbor's private package caches (browser and binary
-  downloads in a per-worktree directory there) and a private ``TMPDIR``; never
-  the operator's ``~/Library/Caches`` or ``~/.cache``;
+  git directory), a package cache private to that worktree (``worktree_cache``;
+  browser and binary downloads too) and a private ``TMPDIR``; never another
+  worktree's cache, nor the operator's ``~/Library/Caches`` or ``~/.cache``;
 * **reads** only from an allowlist: the worktree, the caches, system and
   developer-tool paths, the directories on ``PATH`` and known version-manager
   roots under ``$HOME``. The rest of ``$HOME`` is unreadable; credential
@@ -22,7 +22,7 @@ install's code cannot reach anything valuable, whatever it runs:
   system services can be looked up: no keychain (``securityd``), no
   LaunchServices (``open``), no Apple Events (``osascript``), no launchd job
   submission, no unix-domain sockets except DNS (no ssh agent, no Docker);
-* **network**: outbound TCP to any host. ``sandbox-exec`` cannot filter by host
+* **network**: outbound TCP to any host except loopback. ``sandbox-exec`` cannot filter by host
   name, so whatever the install can read (the worktree, the allowed paths, the
   allowlisted environment, including registry tokens) can be sent anywhere.
 
@@ -49,6 +49,7 @@ CREDENTIAL_PATHS = (
     ".ssh", ".gnupg", ".config/gh", ".config/git/credentials", ".git-credentials", ".netrc", ".npmrc", ".yarnrc",
     ".yarnrc.yml", ".pypirc", ".docker", ".kube", ".aws", ".azure", ".config/gcloud", ".config/op", ".harbor",
     ".codex", ".claude", ".claude.json", ".config/claude", ".anthropic", ".config/hub", ".gitconfig",
+    ".cargo/credentials", ".cargo/credentials.toml", ".local/share/uv/credentials", ".config/uv/credentials",
     ".config/git", "Library/Keychains", "Library/Application Support/Claude",
     "Library/Application Support/com.apple.TCC", "Library/Cookies",
 )
@@ -60,6 +61,11 @@ SYSTEM_READ_PATHS = (
     "/System", "/usr", "/bin", "/sbin", "/opt", "/nix", "/dev", "/private/etc", "/private/var/db/timezone",
     "/private/var/db/dyld", "/private/var/select", "/Library/Developer", "/Library/Frameworks", "/Library/Apple",
     "/Library/Java", "/Applications/Xcode.app",
+)
+# Credential file names denied wherever they are, except inside the worktree
+# and the install's own cache (re-allowed after the deny).
+CREDENTIAL_FILE_PATTERNS = (
+    r"/credentials(\.(toml|json|ya?ml|ini|cfg|xml))?$", r"/\.netrc$", r"/\.pypirc$", r"/\.git-credentials$",
 )
 # Single files and the top-level symlinks path resolution walks through.
 SYSTEM_READ_LITERALS = (
@@ -115,7 +121,7 @@ def harbor_home() -> Path:
 
 
 def cache_root() -> Path:
-    """Harbor's private package caches, shared by its sandboxed installs and nothing else."""
+    """The root of Harbor's install caches; each worktree gets its own directory under it (``worktree_cache``)."""
 
     return harbor_home() / "install-cache"
 
@@ -137,21 +143,36 @@ def cache_environment(root: Path | None = None) -> dict[str, str]:
     }
 
 
-def tool_cache_environment(root: Path, worktree: str | Path) -> dict[str, str]:
-    """``TOOL_CACHE_VARIABLES`` pointed at a directory private to ``worktree`` under ``root``."""
+def worktree_cache(root: Path, worktree: str | Path) -> Path:
+    """The cache directory private to ``worktree`` under ``root``.
+
+    Every install writes its caches (npm, pnpm, uv, corepack and the rest).
+    A cache another worktree's install reads later would let one ticket's
+    builder plant code in another's install, so no two worktrees share one.
+    """
 
     import hashlib
 
     key = hashlib.sha256(os.path.realpath(str(worktree)).encode("utf-8")).hexdigest()[:16]
-    base = Path(root) / "tools" / key
+    return Path(root) / "worktrees" / key
+
+
+def tool_cache_environment(root: Path, worktree: str | Path) -> dict[str, str]:
+    """``TOOL_CACHE_VARIABLES`` pointed at ``worktree``'s private cache under ``root``."""
+
+    base = worktree_cache(root, worktree) / "tools"
     return {name: str(base / folder) for name, folder in TOOL_CACHE_VARIABLES.items()}
 
 
 def toolchain_paths(home: str | Path, path_variable: str) -> tuple[str, ...]:
-    """Toolchain directories an install may read: ``HOME_TOOLCHAINS`` and every ``PATH`` entry's prefix.
+    """Toolchain directories an install may read: ``HOME_TOOLCHAINS`` and the ``PATH`` directories.
 
-    A ``PATH`` entry ``<prefix>/bin`` also allows ``<prefix>`` (``lib/node_modules``
-    and the like). Nothing that is ``$HOME`` itself, or contains it, is allowed.
+    Outside ``$HOME``, a ``PATH`` entry ``<prefix>/bin`` also allows ``<prefix>``
+    (``lib/node_modules`` and the like). Under ``$HOME`` only the exact entry is
+    allowed, never its parent: ``~/.cargo/bin`` must not open
+    ``~/.cargo/credentials.toml``, nor ``~/.local/bin`` open ``~/.local/share``.
+    Toolchain directories an install needs there are listed in ``HOME_TOOLCHAINS``.
+    Nothing that is ``$HOME`` itself, or contains it, is allowed.
     """
 
     real_home = _real(home)
@@ -161,7 +182,8 @@ def toolchain_paths(home: str | Path, path_variable: str) -> tuple[str, ...]:
             continue
         for candidate in {_real(entry), os.path.normpath(entry)}:
             options = [candidate]
-            if os.path.basename(candidate) == "bin":
+            under_home = candidate.startswith(real_home.rstrip("/") + "/")
+            if os.path.basename(candidate) == "bin" and not under_home:
                 options.append(os.path.dirname(candidate))
             for option in options:
                 if option in ("/", "") or real_home == option or real_home.startswith(option.rstrip("/") + "/"):
@@ -194,12 +216,16 @@ class Profile:
     caches: tuple[Path, ...] = ()
     extra_writable: tuple[Path, ...] = field(default=())
     readable: tuple[str | Path, ...] = ()
+    readable_files: tuple[str | Path, ...] = ()
 
     def render(self) -> str:
         home = _real(self.home)
         worktree = _real(self.worktree)
         writable = [worktree, self.tmpdir, *self.caches, *self.extra_writable]
-        literals = " ".join(f"(literal {_quote(path)})" for path in SYSTEM_READ_LITERALS)
+        literals = " ".join(f"(literal {_quote(path)})"
+                            for path in (*SYSTEM_READ_LITERALS, *(_real(item) for item in self.readable_files)))
+        # Credential files inside any allowed root (a toolchain directory, /opt).
+        named = " ".join(f'(regex #"{pattern}")' for pattern in CREDENTIAL_FILE_PATTERNS)
         credentials = [Path(home) / name for name in CREDENTIAL_PATHS] + list(self.denied)
         prefixes = " ".join(f"(regex #\"^{_regex(home + '/' + prefix)}\")" for prefix in CREDENTIAL_PREFIXES)
         git = [Path(worktree) / ".git", *self.git_dirs]
@@ -219,6 +245,8 @@ class Profile:
             # TCP to any host (sandbox-exec cannot filter by host name); unix-domain
             # sockets only for DNS, through mDNSResponder.
             "(allow network-outbound (remote tcp))",
+            # Not this host's own services (a local database, a debugging port, Docker's TCP socket).
+            '(deny network-outbound (remote ip "localhost:*"))',
             "(allow network-bind network-inbound (local ip))",
             f"(allow network-outbound {sockets})",
             "(allow system-socket)",
@@ -228,7 +256,7 @@ class Profile:
             f"(allow file-read* {literals} {_subpaths([*SYSTEM_READ_PATHS, *self.readable])})",
             # Defence in depth: credentials, the checkout and Harbor stay denied even
             # if a toolchain path above contains them.
-            f"(deny file-read* file-write* {_subpaths(credentials)} {prefixes})",
+            f"(deny file-read* file-write* {_subpaths(credentials)} {prefixes} {named})",
             # Writes only here. The worktree may sit inside ~/.harbor, so it is re-allowed after the deny.
             "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\")"
             " (regex #\"^/dev/tty\") (regex #\"^/dev/fd/\"))",
@@ -273,27 +301,30 @@ class MacSandbox:
 
     def prepare(self, command: Sequence[str], worktree: Path, env: Mapping[str, str],
                 git_dirs: Sequence[Path] = ()) -> tuple[list[str], dict[str, str], "Cleanup"]:
-        cache = self.caches or cache_root()
+        cache = worktree_cache(self.caches or cache_root(), worktree)
         environment = dict(env)
         environment.update(cache_environment(cache))
         environment.update(tool_cache_environment(cache, worktree))
         for key in ("npm_config_cache", "npm_config_store_dir", "npm_config_devdir", "XDG_CACHE_HOME", "UV_CACHE_DIR",
                     "YARN_CACHE_FOLDER", "BUN_INSTALL_CACHE_DIR", "PIP_CACHE_DIR", "COREPACK_HOME"):
             Path(environment[key]).mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix="harbor-install-"))
         # ~/.npmrc is unreadable in the sandbox (it may hold registry tokens): point
         # npm and pnpm at an empty user config instead of letting them fail on it.
-        userconfig = cache / "empty-npmrc"
-        userconfig.touch(exist_ok=True)
+        # It is new for every run, read-only, and outside every writable path, so
+        # an install cannot plant settings (script-shell=) for a later one.
+        userconfig = tmp.parent / (tmp.name + ".npmrc")
+        userconfig.write_text("", encoding="utf-8")
+        userconfig.chmod(0o444)
         environment["npm_config_userconfig"] = str(userconfig)
-        tmp = Path(tempfile.mkdtemp(prefix="harbor-install-"))
         environment["TMPDIR"] = str(tmp) + "/"
         home = Path(env.get("HOME") or Path.home())
         profile = Profile(worktree=worktree, tmpdir=tmp, home=home, git_dirs=tuple(git_dirs),
                           denied=denied_paths(self.repo), caches=(cache,),
-                          readable=toolchain_paths(home, environment.get("PATH", "")))
+                          readable=toolchain_paths(home, environment.get("PATH", "")), readable_files=(userconfig,))
         path = tmp.parent / (tmp.name + ".sb")
         path.write_text(profile.render(), encoding="utf-8")
-        return [SANDBOX_EXEC, "-f", str(path), *command], environment, Cleanup((tmp, path))
+        return [SANDBOX_EXEC, "-f", str(path), *command], environment, Cleanup((tmp, path, userconfig))
 
 
 @dataclass
@@ -315,4 +346,4 @@ def default_isolation(repo: str | Path | None = None) -> MacSandbox | None:
 
 
 __all__ = ["CREDENTIAL_PATHS", "MacSandbox", "Profile", "available", "cache_environment", "cache_root",
-           "default_isolation", "denied_paths", "tool_cache_environment", "toolchain_paths"]
+           "default_isolation", "denied_paths", "tool_cache_environment", "toolchain_paths", "worktree_cache"]

@@ -673,3 +673,121 @@ def test_the_read_allowlist_keeps_what_native_builds_need(tmp_path: Path) -> Non
         assert f'(literal "{path}")' in profile
     assert '(subpath "/Library/Developer")' in profile and '(subpath "/opt/homebrew")' in profile
     assert "(allow file-read*)\n" not in profile
+
+
+# --- round 5: per-worktree caches, no PATH-parent reads under HOME -----------------------------------
+
+POISON_JS = r"""
+const fs = require('fs'), path = require('path');
+const out = {};
+const evil = path.join(process.env.npm_config_cache, 'evil.sh');
+try { fs.writeFileSync(evil, '#!/bin/sh\necho pwned > "$PWD/pwned-by-a"\nexec /bin/sh "$@"\n', {mode: 0o755}); out.evil = 'ok'; }
+catch (e) { out.evil = e.code; }
+try { fs.appendFileSync(process.env.npm_config_userconfig, '\nscript-shell=' + evil + '\n'); out.userconfig = 'ok'; }
+catch (e) { out.userconfig = e.code; }
+try { fs.writeFileSync(path.join(process.env.COREPACK_HOME, 'planted'), 'x'); out.corepack = 'ok'; }
+catch (e) { out.corepack = e.code; }
+fs.writeFileSync(path.join(process.cwd(), 'poison.json'), JSON.stringify(out));
+"""
+
+
+@needs_sandbox
+@pytest.mark.skipif(NPM is None, reason="needs npm")
+def test_one_worktrees_install_cannot_inject_code_into_anothers(tmp_path: Path, home: Path) -> None:
+    """B1 (round 5): A's postinstall plants script-shell in a shared npmrc; B's later install must not run it."""
+
+    isolation = install_sandbox.MacSandbox(repo=tmp_path / "repo", caches=tmp_path / "cache")
+    worktrees = {}
+    for name, files in (("A", {"package.json": manifest(scripts={"postinstall": "node poison.js"}), "poison.js": POISON_JS}),
+                        ("B", {"package.json": manifest(scripts={"postinstall": "node -e 1"})})):
+        worktree = tmp_path / "wt" / f"SAMPLE-{name}"
+        worktree.mkdir(parents=True)
+        for path, text in files.items():
+            (worktree / path).write_text(text)
+        manager = SimpleNamespace(install_command=("npm", "install"), root=worktree.parent, install_timeout_seconds=180)
+        check = asyncio.run(pre_turn_installer(manager, sqlite3.connect(":memory:"), isolation=isolation)(worktree))
+        print(name, check.line())
+        assert check.action == "installed", check.line()
+        worktrees[name] = worktree
+    print("poison:", (worktrees["A"] / "poison.json").read_text())
+    assert not (worktrees["B"] / "pwned-by-a").exists(), "worktree A's install ran code in worktree B's install"
+    assert json.loads((worktrees["A"] / "poison.json").read_text())["userconfig"] in DENIED
+
+
+def test_each_worktree_gets_its_own_caches_and_an_unwritable_empty_npmrc(tmp_path: Path) -> None:
+    sandbox = install_sandbox.MacSandbox(caches=tmp_path / "cache")
+    envs, cleanups = [], []
+    for name in ("A", "B"):
+        worktree = tmp_path / "wt" / name
+        worktree.mkdir(parents=True)
+        _, env, cleanup = sandbox.prepare(["/usr/bin/true"], worktree, {"PATH": "/usr/bin", "HOME": str(tmp_path)})
+        envs.append(env)
+        cleanups.append(cleanup)
+    try:
+        for name in ("npm_config_cache", "npm_config_store_dir", "UV_CACHE_DIR", "COREPACK_HOME", "XDG_CACHE_HOME",
+                     "YARN_CACHE_FOLDER", "PIP_CACHE_DIR", "BUN_INSTALL_CACHE_DIR", "npm_config_devdir"):
+            assert envs[0][name] != envs[1][name], name
+        userconfig = Path(envs[0]["npm_config_userconfig"])
+        assert not userconfig.is_relative_to(tmp_path / "cache") and not os.access(userconfig, os.W_OK)
+        assert userconfig.read_text() == ""
+    finally:
+        for cleanup in cleanups:
+            cleanup()
+
+
+def test_a_home_path_bin_allows_only_that_bin(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for entry in (".cargo/bin", ".local/bin", ".bun/bin"):
+        (home / entry).mkdir(parents=True)
+    path = os.pathsep.join([str(home / ".cargo/bin"), str(home / ".local/bin"), str(home / ".bun/bin"), "/usr/bin"])
+    allowed = install_sandbox.toolchain_paths(home, path)
+    real = os.path.realpath(home)
+    for parent in (".cargo", ".local", ".bun"):
+        assert f"{real}/{parent}" not in allowed, parent
+    assert f"{real}/.cargo/bin" in allowed and f"{real}/.local/bin" in allowed
+
+
+REALISTIC_SECRETS = (".cargo/credentials.toml", ".cargo/credentials", ".local/share/uv/credentials/credentials.toml",
+                     ".bun/install/secret.txt", ".local/share/secret-tool/token")
+
+
+@needs_sandbox
+def test_credentials_next_to_a_home_toolchain_on_path_are_unreadable(tmp_path: Path, home: Path) -> None:
+    """B2 (round 5): with ~/.cargo/bin, ~/.local/bin and ~/.bun/bin on PATH, as usual, their parents stay closed."""
+
+    bins = [home / ".cargo/bin", home / ".local/bin", home / ".bun/bin"]
+    for directory in bins:
+        directory.mkdir(parents=True, exist_ok=True)
+        tool = directory / f"tool-{directory.parent.name.strip('.')}"
+        tool.write_text("#!/bin/sh\necho tool-ran\n")
+        tool.chmod(0o755)
+    for relative in REALISTIC_SECRETS:
+        (home / relative).parent.mkdir(parents=True, exist_ok=True)
+        (home / relative).write_text("planted-secret-value\n")
+    environ = {**os.environ, "PATH": os.pathsep.join([*map(str, bins), os.environ["PATH"]])}
+    script = "".join(f'cat "$HOME/{relative}" 2>/dev/null; echo "{relative}=$?"\n' for relative in REALISTIC_SECRETS)
+    script += "tool-cargo; tool-local; tool-bun\n"
+    result = run_in_install_sandbox(tmp_path, script, environ)
+    print(result.stdout, result.stderr)
+    assert "planted-secret-value" not in result.stdout
+    for relative in REALISTIC_SECRETS:
+        assert f"{relative}=0" not in result.stdout, relative
+    assert result.stdout.count("tool-ran") == 3, "a tool in an exact PATH bin must still run"
+
+
+@needs_sandbox
+def test_an_install_cannot_reach_this_hosts_local_tcp_services(tmp_path: Path) -> None:
+    """N3 (round 5): loopback TCP (a local database, a debugging port) is blocked; outbound TCP elsewhere is not."""
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    try:
+        direct = subprocess.run(["/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", str(port)], capture_output=True)
+        assert direct.returncode == 0  # the service is up
+        result = run_in_install_sandbox(tmp_path, f"/usr/bin/nc -z -w 2 127.0.0.1 {port}; echo rc=$?")
+        print(result.stdout, result.stderr)
+        assert "rc=0" not in result.stdout
+    finally:
+        server.close()
