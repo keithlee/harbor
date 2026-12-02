@@ -662,3 +662,14 @@ def test_a_package_json_symlink_to_dev_zero_cannot_hang_the_supervisor(tmp_path:
 def test_an_oversized_package_json_is_not_read(tmp_path: Path) -> None:
     (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"left-pad": "1.3.0"}, "pad": "x" * (9 << 20)}))
     assert dependencies._declares_packages(tmp_path) is False
+
+
+def test_the_read_allowlist_keeps_what_native_builds_need(tmp_path: Path) -> None:
+    """node-gyp runs /usr/bin/python3 and clang through xcrun, which reads the Xcode selection and license."""
+
+    profile = install_sandbox.Profile(worktree=tmp_path / "wt", tmpdir=tmp_path / "tmp", home=tmp_path / "home",
+                                      readable=("/opt/homebrew",)).render()
+    for path in ("/Library/Preferences/com.apple.dt.Xcode.plist", "/private/var/db/xcode_select_link"):
+        assert f'(literal "{path}")' in profile
+    assert '(subpath "/Library/Developer")' in profile and '(subpath "/opt/homebrew")' in profile
+    assert "(allow file-read*)\n" not in profile

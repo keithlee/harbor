@@ -1166,7 +1166,9 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
   - the worktree, the private `TMPDIR` and Harbor's caches;
   - system and developer-tool paths: `/System`, `/usr`, `/bin`, `/sbin`,
     `/opt`, `/nix`, `/dev`, `/private/etc`, `/Library/Developer`,
-    `/Library/Frameworks`, `/Applications/Xcode.app` and the like;
+    `/Library/Frameworks`, `/Applications/Xcode.app` and the like, plus the
+    Xcode selection link and license plist that `xcrun` checks for node-gyp's
+    `python3` and `clang`;
   - every directory on Harbor's `PATH`, plus the prefix above each `bin`;
   - known version-manager roots under `$HOME`: `.nvm/versions`, `.volta`,
     `.asdf/installs`, mise, fnm, `.local/share/uv/python`, `Library/pnpm`,

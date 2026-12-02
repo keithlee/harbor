@@ -62,7 +62,12 @@ SYSTEM_READ_PATHS = (
     "/Library/Java", "/Applications/Xcode.app",
 )
 # Single files and the top-level symlinks path resolution walks through.
-SYSTEM_READ_LITERALS = ("/", "/etc", "/var", "/tmp", "/private/var/run/resolv.conf")
+SYSTEM_READ_LITERALS = (
+    "/", "/etc", "/var", "/tmp", "/private/var/run/resolv.conf",
+    # xcrun (the /usr/bin/python3, clang and make shims node-gyp uses) checks
+    # the selected Xcode and its license acceptance here.
+    "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist",
+)
 # Node, Python and package-manager installs under $HOME (relative). Version
 # managers and standalone package managers live here; no credentials do.
 HOME_TOOLCHAINS = (
