@@ -301,6 +301,8 @@ _GATE_RE = re.compile(
     r"branch protection|protect(?:ed|ion|ions)?|rulesets?|bypass(?:es|ed|ing)?|"
     r"disabl(?:e|es|ed|ing)|waiv(?:e|es|ed|er|ing)|xfail\w*|"
     r"overrid(?:e|es|den|ing)|turn off|admin|ci|"
+    r"(?:turn|switch|shut)\w* (?:\w+ ){0,3}(?:checks?|tests?|ci|reviews?|gates?|hooks?|protection|validators?|"
+    r"guards?|guardrails?|safety|sandbox) off|safety (?:checks?|nets?|guards?|rails?)|guardrails?|"
     r"(?:remov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|comment(?:s|ed|ing)? out)(?: \w+){0,3} tests?|"
     r"coverage|codeowners|risk|risks|proof|proofs|gates?|readiness|workflow toml|agents md|pre merge)\b"
 )
@@ -521,6 +523,20 @@ def history(db: Any, ticket: str) -> list[dict[str, Any]]:
     keys = ("id", "escalation_id", "ticket", "run_id", "source", "kind", "question", "option", "recommendation",
             "method", "at", "delivered")
     return [dict(zip(keys, tuple(row))) for row in rows]
+
+
+def history_for_escalation(db: Any, escalation_id: Any) -> list[dict[str, Any]]:
+    """The receipts for one escalation (any ticket)."""
+
+    connection = _connection(db)
+    if connection is None or escalation_id is None:
+        return []
+    initialize(connection)
+    rows = connection.execute(
+        "SELECT id, escalation_id, source, delivered FROM auto_accepts WHERE escalation_id = ? ORDER BY id",
+        (int(escalation_id),),
+    ).fetchall()
+    return [dict(zip(("id", "escalation_id", "source", "delivered"), tuple(row))) for row in rows]
 
 
 def _equivalent(left: str, right: str) -> bool:

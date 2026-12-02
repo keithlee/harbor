@@ -293,7 +293,8 @@ checks; they explain themselves but match words, not meaning.
   recommendation and option are all read.
 - **Medium (uncertain or consequential):** Harbor could not observe the
   worktree's changed paths; option 1 is not plain prose; it is longer than 25
-  words; it changes a data model, public interface, dependency or
+  words; it changes a data model (including a column or table), public
+  interface, dependency or
   configuration; it uses a word that is about a gate only in some sentences
   (skip, ignore, access, automatically, tier, check, review, test, verify)
   outside a gate or permission context; or it matches `medium_keywords`. Only
@@ -333,7 +334,10 @@ Nothing is recorded when auto-accept is off, the kind is not a decision, or
 the index is not 0. First Mate's `auto_accepted` rows are corrected to
 `escalated`, with the reason, when nothing reached the builder: the opt-out
 was turned on, a human answered first, the ticket was no longer recoverable,
-the resume failed, or the builder did not start. If the audit row itself
+the resume failed, or the builder did not start. The ladder's rows are
+corrected the same way, including when the resume raises or is cancelled
+before the builder started; a row whose answer reached the builder stays
+`auto_accepted`. If the audit row itself
 cannot be written, Harbor does not auto-accept; blocker handling carries on
 and the question goes to a human.
 

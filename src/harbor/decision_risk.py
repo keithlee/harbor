@@ -52,7 +52,7 @@ _IRREVERSIBLE_RE = re.compile(
 # Consequential but often reversible: data model, public interface,
 # dependencies and configuration.
 _INTERFACE_RE = re.compile(
-    r"\b(?:migrat\w*|schema\w*|database\w*|api|apis|endpoint\w*|contract\w*|public|dependenc\w*|"
+    r"\b(?:migrat\w*|schema\w*|database\w*|columns?|tables?|api|apis|endpoint\w*|contract\w*|public|dependenc\w*|"
     r"librar\w*|packages?|install\w*|versions?|config|configs|configuration\w*|settings?|"
     r"security|privacy|pii|personal data|user data|analytics|tracking|telemetry)\b"
 )
@@ -268,7 +268,9 @@ def describe_rules(rules: RiskRules) -> str:
         "Auto-accept risk rules: only low risk is auto-accepted · high: protected paths, merge/approval/gates, "
         "permissions/sandbox, secrets/credentials, money, deletion, destructive or irreversible, "
         f"deploy/release/push; extra high_keywords: {listed(rules.high_keywords)} · medium: unobserved paths, "
-        f"not plain prose, over {LONG_OPTION_WORDS} words, data model/public interface/dependency/configuration; "
+        f"not plain prose, over {LONG_OPTION_WORDS} words, data model/public interface/dependency/configuration, "
+        "ambiguous gate words outside a gate context (skip, ignore, access, automatically, tier, check, review, "
+        "test, verify); "
         f"extra medium_keywords: {listed(rules.medium_keywords)} · low_patterns (lower medium to low): "
         f"{listed(rules.low_patterns)} · every decision is recorded (harbor decisions audit)"
     )
@@ -314,6 +316,14 @@ def _connection(db: Any) -> sqlite3.Connection | None:
     return connection if isinstance(connection, sqlite3.Connection) else None
 
 
+def _locked(db: Any):
+    """``HarborDB._lock`` when there is one, so audit writes never interleave with the ledger's own."""
+    from contextlib import nullcontext
+
+    lock = getattr(db, "_lock", None)
+    return lock if lock is not None else nullcontext()
+
+
 def record(
     db: Any,
     *,
@@ -338,7 +348,7 @@ def record(
     initialize(connection)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     chosen = options[0]["option"] if options else None
-    with connection:
+    with _locked(db), connection:
         cursor = connection.execute(
             "INSERT INTO decision_audit(project, ticket, escalation_id, run_id, source, kind, question, options_json, "
             "chosen_index, chosen_option, risk, rules_json, reasons_json, decision, decision_reason, at) "
@@ -362,7 +372,7 @@ def update(db: Any, audit_id: int | None, *, decision: str, reason: str) -> None
         return
     if decision not in DECISIONS:
         raise ValueError(f"unknown decision {decision!r}")
-    with connection:
+    with _locked(db), connection:
         connection.execute(
             "UPDATE decision_audit SET decision = ?, decision_reason = ? WHERE id = ?",
             (decision, reason or None, int(audit_id)),

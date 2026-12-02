@@ -1054,10 +1054,17 @@ async def _start(
             linear_projects=config.linear_project_scope,
             github_profile=profile,
         )
+    if getattr(supervisor, "unblock_ladder", None) is not None:
+        # Always set, workflow or not: the ladder's audit rows and hook
+        # receipts are filed under this project.  (An embedded test double
+        # may not take attributes.)
+        try:
+            supervisor.unblock_ladder.workflow_project = config.name
+        except (AttributeError, TypeError):
+            pass
     workflow = getattr(production_dispatcher, "workflow", None)
     if workflow is not None:
         supervisor.unblock_ladder.workflow = workflow
-        supervisor.unblock_ladder.workflow_project = config.name
     # Install the operator callbacks before the first poll can wake a builder.
     # ``Supervisor.start`` delivers started-mode wakes in the background, so
     # heartbeat and observation output are visible from the first long run.

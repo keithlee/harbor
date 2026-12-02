@@ -476,7 +476,7 @@ def test_a_protected_path_that_is_only_mentioned_is_never_auto_accepted(tmp_path
 
 
 @pytest.mark.parametrize("first_option", [
-    "Empty the orders table",
+    "Empty the orders list",
     "Add a service fee to every order",
     "Paste the shared passcode into the readme",
     "Comment out the flaky assertions so the suite goes green",

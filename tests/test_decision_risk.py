@@ -446,3 +446,180 @@ def test_an_audit_write_failure_never_breaks_handling_and_never_accepts(tmp_path
         assert decision["action"] == "escalate"
     finally:
         harness.db.close()
+
+
+# --------------------------------------------------------------------------
+# Review of 481b32c: B1 and the uncovered audit corrections
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("error", [RuntimeError("resumer exploded"), sqlite3.OperationalError("database is locked")])
+def test_a_ladder_exception_before_the_hand_off_marks_the_audit_row_escalated(tmp_path, error):
+    harness = Harness(tmp_path)
+
+    async def explode():
+        raise error
+
+    harness.on_resume = explode
+    try:
+        with pytest.raises(type(error)):
+            harness.block(blocker("Option 1"))
+        [row] = _audit(harness.db)
+        assert row["decision"] == "escalated"
+        assert "did not reach the builder" in row["decision_reason"] and str(error) in row["decision_reason"]
+    finally:
+        harness.db.close()
+
+
+def test_a_ladder_cancellation_before_the_hand_off_marks_the_audit_row_escalated(tmp_path):
+    import asyncio
+
+    harness = Harness(tmp_path)
+
+    async def cancel():
+        raise asyncio.CancelledError
+
+    harness.on_resume = cancel
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            harness.block(blocker("Option 1"))
+        assert _audit(harness.db)[-1]["decision"] == "escalated"
+    finally:
+        harness.db.close()
+
+
+def test_a_ladder_exception_after_the_hand_off_keeps_the_audit_row_auto_accepted(tmp_path):
+    from test_auto_accept_first_option import _builder_started
+
+    harness = Harness(tmp_path)
+
+    async def crash_after_start():
+        _builder_started()
+        raise RuntimeError("builder crashed mid-turn")
+
+    harness.on_resume = crash_after_start
+    try:
+        with pytest.raises(RuntimeError):
+            harness.block(blocker("Option 1"))
+        row = _audit(harness.db)[-1]
+        assert row["decision"] == "auto_accepted" and row["delivery"] == "delivered"
+    finally:
+        harness.db.close()
+
+
+def test_the_ladder_corrects_the_audit_row_when_the_builder_did_not_receive_option_1(tmp_path):
+    """Pins ``_audit_escalated(self.db, audit_id, accepted)`` in the ladder."""
+
+    harness = Harness(tmp_path)
+
+    async def not_resumed(run_id, prompt):
+        return False
+
+    harness.ladder.resumer = not_resumed
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "park"
+        [row] = _audit(harness.db)
+        assert row["decision"] == "escalated" and row["decision_reason"]
+        assert "classified" not in row["decision_reason"]  # the hand-off reason, not a risk refusal
+    finally:
+        harness.db.close()
+
+
+def test_the_ladder_corrects_the_audit_row_when_the_opt_out_lands_at_launch(tmp_path):
+    harness = Harness(tmp_path)
+    harness.ladder._auto_accept_withdrawn = lambda: "auto-accept was turned off before the builder started (test)"
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "park" and harness.resumed == []
+        [row] = _audit(harness.db)
+        assert row["decision"] == "escalated" and "turned off before the builder started" in row["decision_reason"]
+    finally:
+        harness.db.close()
+
+
+def test_the_monitor_corrects_the_audit_row_when_the_ticket_is_no_longer_recoverable(tmp_path, monkeypatch):
+    """Pins the monitor-side ``recovery.audit_escalated`` (never scheduled)."""
+
+    import test_auto_accept_end_to_end as e2e
+
+    db, supervisor, mate, linear, ladder, notices = e2e._build(tmp_path)
+    supervisor.dispatcher.runner_factory = e2e._factory(db, tmp_path, "missing_executable")
+    e2e._ladder_pass(supervisor)  # the ladder's builder cannot start: escalation open
+    original = recovery.apply_auto_accept
+    decided: list[bool] = []
+
+    def apply_then_hold(*args, **kwargs):
+        decision = original(*args, **kwargs)
+        decided.append(decision.get("action") == "resume")
+        return decision
+
+    monkeypatch.setattr(recovery, "apply_auto_accept", apply_then_hold)
+    can_recover = supervisor._first_mate_can_recover
+
+    def held_after_the_decision(case, *args, **kwargs):
+        return False if decided and decided[-1] else can_recover(case, *args, **kwargs)
+
+    supervisor._first_mate_can_recover = held_after_the_decision
+    try:
+        e2e._first_mate_pass(supervisor, db, ladder, mate, e2e._factory(db, tmp_path, "starts"))
+        assert decided == [True]
+        rows = [row for row in decision_risk.records(db) if row["source"] == "first_mate"]
+        assert [row["decision"] for row in rows] == ["escalated"]
+        assert "no longer eligible for recovery" in rows[0]["decision_reason"]
+        assert db.escalations()[-1]["status"] == "open"
+    finally:
+        db.close()
+
+
+def test_ladder_audit_rows_carry_the_project_name(tmp_path):
+    """``harbor start`` always names the ladder's project, workflow or not."""
+
+    import inspect
+
+    from harbor import cli
+
+    source = inspect.getsource(cli)
+    set_at = source.index("supervisor.unblock_ladder.workflow_project = config.name")
+    workflow_check = source.index("if workflow is not None:\n        supervisor.unblock_ladder.workflow = workflow")
+    assert set_at < workflow_check
+
+
+def test_doctor_rules_line_lists_ambiguous_gate_words():
+    line = decision_risk.describe_rules(RiskRules())
+    assert "ambiguous gate words" in line and "automatically" in line
+
+
+def test_audit_writes_take_the_ledger_lock(tmp_path):
+    import threading
+
+    from harbor.db import HarborDB
+
+    db = HarborDB(tmp_path / "harbor.db")
+    taken: list[bool] = []
+
+    class Probe:
+        def __enter__(self):
+            taken.append(True)
+
+        def __exit__(self, *exc):
+            return False
+
+    try:
+        db._lock = Probe()
+        row = decision_risk.record(db, project="P", ticket="T-1", escalation_id=None, run_id="r", source="ladder",
+                                   blocker=blocker("Option 1"), options=[], classification=classify_text("x"),
+                                   decision="escalated")
+        decision_risk.update(db, row, decision="escalated", reason="r")
+        assert taken == [True, True]
+    finally:
+        db._lock = threading.RLock()
+        db.close()
+
+
+@pytest.mark.parametrize("option,level", [
+    ("Turn the safety checks off", "high"),
+    ("Add a column to the list", "medium"),
+    ("Show the table view", "medium"),
+])
+def test_review_paraphrases(option, level):
+    assert classify_text(option).level == level

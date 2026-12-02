@@ -479,6 +479,17 @@ def _audit_escalated(db: Any, audit_id: int | None, reason: str) -> None:
         pass
 
 
+def _auto_accept_delivered(db: Any, escalation_id: Any) -> bool:
+    """Whether the ladder's auto-accept receipt for ``escalation_id`` reached a builder."""
+    try:
+        return any(
+            row.get("escalation_id") == escalation_id and row.get("source") == "ladder" and row.get("delivered") == 1
+            for row in auto_accept_policy.history_for_escalation(db, escalation_id)
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _has_blocker_hooks(workflow: Any) -> bool:
     hooks = (getattr(workflow, "config", None) or {}).get("hooks", {}) if workflow else {}
     return any(hook.get("event") == "blocker" and hook.get("mode") != "off" for hook in hooks.values())
@@ -1667,6 +1678,15 @@ class UnblockLadder:
                     ticket_id, run_id, kind, question, 2, "park", False, searched=searched,
                     remediation=remediation, reason=why, escalation=escalation,
                 )
+            except BaseException as exc:
+                # Resumer, hand-off callback or ledger errors, and
+                # cancellation: unless option 1 already reached a builder,
+                # the audit row must not keep saying auto_accepted.  The
+                # correction never masks the original error.
+                if not _auto_accept_delivered(self.db, escalation_id):
+                    _audit_escalated(self.db, audit_id, f"the auto-accept did not reach the builder: "
+                                     f"{type(exc).__name__}: {exc}".rstrip(": "))
+                raise
             if isinstance(accepted, UnblockResult):
                 return accepted
             _audit_escalated(self.db, audit_id, accepted)
