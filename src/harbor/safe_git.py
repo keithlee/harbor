@@ -235,17 +235,21 @@ def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: b
 
 
 def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout: float | None = None,
-                     check: bool = False, environ: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                     check: bool = False, environ: Mapping[str, str] | None = None,
+                     index_file: str | Path | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened, credential-free git in a builder ``worktree`` of ``repo``, pinned to verified git dirs.
 
     Raises :class:`UnsafeGitDirectory` without running git when the worktree's
-    metadata does not belong to ``repo``.
+    metadata does not belong to ``repo``.  ``index_file`` replaces the
+    worktree's own index (which the builder can write) with one Harbor made.
     """
 
     work, git_dir, common = worktree_git_dirs(worktree, repo)
     env = git_env(environ=environ)
     env["PATH"] = safe_path(env.get("PATH", os.defpath), outside=work)
     env.update(GIT_DIR=str(git_dir), GIT_COMMON_DIR=str(common), GIT_WORK_TREE=str(work))
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(Path(index_file).resolve())
     if args and args[0] in {"status", "diff"}:
         # Whatever the caller passed, never let git enter a submodule.
         args = (args[0], IGNORE_SUBMODULES, *(a for a in args[1:] if not a.startswith("--ignore-submodules")))

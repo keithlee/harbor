@@ -10,6 +10,8 @@ Every builder action here is one a builder can take inside its own worktree.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -442,4 +444,38 @@ def test_every_path_key_counts_not_only_the_first_present() -> None:
 
     blocker = {"paths": ["src/app.py"], "files": [], "touched_paths": ["README.md"], "touchedFiles": None}
     assert touches_protected_paths(blocker, protected_paths=("README.md",))
+
+
+# --- a forged index stat hides an edit from git's stat cache -----------------------------------
+
+
+def forge_index_entry(wt: Path, path: str) -> None:
+    """Edit ``path``, stage it, then point its index entry back at the committed blob.
+
+    The entry keeps the edited file's stat data, so git's stat cache says the
+    work tree matches the committed blob and no ``diff`` or ``status`` reports
+    the edit.  A builder can write its own index; nothing here needs a flag.
+    """
+
+    old = bytes.fromhex(git(wt, "rev-parse", f"HEAD:{path}"))
+    target = wt / path
+    target.write_text("builder edit hidden by a forged index\n")
+    past = target.stat().st_mtime - 100
+    os.utime(target, (past, past))  # not racy: git trusts the cached stat
+    git(wt, "add", path)
+    new = bytes.fromhex(git(wt, "rev-parse", f":{path}"))
+    index = Path(git(wt, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    data = index.read_bytes()[:-20]
+    assert data.count(new) == 1
+    data = data.replace(new, old)
+    index.write_bytes(data + hashlib.sha1(data).digest())
+    assert git(wt, "status", "--porcelain") == ""  # guard: git really does not see the edit
+    assert git(wt, "ls-files", "-v", path).startswith("H ")  # guard: no assume-unchanged/skip-worktree flag
+
+
+def test_an_edit_behind_a_forged_index_stat_is_still_observed(project) -> None:
+    forge_index_entry(project.wt, "README.md")
+    base = git(project.checkout, "rev-parse", "origin/main")
+    assert "README.md" in observed_changed_paths(project.wt, project.checkout, base, ()).paths
+    assert_parked(project, handle(project))
 

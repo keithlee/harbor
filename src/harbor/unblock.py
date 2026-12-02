@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 
 from harbor.clients.linear import LinearClientError
 from harbor.recovery import BlockerPolicy
@@ -649,18 +650,29 @@ def observed_changed_paths(
     if not _FULL_SHA.fullmatch(base_sha or ""):
         raise ChangedPathsUnobservable("no recorded base commit for this worktree")
 
-    def git(*args: str) -> list[str]:
-        result = run_worktree_git(worktree, repo_path, *args, timeout=timeout)
-        if result.returncode != 0:
-            raise ChangedPathsUnobservable(f"git {args[0]} failed while reading changed paths: {result.stderr.strip()}")
-        return nul_paths(result.stdout)
+    with tempfile.TemporaryDirectory(prefix="harbor-unblock-index-") as scratch:
+        # The worktree's own index is the builder's file.  An entry that pairs
+        # the committed blob with the edited file's stat data makes git's
+        # stat cache report an edit as clean, with no flag ``ls-files -v``
+        # would show.  So the work tree is compared through a fresh index of
+        # the base tree, which carries no stat data: git has to read every
+        # file's content.
+        index = Path(scratch) / "index"
 
-    paths = git("diff", "--name-only", "-z", "--no-renames", "HEAD", "--")
-    paths += git("diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD", "--")
-    paths += git("ls-files", "-z", "--others", "--exclude-standard")
-    specs = _protected_pathspecs(protected)
-    if specs:
-        paths += git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *specs)
+        def git(*args: str, fresh: bool = True) -> list[str]:
+            result = run_worktree_git(worktree, repo_path, *args, timeout=timeout,
+                                      index_file=index if fresh else None)
+            if result.returncode != 0:
+                raise ChangedPathsUnobservable(f"git {args[0]} failed while reading changed paths: {result.stderr.strip()}")
+            return nul_paths(result.stdout)
+
+        git("read-tree", base_sha)
+        paths = git("diff", "--name-only", "-z", "--no-renames", base_sha, "--")
+        paths += git("diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD", "--", fresh=False)
+        paths += git("ls-files", "-z", "--others", "--exclude-standard")
+        specs = _protected_pathspecs(protected)
+        if specs:
+            paths += git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *specs)
     try:
         hidden = hidden_index_entries(worktree, repo_path, timeout=timeout)
     except subprocess.CalledProcessError as exc:

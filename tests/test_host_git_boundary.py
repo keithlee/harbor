@@ -122,7 +122,9 @@ def assert_clean_env(calls: list[dict], *, pinned: bool = True) -> None:
         assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
         assert {k for k in env if k.startswith("GIT_")} <= {
             "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS",
-            "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
+            "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
+        if "GIT_INDEX_FILE" in env:  # only ever Harbor's own scratch index, outside the worktree
+            assert "harbor-unblock-index-" in env["GIT_INDEX_FILE"], argv
         assert "core.hooksPath=/dev/null" in argv and "core.fsmonitor=false" in argv
         assert "--no-replace-objects" in argv and "protocol.ext.allow=never" in argv
         if pinned:
