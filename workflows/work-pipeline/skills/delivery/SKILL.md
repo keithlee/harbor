@@ -89,6 +89,10 @@ question to a human. An auto-accepted answer does not authorize a merge and is n
 no permission beyond what option 1 says.
 First Mate monitors blocked runs and may resume you with an instruction or start a fresh session.
 
+When your sandbox blocks `git push`/`fetch`, adb or `xcrun simctl`, finish everything else, then report
+`kind = "permission_blocker"` with `commands` (one program each, no `&&`, `|`, `;` or `$`), `cwd` and the
+denial as `evidence`; never ask a person to widen your permissions. Other kinds set them to null.
+
 Return the run-result schema with the actual PR URL, status, waiting_on and a concrete next_action.
 Stop child agents and commands before reporting completion. Harbor owns worktree cleanup; never force-remove it.
 Do not print credentials. Disabled requirements are not passes.
