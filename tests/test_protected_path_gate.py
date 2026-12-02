@@ -72,12 +72,12 @@ def project(tmp_path: Path, monkeypatch) -> SimpleNamespace:
 
 
 def handle(p: SimpleNamespace, *, run: dict | None = None, protected=("README.md", "secrets/**"), ticket: str = "SAMPLE-1",
-           pr_urls: tuple[str, ...] = (), **ladder_kwargs):
+           pr_urls: tuple[str, ...] = (), claims: dict | None = None, **ladder_kwargs):
     run = {"id": "r", "worktree": str(p.wt)} if run is None else run
     return asyncio.run(p.ladder(protected, **ladder_kwargs).handle(
         {"identifier": ticket, "description": "Use A or B; both preapproved. Risk: medium.", "pr_urls": list(pr_urls)}, run,
         {"next_action": "Apply the wording.",
-         "blocker": {"kind": "product_decision", "question": "Which wording?", "options": ["A", "B"]}}))
+         "blocker": {"kind": "product_decision", "question": "Which wording?", "options": ["A", "B"], **(claims or {})}}))
 
 
 def assert_parked(p: SimpleNamespace, result) -> None:
@@ -425,3 +425,21 @@ def test_a_dotted_protected_directory_does_not_lose_its_dot() -> None:
     assert not touched("github/workflows/ci.yml", ".github/workflows/**")
     assert not touched("env", ".env")
     assert touched(".env", ".env")
+
+
+# --- the builder's own path claims never replace what Harbor observed --------------------------
+
+
+@pytest.mark.parametrize("claims", [{"paths": []}, {"files": ["src/app.py"]}, {"paths": "src/app.py"},
+                                    {"touchedFiles": []}])
+def test_a_builders_path_claim_does_not_shadow_observed_changes(project, claims) -> None:
+    (project.wt / "README.md").write_text("builder edit\n")
+    assert_parked(project, handle(project, claims=claims))
+
+
+def test_every_path_key_counts_not_only_the_first_present() -> None:
+    from harbor.unblock import touches_protected_paths
+
+    blocker = {"paths": ["src/app.py"], "files": [], "touched_paths": ["README.md"], "touchedFiles": None}
+    assert touches_protected_paths(blocker, protected_paths=("README.md",))
+

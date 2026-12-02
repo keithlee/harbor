@@ -676,10 +676,14 @@ def touches_protected_paths(
 ) -> bool:
     """Fail closed when observed paths overlap the configured protected set."""
 
-    touched = _normalise_paths(
-        list(_paths(_value(blocker, "path", "file", default=None)))
-        + _paths(_value(blocker, "paths", "files", "touched_paths", "touchedFiles", default=None))
-    )
+    # Every key counts, not only the first present: the gate writes observed
+    # paths to ``touched_paths``, and a builder's own ``paths: []`` must not
+    # shadow them.
+    touched = _normalise_paths([
+        path
+        for key in ("path", "file", "paths", "files", "touched_paths", "touchedFiles")
+        for path in _paths(_value(blocker, key, default=None))
+    ])
     configured = _normalise_paths(protected_paths)
     if repo_path is not None:
         configured += _protected_from_agents(Path(repo_path))
