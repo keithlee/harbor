@@ -1362,7 +1362,7 @@ class UnblockLadder:
         self.github_repository = github_repository if github_repository and github_repository.count("/") == 1 else None
         self.github_web_host = github_web_host or DEFAULT_WEB_HOST
         self.git_remote = git_remote
-        self.policy =policy or BlockerPolicy(decision_mode="cite_only", unblock_attempts=rung_one_cap)
+        self.policy = policy or BlockerPolicy(decision_mode="cite_only", unblock_attempts=rung_one_cap)
         self.rung_one_cap = self.policy.unblock_attempts
 
     def _prior_rung_one(self, ticket_id: str, kind: str) -> int:
