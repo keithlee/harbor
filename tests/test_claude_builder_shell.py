@@ -25,7 +25,6 @@ from harbor.runner.base import RunnerError
 from harbor.runner.claude import ClaudeRunner, workflow_permissions
 
 TOKEN = "ghp_TESTTOKEN0000000000000000000000000000"
-INVOCATION = "/usr/bin/env HARBOR_PROJECTS_FILE=/r/projects.md HARBOR_DB_PATH=/r/harbor.db PYTHONPATH=/h/src /h/python -P -m harbor.cli"
 ENV = {"HARBOR_GITHUB_API_URL": "https://api.github.com", "HARBOR_GITHUB_REPOSITORY": "owner/repo",
        "HARBOR_GITHUB_TOKEN_ENV": "GH_TOKEN", "HARBOR_GIT_FETCH_URL": "https://github.com/owner/repo.git"}
 
@@ -38,7 +37,7 @@ def wired(tmp_path: Path) -> ClaudeRunner:
     (tmp_path / "wt").mkdir(exist_ok=True)
     runner = ClaudeRunner(tmp_path / "wt", model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude",
                           writable_roots=(tmp_path / "state",))
-    runner.harbor_invocation = INVOCATION
+    runner.allow_harbor = True
     runner.github_helper_invocation = builder_helper_invocation(ENV)
     return runner
 
@@ -60,17 +59,17 @@ def test_the_helper_gets_its_own_exact_permission_rule(tmp_path: Path) -> None:
     runner = wired(tmp_path)
     allow = settings(runner.command("x", run_id="run"))["permissions"]["allow"]
     assert f"Bash({runner.github_helper_invocation}:*)" in allow
-    assert f"Bash({INVOCATION}:*)" in allow
-    # Nothing broad: every Bash rule is one of the two exact invocations.
+    assert "Bash(harbor:*)" in allow
+    # Nothing broad: the only Bash rules are plain harbor and the exact helper invocation.
     assert [rule for rule in allow if rule.startswith("Bash(")] == [
-        f"Bash({INVOCATION}:*)", f"Bash({runner.github_helper_invocation}:*)"]
+        "Bash(harbor:*)", f"Bash({runner.github_helper_invocation}:*)"]
     assert TOKEN not in json.dumps(allow)
 
 
 @pytest.mark.parametrize("helper", ["/bin/helper*", "/bin/helper\nrm -rf /", "/bin/[x]"])
 def test_a_helper_a_rule_cannot_express_fails_closed(tmp_path: Path, helper: str) -> None:
     with pytest.raises(ValueError, match="GitHub helper invocation"):
-        workflow_permissions(INVOCATION, None, helper)
+        workflow_permissions(None, helper=helper)
     runner = wired(tmp_path)
     runner.github_helper_invocation = helper
     with pytest.raises(RunnerError, match="GitHub helper invocation"):

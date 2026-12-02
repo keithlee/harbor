@@ -400,16 +400,24 @@ export SAMPLE_GITHUB_TOKEN="<fine-grained-github-token>"
 that is not a variable name, or that looks like a GitHub token (`ghp_…`,
 `github_pat_…`, and so on), and does not echo it. The token stays in the
 environment and is never written to config, MCP config, the ledger, logs,
-prompts or PR text. Harbor passes builders only the variable's name
-(`HARBOR_GITHUB_TOKEN_ENV`).
+prompts or PR text. The builder's REST helper is told only the variable's
+name (`HARBOR_GITHUB_TOKEN_ENV`) and reads the value from its environment.
 
 Precedence:
 
 1. `github_token_env` is set: only that variable is read. If it is unset or
-   blank, the project has no token. Harbor does not fall back to a broader
-   `GITHUB_TOKEN` or `GH_TOKEN` that happens to be exported.
+   blank, the project has no token. Harbor's readers do not fall back to a
+   broader `GITHUB_TOKEN` or `GH_TOKEN` that happens to be exported.
 2. `github_token_env` is not set: `GITHUB_TOKEN`, then `GH_TOKEN`. This is how
    Harbor behaved before the key existed.
+
+**Known limitation:** this precedence decides which token Harbor and its
+helpers *use*, not which tokens a builder *can see*. A `GITHUB_TOKEN` or
+`GH_TOKEN` exported in the shell that runs `harbor start` still reaches every
+builder process (and its child agents) as an environment variable, even when
+`github_token_env` names a narrower token, and a builder command could read
+and use it. To keep a builder to the project's token, do not export a broader
+`GITHUB_TOKEN`/`GH_TOKEN` in the environment that starts Harbor.
 
 A whitespace-only value counts as unset in every reader.
 
@@ -560,9 +568,13 @@ Unless a statement in this document says it applies "with
   unsandboxed, and Claude Code's auto-mode classifier is the only check on
   what it runs. It can read and write anything that account can, including
   the main checkout, `.harbor/` (and so its own `[builder]` settings), the
-  project registry (`projects.md`), Harbor's ledger directory, and the
-  repository's `.git` directory (`hooks/`, `config`). It can also reach any
-  network host.
+  project registry (`projects.md`), Harbor's ledger directory, the builders'
+  `harbor` shim (`$XDG_STATE_HOME/harbor/builder-bin/<id>/harbor`), Harbor's
+  own install (its `.venv` Python and the source directory on the shim's
+  `PYTHONPATH`), the `codex` and `claude` executables on Harbor's `PATH` when
+  the account owns them (for example under `/opt/homebrew/bin` or
+  `~/.local/bin`), and the repository's `.git` directory (`hooks/`,
+  `config`). It can also reach any network host.
 - **Code Owner review does not bound it.** Branch protection with Code Owner
   review on a tracked `.harbor/` covers only changes that come through a PR.
   A builder that writes `.harbor/` in the main checkout directly is not seen
@@ -578,8 +590,8 @@ Unless a statement in this document says it applies "with
 
 **`sandbox = false` with `dontAsk` is rarely useful.** Without the sandbox
 there is no `autoAllowBashIfSandboxed`, so `dontAsk` refuses nearly every Bash
-command: only Harbor's pre-approved prefixes (the runtime invocation and the
-GitHub helper) run. Builds, tests, `git` and dev servers are refused. Use
+command: only Harbor's pre-approved prefixes (plain `harbor` and the GitHub
+helper) run. Builds, tests, `git` and dev servers are refused. Use
 `dontAsk` with `sandbox = true`.
 
 ### Claude builder file tools, extra hosts and `/tmp` (`[builder]`)
@@ -1530,7 +1542,7 @@ ticket, so polling and other tickets keep moving while a builder recovers. A
 stalled live builder is stopped through the normal cancel path (process group
 killed, run recorded as terminated) before its replacement starts. A fresh
 session receives the full launch prompt (delivery skill, current policy
-including merge authority, runtime invocation) followed by First Mate's
+including merge authority and how to run `harbor`) followed by First Mate's
 hand-off.
 
 Every action posts a `[First Mate recovery]` Linear comment, notifies the
@@ -1601,25 +1613,102 @@ Retained runs continue: the first turn after migration records a
 
 ## Delivery runtime binding
 
-Managed delivery prompts include a shell-quoted invocation that pins the
-resolved project registry, the operational ledger, the Python interpreter and
-the Harbor import path. Workflow commands and child agents use that invocation
-with the supplied project and ticket. With `[builder] sandbox = true` (and for
-Codex builders), the native sandbox includes the ledger directory for
-operational receipts and the registry remains read-only. A default Claude
-builder (sandbox off) can write both, like any other file the operator account
-can write; see [Trust model](#trust-model).
+`harbor start <project>` settles the builder environment once, and every
+builder process (and every child agent it starts) inherits it:
+
+- `HARBOR_PROJECT`: the project. `harbor workflow inspect|check|checks` use it
+  when no project is named, so builders run
+  `harbor workflow check --ticket <ID> --event pre_handoff`. An explicit
+  project argument still wins; with neither, the command fails and says so.
+- `HARBOR_PROJECTS_FILE` and `HARBOR_DB_PATH`: the absolute registry and
+  ledger this start uses.
+- `PATH`, with a Harbor-owned directory first:
+  `$XDG_STATE_HOME/harbor/builder-bin/<id>/harbor` (default
+  `~/.local/state/...`), a small `sh` script that runs this exact Harbor
+  install (its Python with `-P`, so a `harbor` package in the worktree cannot
+  shadow it) with that registry and ledger. Harbor refuses to start (and
+  refuses each builder) if that directory is inside one a builder can write:
+  the ledger directory, the worktree root, the repository's real git
+  directory, or a system temporary directory (`$TMPDIR`, `/tmp`,
+  `/var/folders`: Codex's `workspace-write` sandbox can write them, and a
+  sandboxed Claude builder can write `/tmp` with `allow_tmp`). Set
+  `XDG_STATE_HOME` to an absolute directory elsewhere; a relative value is
+  ignored, as the XDG spec says. Harbor also refuses a shim directory that
+  holds anything besides `harbor`, and rewrites the shim before each builder
+  starts.
+- `HARBOR_BIN`: the shim's absolute path.
+- The GitHub token variables (`github_token_env`, then `GITHUB_TOKEN` /
+  `GH_TOKEN`), with the values Harbor had at start (removed for builders when
+  unset then). Values are held in memory and handed only to the builder
+  process; they are never written to the shim, config, ledger, prompt or logs.
+  All three are passed, so when `github_token_env` is set, a broader
+  `GITHUB_TOKEN`/`GH_TOKEN` exported at start still reaches the builder. This
+  is a known limitation of the one-token-per-project rule (see
+  [the token precedence](#github-transport-github)); the builder's helpers
+  still use only the project's token.
+
+Harbor launches `codex` / `claude` by the absolute path it finds on its own
+`PATH`, never through the builder's `PATH`, so a `codex` or `claude` placed
+early on the builder's `PATH` is never launched in its place. That protects
+the builder CLI only from a sandboxed builder (`sandbox = true`, and Codex
+builders). A default Claude builder (sandbox off) can write user-owned
+directories on Harbor's own `PATH`, such as `/opt/homebrew/bin` or
+`~/.local/bin`, and so can replace the `codex` or `claude` Harbor launches
+next; see [Trust model](#trust-model).
+
+A running Harbor's environment does not change on its own, so in practice
+this only matters if something inside Harbor changes `os.environ`; to use a new
+registry, ledger or token, restart Harbor. Without a registry,
+`harbor start` fails closed, and a retained builder whose registry has since
+disappeared is refused with the reason. The ticket identifier stays a command
+argument, and the worktree is the builder's working directory. The prompt
+names none of these paths. With `[builder] sandbox = true` (and for Codex
+builders), the native sandbox includes the ledger directory for operational
+receipts and the registry remains read-only. A default Claude builder
+(sandbox off) can write both, like any other file the operator account can
+write, including the shim; see [Trust model](#trust-model). The shim-location
+checks above keep the shim out of reach of sandboxed builders only.
+
+**Shell startup files.** A login or interactive shell can reorder or replace
+`PATH` after Harbor sets it (macOS `path_helper` in `/etc/zprofile`, your
+`.zprofile` or `.zshrc`). Codex runs builder commands through a login shell,
+and Claude Code runs Bash from a snapshot of a login, interactive shell. So the
+prompt tells builders to compare `command -v harbor` with `printenv HARBOR_BIN`
+and, when they differ, to run the absolute shim path written out. A command
+that expands `"$HARBOR_BIN"` is refused by Claude Code's `dontAsk` mode. With
+`sandbox = true`, the written-out path is allowed (checked live with Claude
+Code 2.1.332 and the sandbox on; rerun it with
+`uv run python dev/scripts/live_claude_dontask.py`). There the sandbox's
+automatic approval is what allows it. With the sandbox off, `dontAsk` has only
+Harbor's pre-approved rules (`Bash(harbor:*)` and the GitHub helper), which an
+absolute path does not match, so expect it to be refused (not checked live).
+Under the default `auto` mode the classifier decides.
+
+`harbor doctor <project>` prints the settings (names and paths, never a token
+value) as `Builder environment:` and `Builder PATH:`, writes the same shim, and
+checks that `harbor` resolves to it and runs Harbor in `/bin/sh -c` and in your
+`$SHELL` with `-c`, `-lc` and `-ic`. It fails with
+`Builder harbor: not resolved (...)` when a startup file puts another `harbor`
+first or drops the shim; prepend to `PATH` there instead of replacing it, or
+remove the other `harbor`. Old `builder-bin/<id>` directories from earlier
+registries or installs are not cleaned up; they are small and safe to delete
+while Harbor is stopped.
 
 **Claude tool approvals.** Harbor pre-approves worktree file edits, reading the
-workflow package, and the exact runtime and GitHub helper invocations. Bash runs
-inside the OS sandbox only with `sandbox = true`; by default it runs
-unsandboxed, and under `auto` the classifier decides calls these rules do not
-pre-approve. `harbor doctor` rejects paths that cannot be
-expressed in these rules, such as paths containing wildcards or line breaks.
-Codex builders need neither: their
+workflow package (`Read(//<repo>/.harbor/workflow/**)`), plain `harbor`
+commands (`Bash(harbor:*)`, the same rule for every project) and the exact
+GitHub helper invocation. Bash runs inside the OS sandbox only with
+`sandbox = true`; by default it runs unsandboxed, and under `auto` the
+classifier decides calls these rules do not pre-approve. No setup is needed.
+`harbor doctor` prints them as `Builder permissions:` for a Claude project, and
+rejects paths that cannot be expressed in these rules, such as paths containing
+wildcards or line breaks. Codex builders need neither: their
 `workspace-write` sandbox reads anywhere and has no per-command approval.
-Verified on macOS with Claude Code 2.1.332 by running the generated command
-against a throwaway repository and worktree; not run on Linux.
+Verified on macOS: doctor, the shim in `sh`, `bash` and `zsh` (plain, login,
+interactive), and a live Claude Code 2.1.332 `dontAsk` run with Harbor's
+generated settings in which `harbor workflow inspect` and
+`harbor workflow check` were allowed. Not run on Linux, and not against a live
+Codex session.
 
 **Builder access to git metadata.** A ticket worktree's commits are stored in
 the project repository's git directory, outside the worktree. This boundary
