@@ -1,9 +1,12 @@
 """Boot the devices a ``[builder] device_proof`` builder screenshots, before it launches.
 
-The builder's Bash sandbox can reach a running emulator or simulator but must
-not start one: an emulator registers Mach services (``bootstrap_check_in``)
-and a simulator boot needs CoreSimulator writes no sandbox rule should grant.
-Harbor runs outside the sandbox, so it makes sure one Android emulator and one
+With ``[builder] sandbox = true`` the builder's Bash sandbox can reach a
+running emulator or simulator but must not start one: an emulator registers
+Mach services (``bootstrap_check_in``) and a simulator boot needs CoreSimulator
+writes no sandbox rule should grant. With the default (sandbox off) the
+builder's Bash runs with the operator account's access, so this is a
+convenience, not a boundary. Harbor runs outside any builder sandbox, so it
+makes sure one Android emulator and one
 iOS simulator are up first and tells the builder what happened, quoting the
 literal error when a boot fails.
 
@@ -155,11 +158,19 @@ def prepare_devices(platforms: Sequence[str], env: dict[str, str] | None = None,
 
 
 WEB_NOTE = (
-    "Harbor web proof: you may serve the app on 127.0.0.1 and screenshot it with Playwright inside your sandbox. "
+    "Harbor web proof: you may serve the app on 127.0.0.1 and screenshot it with Playwright from Bash. "
     "Launch Chromium with `--single-process` (for example `chromium.launch({ args: ['--single-process'] })`): "
-    "a normal launch dies with `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer...: Permission "
-    "denied (1100)`, because the sandbox does not let Chromium register its Mach service. In single-process mode "
-    "use one page and resize it (`page.setViewportSize`) between screenshots; a second browser context crashes."
+    "a normal launch inside Claude Code's Bash sandbox dies with `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer...: Permission "
+    "denied (1100)`, because that sandbox does not let Chromium register its Mach service. In single-process mode "
+    "use one page and resize it (`page.setViewportSize`) between screenshots; a second browser context crashes. "
+    # Found live in a dontAsk builder: run_in_background serves and is stoppable with TaskStop; `cmd &` and nohup
+    # leave a process that outlives the session, and pkill/lsof cannot see it from a later command.
+    "Start the dev server with the Bash tool's `run_in_background: true` parameter, bound to 127.0.0.1 (for "
+    "example `pnpm dev -H 127.0.0.1 -p 3194`; put any variables it needs in `.env.local` in the worktree, never a real secret, and do not commit it), then "
+    "poll it with `curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3194/` until it answers. Do not start "
+    "it with `&` or `nohup`: that process outlives your session, and `pkill` or `lsof` cannot find it later. When "
+    "the screenshots are done, stop it with the TaskStop tool and its background task ID; a background command "
+    "still running keeps your turn from ending."
 )
 
 
@@ -169,11 +180,11 @@ def device_note(statuses: Sequence[DeviceStatus], web: bool = False) -> str:
     lines = []
     if statuses:
         lines.append("Harbor device proof: before this turn Harbor checked, and booted where needed, one device per "
-                     "platform outside your sandbox. Do not boot, shut down or erase devices yourself.")
+                     "platform outside your session. Do not boot, shut down or erase devices yourself.")
         lines += [status.line() for status in statuses]
         if any(not status.ready for status in statuses):
             lines.append("A device that is NOT ready cannot be used this turn. Quote the error above when you report "
-                         "the missing proof as a blocker; do not work around the sandbox.")
+                         "the missing proof as a blocker; do not work around it.")
     if web:
         lines.append(WEB_NOTE)
     return "\n".join(lines)

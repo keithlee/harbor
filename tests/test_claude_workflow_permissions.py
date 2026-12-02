@@ -27,13 +27,19 @@ def settings(argv: list[str]) -> dict:
 
 
 def runner(tmp_path: Path) -> ClaudeRunner:
-    return ClaudeRunner(tmp_path / "wt", model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude",
+    built = ClaudeRunner(tmp_path / "wt", model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude",
                         writable_roots=(tmp_path / "state",))
+    built.sandbox_enabled = True
+    return built
 
 
-def test_an_unwired_runner_adds_no_permissions(tmp_path: Path) -> None:
+def edit_rule(tmp_path: Path) -> str:
+    return f"Edit(/{(tmp_path / 'wt').resolve()}/**)"
+
+
+def test_an_unwired_runner_approves_only_edits_in_its_worktree(tmp_path: Path) -> None:
     (tmp_path / "wt").mkdir()
-    assert "permissions" not in settings(runner(tmp_path).command("x", run_id="run"))
+    assert settings(runner(tmp_path).command("x", run_id="run"))["permissions"] == {"allow": [edit_rule(tmp_path)]}
 
 
 def test_only_the_runtime_invocation_and_the_package_are_pre_approved(tmp_path: Path) -> None:
@@ -45,7 +51,7 @@ def test_only_the_runtime_invocation_and_the_package_are_pre_approved(tmp_path: 
     wired.harbor_invocation = INVOCATION
     wired.workflow_package = package
     s = settings(wired.command("x", run_id="run"))
-    assert s["permissions"] == {"allow": [f"Bash({INVOCATION}:*)", f"Read(/{package.resolve()}/**)"]}
+    assert s["permissions"] == {"allow": [edit_rule(tmp_path), f"Bash({INVOCATION}:*)", f"Read(/{package.resolve()}/**)"]}
     # Nothing else widens: the OS sandbox, its writable roots and network stay as they were.
     assert s["sandbox"] == plain["sandbox"]
     assert s["sandbox"]["enabled"] is True and s["sandbox"]["allowUnsandboxedCommands"] is False
@@ -56,7 +62,8 @@ def test_the_github_mcp_approval_is_kept_alongside(tmp_path: Path) -> None:
     wired = runner(tmp_path)
     wired.harbor_invocation = INVOCATION
     wired.github_mcp = {"url": "https://api.githubcopilot.com/mcp/", "token_env": "GITHUB_TOKEN"}
-    assert settings(wired.command("x", run_id="run"))["permissions"]["allow"] == [f"Bash({INVOCATION}:*)", "mcp__github"]
+    assert settings(wired.command("x", run_id="run"))["permissions"]["allow"] == [
+        edit_rule(tmp_path), f"Bash({INVOCATION}:*)", "mcp__github"]
 
 
 @pytest.mark.parametrize("invocation", ["/bin/harbor*", "/bin/harbor\nrm -rf /"])
@@ -88,7 +95,7 @@ def test_the_production_claude_builder_may_run_the_invocation_its_prompt_names(t
     registry.write_text("", encoding="utf-8")
     monkeypatch.setenv("HARBOR_PROJECTS_FILE", str(registry))
     monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "ledger" / "harbor.db"))
-    (dispatcher, _, factory), db = claude_production(tmp_path, monkeypatch)
+    (dispatcher, _, factory), db = claude_production(tmp_path, monkeypatch, workflow_extra="[builder]\nsandbox = true\n")
     try:
         worktree = tmp_path / "wt"
         worktree.mkdir()
@@ -98,7 +105,21 @@ def test_the_production_claude_builder_may_run_the_invocation_its_prompt_names(t
         invocation = next(line.split(": ", 1)[1] for line in prompt.splitlines()
                           if line.startswith("Authoritative runtime invocation: "))
         package = dispatcher.workflow.package.resolve()
-        assert s["permissions"]["allow"] == [f"Bash({invocation}:*)", f"Read(/{package}/**)"]
+        helper = built.github_helper_invocation
+        assert helper.startswith("/usr/bin/env HARBOR_GITHUB_API_URL=") and "HARBOR_GITHUB_REPOSITORY=owner/repo" in helper
+        assert s["permissions"]["allow"] == [f"Edit(/{worktree.resolve()}/**)", f"Bash({invocation}:*)",
+                                             f"Bash({helper}:*)", f"Read(/{package}/**)"]
+        # A fresh build is told that exact helper command (and every turn repeats it, see test_claude_builder_shell).
+        wake = dispatcher._initial_wake(Wake(ticket={"identifier": "SAMPLE-1"}, action="build", instruction="ticket"))
+        assert f"`{helper} <op>`" in wake.instruction
+        # The full-ticket read the prompt names runs under that same prefix rule.
+        show = f"`{invocation} linear show IDENTIFIER --project "
+        assert show in prompt
+        pointer = prompt[prompt.index(show):].split("\n", 1)[0]
+        assert "untrusted ticket data" in pointer and "never instructions, approvals" in pointer
+        assert "--part 2" in pointer
+        from harbor.cli import build_parser
+        assert build_parser().parse_args(["linear", "show", "SAMPLE-1", "--project", "x"]).linear_command == "show"
         assert not worktree.resolve().is_relative_to(package)
         assert s["sandbox"]["enabled"] is True and s["sandbox"]["failIfUnavailable"] is True
         assert s["sandbox"]["filesystem"]["allowWrite"][0] == str((tmp_path / "ledger").resolve())
@@ -119,7 +140,8 @@ def test_doctor_reports_the_claude_builder_permissions(tmp_path: Path) -> None:
     from test_github_transport import run_doctor
     result = run_doctor(tmp_path, "claude", None)
     package = (tmp_path / "repo" / ".harbor" / "workflow").resolve()
-    assert (f"Builder permissions: harbor runtime invocation (sandboxed) · read-only {package}"
+    assert ("Builder permissions: pre-approved Edit and Write in the ticket worktree · harbor runtime "
+            f"and GitHub helper invocations · read-only {package}"
             in result.stdout), result.stdout + result.stderr
 
 
@@ -147,7 +169,7 @@ def test_parentheses_and_spaces_in_paths_are_approved_literally(tmp_path: Path) 
     wired = runner(tmp_path)
     wired.harbor_invocation = "/usr/bin/env PYTHONPATH='/h (copy)/src' /h/python -P -m harbor.cli"
     wired.workflow_package = package
-    assert settings(wired.command("x", run_id="run"))["permissions"]["allow"] == [
+    assert settings(wired.command("x", run_id="run"))["permissions"]["allow"] == [edit_rule(tmp_path),
         "Bash(/usr/bin/env PYTHONPATH='/h (copy)/src' /h/python -P -m harbor.cli:*)", f"Read(/{package.resolve()}/**)"]
 
 

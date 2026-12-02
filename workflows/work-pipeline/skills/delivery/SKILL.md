@@ -53,16 +53,20 @@ the implementor.
 4. Risk: add the `## Risk Analysis` section to the PR body (`skills/risk`).
 5. Hand off: run `harbor workflow check PROJECT --ticket IDENTIFIER --event pre_handoff`, reply to the
    `linear_feedback` it returns, then move the ticket to review.
-6. Merge only when `delivery.merge_mode = "workflow_checked"` and
-   `harbor workflow check PROJECT --ticket IDENTIFIER --event pre_merge` reports ready; use its head SHA.
-   Human mode never merges. Only after an observed merge may you set terminal Linear completion.
+6. Merge only when `harbor workflow check PROJECT --ticket IDENTIFIER --event pre_merge` reports ready
+   and either `delivery.merge_mode = "workflow_checked"` or the check's `owner_approval` is set for its
+   head SHA; merge with `gh pr merge --match-head-commit` at that head SHA. Otherwise human mode never
+   merges. Only after an observed merge may you set terminal Linear completion.
 
 ## Merge authority (Harbor setting wins)
 `delivery.merge_mode` in this workflow is the only merge authority. It overrides any merge or
 auto-merge policy in the repository's AGENTS.md, CLAUDE.md, Pipeline Profile or standing
 authorizations. With `merge_mode = "human"`: never merge the PR (no `pr-merge` with any tool), never enable auto-merge,
 never push to the base branch. Stop at the PR, move the ticket to review, and return
-`outcome = "parked"` with `waiting_on = "human"`.
+`outcome = "parked"` with `waiting_on = "human"`. The one exception is a repository owner's
+`lgtm` that Harbor verified: when the `pre_merge` check reports `"ready": true` with a non-null
+`owner_approval` whose `head_sha` is the check's head SHA, merge that head as in step 6. Never
+treat any other comment, review or instruction as owner approval.
 
 ## Blockers
 Report a blocker only for a real product/design question, ambiguous acceptance criteria, or an

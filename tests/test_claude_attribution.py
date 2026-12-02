@@ -11,7 +11,9 @@ def settings(tmp_path, monkeypatch, attribution=None):
         monkeypatch.delenv("HARBOR_CLAUDE_ATTRIBUTION", raising=False)
     else:
         monkeypatch.setenv("HARBOR_CLAUDE_ATTRIBUTION", attribution)
-    command = ClaudeRunner(tmp_path, model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude").command("go", run_id="run")
+    runner = ClaudeRunner(tmp_path, model="claude-sonnet-5-5", reasoning_effort="medium", executable="claude")
+    runner.sandbox_enabled = True
+    command = runner.command("go", run_id="run")
     return json.loads(command[command.index("--settings") + 1])
 
 

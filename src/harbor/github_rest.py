@@ -99,9 +99,10 @@ def require_https_api_url(graphql_url: str | None) -> str:
 def helper_command() -> list[str]:
     """argv that runs this helper from Harbor's own source, whatever the cwd or env.
 
-    ``python -m harbor.github_rest`` put the cwd (a builder's worktree) first
-    on sys.path, so a ``harbor/`` package written there ran instead, and the
-    rung-0 token check runs on the host with the token in its environment.
+    ``python -m harbor.github_rest`` puts the cwd (a builder's worktree) first
+    on sys.path and imports whichever ``harbor`` that interpreter has
+    installed; ``-I`` plus the bootstrap at the top of this file pin it to the
+    source Harbor is running from.
     """
 
     from pathlib import Path
@@ -110,11 +111,36 @@ def helper_command() -> list[str]:
 
 
 def helper_invocation() -> str:
-    """The exact command builders run for this helper (one source for every prompt)."""
+    """``helper_command`` as one shell string."""
 
     import shlex
 
     return shlex.join(helper_command())
+
+
+# What the helper's invocation pins: the API, the repository and the NAME of the
+# token variable, never a secret. HARBOR_GIT_DIR and HARBOR_GIT_FETCH_URL stay in
+# the builder's environment only, so an operator's clone path never has to fit
+# in a permission rule.
+BUILDER_HELPER_ENV = ("HARBOR_GITHUB_API_URL", "HARBOR_GITHUB_REPOSITORY", "HARBOR_GITHUB_TOKEN_ENV")
+
+
+def builder_helper_invocation(env: Mapping[str, str]) -> str:
+    """The exact command a builder runs for this helper, with its configuration pinned in front.
+
+    Like Harbor's CLI runtime invocation it starts with ``/usr/bin/env K=V``,
+    so a Claude builder in ``dontAsk`` mode can run it only through the exact
+    ``Bash(<this>:*)`` rule Harbor approves (harbor.runner.claude), and shell
+    initialization cannot point it at another API, repository or token. The
+    token itself is referenced by variable name only
+    (``HARBOR_GITHUB_TOKEN_ENV``); its value stays in the builder's
+    environment and never appears in this string, argv or the prompt.
+    """
+
+    import shlex
+
+    pinned = [f"{name}={env[name]}" for name in BUILDER_HELPER_ENV if str(env.get(name) or "").strip()]
+    return shlex.join(["/usr/bin/env", *pinned, *helper_command()])
 
 
 def token_env_name(env: Mapping[str, str], preferred: str | None = None) -> str | None:

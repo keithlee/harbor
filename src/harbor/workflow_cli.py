@@ -11,6 +11,7 @@ import httpx
 from harbor.config.workflow import load_workflow
 from harbor.hooks import execute_event
 from harbor.workflow_store import bind, record
+from harbor.safe_git import UnsafeGitDirectory, run_worktree_git
 
 WORKFLOW_CHECK_TOKEN_HELP = (
     "workflow check cannot read GitHub: {problem}. It uses the project's GitHub token: inside a "
@@ -78,7 +79,9 @@ def _attach_retained_worktree(config, db, ticket):
             "then run workflow checks from it"
         ) from exc
     try:
-        head = subprocess.run(["git","-C",str(worktree.path),"rev-parse","--verify","HEAD"],check=True,capture_output=True,text=True).stdout.strip()
+        head = run_worktree_git(worktree.path, worktree.repo, "rev-parse", "--verify", "HEAD", check=True).stdout.strip()
+    except UnsafeGitDirectory as exc:
+        raise ValueError(f"the retained worktree for {ticket} is not a worktree of {worktree.repo} ({_one_line(exc)})") from exc
     except subprocess.CalledProcessError as exc:
         raise ValueError(
             f"the retained worktree for {ticket} has no readable HEAD commit "
@@ -171,8 +174,11 @@ async def fresh_context(config, db, ticket_id, run, event):
         from harbor.risk_evidence import merge_risk
         feedback_digest = hashlib.sha256(json.dumps([raw.get("comments"),fact.get("comments")],sort_keys=True).encode()).hexdigest()
         risk = merge_risk(db.connection,config.name,ticket_id,run["id"],raw,fact)
-        sandbox_change, sandbox_why = None, []
+        sandbox_change, sandbox_why, approval = None, [], None
         if event == "pre_merge":
+            # From the receipt Harbor recorded when it observed the comment and
+            # the comments it just fetched from GitHub, never from the worktree.
+            approval = processor.verified_owner_approval(ticket, fact)
             # GitHub's own head and base SHAs, never local refs a builder could forge.
             # The git dir, fetch URL and token come from Harbor's project config and
             # environment, never from the worktree, whose .git file and config the builder can rewrite.
@@ -189,7 +195,8 @@ async def fresh_context(config, db, ticket_id, run, event):
                 "hold":bool(inactive_merge or ticket["hold"] or ticket["blocked_by"] or ticket["state_type"] == "canceled"),
                 "facts":fact,"gaps":processor.handoff_gaps(ticket,fact["url"],head_sha=fact.get("head_sha")),
                 "linear_feedback":linear_feedback,"feedback_digest":feedback_digest,"risk":risk,
-                "builder_sandbox_change":sandbox_change,"builder_sandbox_detail":"; ".join(sandbox_why)}
+                "builder_sandbox_change":sandbox_change,"builder_sandbox_detail":"; ".join(sandbox_why),
+                "owner_merge_approval":approval}
     finally:
         await linear.close()
         await github.close()
@@ -230,8 +237,23 @@ async def execute(args, config, db):
     for result in results:
         record(db.connection,result)
     blocked = any(r["blocking"] for r in results)
+    approval = None
+    if args.event == "pre_merge":
+        from harbor.readiness import evaluate, owner_approval
+        approval = owner_approval(context)
     if args.event == "pre_merge" and workflow.config["delivery"]["merge_mode"] == "human":
-        blocked = True
+        if approval is None:
+            blocked = True
+        else:
+            # The owner approved this head, which lifts human merge mode. The
+            # fact gates (fresh, hold, mergeable, CI, feedback when required)
+            # are evaluated here too, so a project that turned off or replaced
+            # its readiness hook cannot merge on the approval alone.
+            gate = evaluate(workflow.config, context)
+            if gate["status"] != "pass":
+                blocked = True
+                results = [*results, {"hook": "owner_approval", "mode": "required", "head_sha": context.get("head_sha"),
+                                      "status": "fail", "blocking": True, "reason": gate["reason"]}]
     if args.event == "pre_merge":
         # Enforced here as well as in harbor.readiness, so a project that replaces
         # its readiness hook still cannot auto-merge a [builder] sandbox change.
@@ -243,5 +265,5 @@ async def execute(args, config, db):
             results = [*results, {"hook": "builder_sandbox", "mode": "required", "head_sha": context.get("head_sha"),
                                   "status": "fail", "blocking": True,
                                   "reason": f"{reasons[0]} ({detail})" if detail else reasons[0]}]
-    print(json.dumps({"ready":not blocked,"event":args.event,"head_sha":context["head_sha"],"linear_feedback":context.get("linear_feedback",[]),"feedback_digest":context.get("feedback_digest"),"results":results,"enforcement":"workflow_checked"},indent=2))
+    print(json.dumps({"ready":not blocked,"event":args.event,"head_sha":context["head_sha"],"linear_feedback":context.get("linear_feedback",[]),"feedback_digest":context.get("feedback_digest"),"owner_approval":approval,"results":results,"enforcement":"workflow_checked"},indent=2))
     return int(blocked)
