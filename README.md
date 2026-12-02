@@ -434,14 +434,19 @@ recorded creating for the ticket (never a path named in the builder's
 output), against that recorded base commit (local refs such as
 `origin/main` are builder-writable and are not trusted). The worktree's
 `HEAD` is the builder's to move, so Harbor also diffs the base against the
-head of every PR linked to the ticket, as GitHub reports it, fetching that
-commit from the configured remote when it is not local. It counts committed,
-staged, unstaged and untracked changes; both names of a rename; non-ASCII
-names exactly as stored; and untracked files under a protected pattern even
-when a `.gitignore` hides them. An index entry flagged `assume-unchanged` or
-`skip-worktree` hides its edits from git, so any such entry counts as a
-protected change, and cleanup keeps a worktree that has one. The builder's own
-path claims only add to this.
+head of every PR linked to the ticket, as GitHub reports it. The object store
+is shared with the builder, so that diff never reads a local object: Harbor
+fetches the base and the head (commits and trees only) from the configured
+remote into a private, empty repository and diffs them there. It counts
+committed, staged, unstaged and untracked changes; both names of a rename;
+non-ASCII names exactly as stored; and untracked files under a protected
+pattern even when a `.gitignore` hides them. The worktree's index is the
+builder's file too, so the work tree is compared by content through a fresh
+index of the base tree, never through the index's cached stat data. An index
+entry flagged `assume-unchanged` or `skip-worktree` counts as a protected
+change, and cleanup keeps a worktree that has one. The builder's own path
+claims (`path`, `file`, `paths`, `files`, `touched_paths`, `touchedFiles`) only
+add to this: each key counts, so none can stand in for what Harbor observed.
 
 The ladder fails closed, reporting to the operator, when it cannot observe the
 changes: no recorded worktree, a missing worktree, a run naming any other
