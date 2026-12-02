@@ -521,10 +521,24 @@ refuses to write or delete the files it protects (`.gitmodules`, `.idea/`,
 (`ERR_PNPM_EPERM ... .gitmodules, Operation not permitted`). The worktree then
 cannot run until a person reinstalls outside the sandbox.
 
-So Harbor installs. It runs the project's `install_command` (from
-`pipeline.md`) when it creates a worktree. Before each builder turn after
-that, Claude and Codex alike and only after the launch is authorized, it runs
-the command again when either of these holds:
+This hits a Claude builder with `[builder] sandbox = true`. It also hits a
+Codex builder, whose `workspace-write` sandbox cannot write `~/.npm`, so
+`npm install` fails there. A Claude builder with the Bash sandbox off (the
+default) can install for itself.
+
+Harbor can install instead. This is opt-in per project, in
+`<repo>/.harbor/workflow/workflow.toml`:
+
+```toml
+[builder]
+pre_turn_install = true   # absent or false: off
+```
+
+Without it nothing changes: Harbor runs the project's `install_command` (from
+`pipeline.md`) once, when it creates a worktree, unsandboxed, as before. With
+it, Harbor runs that creation-time install in its install sandbox (below), and
+before each builder turn after that, Claude and Codex alike and only after the
+launch is authorized, it runs the command again when either of these holds:
 
 - a dependency input changed since Harbor's last install. Inputs are matched
   case-insensitively at any depth: `package.json`, lockfiles, `.npmrc`,
@@ -540,7 +554,7 @@ Harbor records the hashes per worktree in its own SQLite ledger
 (`Harbor: dependencies for <ticket>: ...`). The builder's prompt says what
 Harbor did and tells the builder not to run install commands itself.
 
-**Every install runs in Harbor's install sandbox.** An install runs code that
+**With the opt-in, every install runs in Harbor's install sandbox.** An install runs code that
 the worktree chooses. That includes lifecycle scripts and any file they call,
 `.pnpmfile.cjs`, `.npmrc` settings such as `git=` and `node-options=`, and
 whatever packages it fetches. The builder can edit all of it. Hashing inputs
@@ -589,9 +603,13 @@ the worktree (`husky install`) cannot. The first sandboxed install downloads
 packages into Harbor's own cache instead of reusing yours.
 
 **Linux.** There is no install sandbox there. Harbor refuses the pre-turn
-reinstall with a `dependency_install` blocker that says to install by hand. The
+reinstall with a `dependency_install` blocker that says to install by hand, and
+`harbor doctor` reports the opt-in as not working on that host. The
 creation-time install still runs uncontained on the base branch's files, with
 Harbor's credentials removed.
+
+`harbor doctor PROJECT` prints a `Dependency installs:` line that says whether
+the pre-turn reinstall is on and which install sandbox it uses.
 
 If the install fails or is refused, Harbor does not start the turn. The run is
 `blocked` with a `dependency_install` blocker whose evidence is the literal
@@ -599,8 +617,9 @@ error. Rung-0 remediation never acts on that kind. The ladder escalates it
 once, and the wake is not replayed every poll. Fix the cause, then answer the
 blocker (`/answer` or a ticket comment), and Harbor installs again before the
 resumed turn. When a builder itself reports `Cannot find module`, rung 0 runs
-no package manager. It marks the worktree for a reinstall, which the resumed
-turn's sandboxed install performs.
+no package manager. With the opt-in it marks the worktree for a reinstall,
+which the resumed turn's sandboxed install performs. Without it, rung 0 reports
+that it could not fix the blocker, and the ladder escalates to you.
 
 `install_command: none` turns off both installs. An unset `install_command` is
 not "none": `harbor start` requires an explicit value, and `WorktreeManager`
@@ -826,9 +845,10 @@ needs and keeps the delivery instructions opaque.
   other paths). With the Bash sandbox enabled, `allowed_domains` adds approved network hosts and
   `allow_tmp` grants writes to the shared temp directory.
 - The project's `install_command` runs outside the builder sandbox when a
-  worktree is created. It runs again before a builder turn when the dependency
-  inputs changed or `node_modules` is missing. On macOS every such install runs
-  in Harbor's own `sandbox-exec` install sandbox. That sandbox has no
+  worktree is created. With `[builder] pre_turn_install = true` it also runs
+  before a builder turn when the dependency inputs changed or `node_modules`
+  is missing, and on macOS every such install, the creation-time one
+  included, runs in Harbor's own `sandbox-exec` install sandbox. That sandbox has no
   credential reads, writes only to the worktree and Harbor's private caches,
   no git metadata, and no keychain, LaunchServices or launchd. On Linux the
   pre-turn reinstall is refused.

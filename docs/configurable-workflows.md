@@ -783,8 +783,9 @@ depends on whether the project tracks `.harbor/`:
   - the project's `install_command`, which runs unsandboxed in every new
     worktree. A low-risk PR that only adds a `postinstall` to `package.json`
     can edit `<repo_path>/.harbor/workflow/workflow.toml`, auto-merge, and
-    widen the grant on the next worktree. It also runs before a builder turn
-    when the dependency inputs changed (see
+    widen the grant on the next worktree. With `[builder] pre_turn_install =
+    true` it also runs before a builder turn when the dependency inputs
+    changed (see
     [Dependency installs](#dependency-installs-before-each-turn-install_command)).
     On macOS that reinstall, like the creation-time install, runs in Harbor's
     install sandbox, which cannot write the main checkout, `.harbor/` or git
@@ -937,10 +938,11 @@ untracked `.harbor/`:
   which `git` and which Harbor code run, and which git dir they read;
 - anything Harbor runs outside the sandbox that a merged PR controls (the
   `install_command`, git hooks), or that the builder's own worktree controls
-  (the `install_command` before a turn, which on macOS runs in Harbor's
-  install sandbox and on Linux is refused), and, with `sandbox = true`, the
-  `ios` and `android` escapes. These can edit the main checkout directly, so
-  branch protection does not stop them either;
+  (with `[builder] pre_turn_install = true`, the `install_command` before a
+  turn, which on macOS runs in Harbor's install sandbox and on Linux is
+  refused), and, with `sandbox = true`, the `ios` and `android` escapes.
+  These can edit the main checkout directly, so branch protection does not
+  stop them either;
 - Harbor's own owner-approved-merge instruction
   (`src/harbor/pr_events.py`), which tells the builder to merge with
   `gh pr merge --match-head-commit`. That command does not go through
@@ -1012,8 +1014,30 @@ models and policy (including `merge_mode`) reach the builder, and Harbor records
 ## Dependency installs before each turn (`install_command`)
 
 `install_command` in `pipeline.md` is the project's dependency install, for
-example `pnpm install` or `uv sync`. Harbor runs it outside the builder
-sandbox in two places, and on macOS both run in Harbor's own install sandbox:
+example `pnpm install` or `uv sync`. By default Harbor runs it once, outside
+the builder sandbox and unsandboxed, when it creates a worktree.
+
+The pre-turn reinstall is opt-in per project, in
+`<repo>/.harbor/workflow/workflow.toml`:
+
+```toml
+[builder]
+pre_turn_install = true   # absent or false: off; any other value fails closed
+```
+
+**Who needs it.** A builder that cannot install for itself:
+
+- a Claude builder with `[builder] sandbox = true`. Claude Code's sandbox
+  cannot write `.gitmodules`, `.idea/` and similar files deep in
+  `node_modules` (see below);
+- a Codex builder. Its `workspace-write` sandbox cannot write the npm cache in
+  `~/.npm`, so `npm install` fails with `EPERM` there.
+
+A Claude builder with the Bash sandbox off (the default since #69) can run its
+own installs and does not need it.
+
+With the opt-in, Harbor runs the command in two places, and on macOS both run
+in Harbor's own install sandbox:
 
 1. **When it creates a worktree** (`WorktreeManager.install`), on the base
    branch's files. Harbor then records the worktree's dependency inputs.
@@ -1043,8 +1067,8 @@ successful install does not cause a reinstall every turn. The input list
 decides only *when* to reinstall. It is not a security boundary: the sandbox
 below is.
 
-A worktree created before this feature has no record, so it gets one sandboxed
-reinstall on its first turn after the upgrade. Because Harbor's pnpm store is
+A worktree created before the project opted in has no record, so it gets one
+sandboxed reinstall on its first turn after opting in. Because Harbor's pnpm store is
 new, pnpm may first purge and rebuild `node_modules`
 (`npm_config_confirm_modules_purge=false`).
 
@@ -1157,7 +1181,7 @@ boundary. Any other value fails closed.
 
 **Linux and hosts without `sandbox-exec`.** There is no install sandbox, so the
 pre-turn reinstall is refused with a `dependency_install` blocker: install by
-hand outside the sandbox, then answer it, or set `install_command: none`. The
+hand outside the sandbox, then answer it, or remove `pre_turn_install`. The
 creation-time install still runs uncontained on the base branch's files, with
 Harbor's credentials removed, as Harbor did before.
 
@@ -1183,8 +1207,11 @@ and Harbor installs again before the resumed turn.
 package manager. In Harbor's ledger, under the ledger's own lock, it marks the
 run's worktree (a linked worktree only) as needing a reinstall, then resumes.
 The resumed turn's sandboxed pre-turn install does the reinstall with the
-project's `install_command`. With `install_command: none` nothing reinstalls,
-and the rung-0 attempt limit stops the retries. The other rung-0 commands,
+project's `install_command`. When Harbor has no install record for the
+worktree (no `pre_turn_install`, or `install_command: none`), nothing would
+reinstall, so rung 0 reports that it did not clear the blocker and the ladder
+escalates it. Turning the opt-in off drops the worktree's record on its next
+turn. The other rung-0 commands,
 `gh auth status` and `adb start-server`, keep Harbor's environment, because
 `gh auth status` must see Harbor's credentials. Each runs by absolute path from
 Harbor's `PATH`, with empty, relative and worktree entries removed, in a private
@@ -1201,8 +1228,15 @@ temporary directory.
   `GITHUB_` or `GH_` variable whose name contains `TOKEN`, `KEY`, `SECRET`,
   `PASSWORD` or `CREDENTIAL`.
 
-**Turning it off.** `install_command: none` turns off both installs and leaves
-builder turns unchanged. An unset `install_command` is not "none": `harbor
+**`harbor doctor`.** It prints one `Dependency installs:` line: the command
+and when it runs, whether the pre-turn reinstall is on, and the install sandbox
+it uses. When `pre_turn_install = true` on a host without `sandbox-exec`
+(Linux), every pre-turn reinstall would be refused, so doctor says so and
+reports the project as not ready.
+
+**Turning it off.** Remove `pre_turn_install` (or set it to `false`) to go back
+to the creation-time install alone. `install_command: none` turns off both
+installs and leaves builder turns unchanged. An unset `install_command` is not "none": `harbor
 start` refuses to run without an explicit value, and `WorktreeManager` fills in
 `pnpm install` when it is constructed without one.
 
