@@ -314,6 +314,13 @@ These check fields, characters and ledger state, not meaning.
   `waiting_on = "human"` is not auto-accepted. The answer does not authorize a
   merge: `merge_mode` and `auto_merge_risks` in `pre_merge` readiness are
   unchanged, and the answer text says so.
+- **Decision validators.** The project's `blocker` hooks (the bundled
+  `decision_policy`, and any you add) run on option 1 as the decision, with
+  the citation `harbor:auto-accept-first-option:escalation-<id>`, exactly as
+  they run on a rung-1 answer. If a required hook blocks it, or blocked the
+  rung-1 answer for the same blocker, option 1 is not auto-accepted. First
+  Mate has no hooks of its own: it auto-accepts only when the ladder recorded
+  a passing validator result for the same blocker.
 - **Per-run cap.** At most `max_auto_accepts` auto-accepts per builder run,
   counting attempts that were not delivered.
 - **First Mate binding.** The ladder records its protected-path and

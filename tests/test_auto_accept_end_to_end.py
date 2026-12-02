@@ -54,6 +54,7 @@ def _build(tmp_path):
     ladder = UnblockLadder(db, linear=linear, resumer=supervisor.resume_session, notifier=notify,
                            remediation_executor=lambda command: False, repo_path=worktree)
     ladder.workflow = supervisor.dispatcher.workflow
+    ladder.workflow_project = "Sample"  # as ``harbor start`` sets it; hook receipts need it
     supervisor.unblock_ladder = ladder
     notices: list[str] = []
 
@@ -249,14 +250,14 @@ def test_first_mate_rechecks_reported_paths_itself(tmp_path):
     try:
         value = {**BLOCKER, "touched_paths": ["infra/deploy.yml"]}
         row = db.record_escalation("HAN-86", "run-HAN-86", value["kind"], value["question"], 2, status="open")
-        auto_accept.record_eligibility(db, row["id"], value, protected=False, human_decisions=False)
+        auto_accept.record_eligibility(db, row["id"], value, protected=False, human_decisions=False, validators="passed")
         case = recovery.Case("Demo", "HAN-86", "run-HAN-86", "blocked", "blocked", value)
         decision = recovery.apply_auto_accept(db, case, {"action": "escalate", "reason": "r"}, AutoAcceptPolicy(),
                                               protected_paths=("infra/**",))
         assert decision["action"] == "escalate" and "protected path" in decision["reason"]
         mentioned = {**BLOCKER, "options": ["Use the short wording from infra/deploy.yml", OPTIONS[1]]}
         row = db.record_escalation("HAN-86", "run-HAN-86", mentioned["kind"], mentioned["question"], 2, status="open")
-        auto_accept.record_eligibility(db, row["id"], mentioned, protected=False, human_decisions=False)
+        auto_accept.record_eligibility(db, row["id"], mentioned, protected=False, human_decisions=False, validators="passed")
         case = recovery.Case("Demo", "HAN-86", "run-HAN-86", "blocked", "blocked", mentioned)
         decision = recovery.apply_auto_accept(db, case, {"action": "escalate", "reason": "r"}, AutoAcceptPolicy(),
                                               protected_paths=("infra/**",))
@@ -341,7 +342,7 @@ def test_first_mate_recheck_is_not_shadowed_by_an_empty_paths_key(tmp_path):
     try:
         value = {**BLOCKER, "paths": [], "touched_paths": ["infra/deploy.yml"]}
         row = db.record_escalation("HAN-86", "run-HAN-86", value["kind"], value["question"], 2, status="open")
-        auto_accept.record_eligibility(db, row["id"], value, protected=False, human_decisions=False)
+        auto_accept.record_eligibility(db, row["id"], value, protected=False, human_decisions=False, validators="passed")
         case = recovery.Case("Demo", "HAN-86", "run-HAN-86", "blocked", "blocked", value)
         decision = recovery.apply_auto_accept(db, case, {"action": "escalate", "reason": "r"}, AutoAcceptPolicy(),
                                               protected_paths=("infra/**",))

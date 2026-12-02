@@ -500,7 +500,11 @@ def apply_auto_accept(db: Any, case: Case, decision: Mapping[str, Any], policy: 
     assessment = auto_accept.assess(db, case.ticket, case.run_id, case.blocker, policy,
                                     parked_for_human=case.parked_for_human,
                                     protected=bool(protected_now or (trusted and trusted["protected"])),
-                                    human_decisions=bool(human_decisions or (trusted and trusted["human_decisions"])))
+                                    human_decisions=bool(human_decisions or (trusted and trusted["human_decisions"])),
+                                    # First Mate has no blocker hooks of its own: only the ladder's
+                                    # passing validator result for this same blocker counts.  Without
+                                    # trusted facts ``doubt`` is set and refuses below, with its reason.
+                                    validators=trusted["validators"] if trusted else "passed")
     if assessment.status == "not_applicable":
         return decision
     if assessment.accepted and doubt:

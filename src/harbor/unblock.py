@@ -469,6 +469,11 @@ def _nul_paths(output: str) -> list[str]:
     return [item for item in output.split("\0") if item]
 
 
+def _has_blocker_hooks(workflow: Any) -> bool:
+    hooks = (getattr(workflow, "config", None) or {}).get("hooks", {}) if workflow else {}
+    return any(hook.get("event") == "blocker" and hook.get("mode") != "off" for hook in hooks.values())
+
+
 def _observed_changed_paths(worktree: Path, base_branch: str, *, repo: str | Path | None = None) -> list[str]:
     """Every changed, staged, untracked and branch path in ``worktree``, exactly.
 
@@ -1485,6 +1490,9 @@ class UnblockLadder:
         # adapter returns a hand-built TriageResult rather than going through
         # ``triage``'s validator.
         workflow = getattr(self, "workflow", None)
+        # A required validator that blocked an automatic answer for this
+        # blocker keeps it with a human: auto-accept must not route around it.
+        rung_one_validator_blocked = False
         if workflow and triage_result.resolved:
             from harbor.hooks import execute_event
             from harbor.workflow_store import record
@@ -1494,6 +1502,7 @@ class UnblockLadder:
             for receipt in receipts:
                 record(self.db.connection,receipt)
             if any(receipt["blocking"] for receipt in receipts):
+                rung_one_validator_blocked = True
                 triage_result = TriageResult("escalate",reason="configured decision validator blocked resolution")
         if triage_result.resolved and triage_result.citation.strip() and triage_result.answer.strip():
             escalation = self._decide(
@@ -1569,16 +1578,32 @@ class UnblockLadder:
             blocker_value, protected_paths=protected_patterns, repo_path=authority_repo,
         ) or _mentions_protected_path(blocker_value, protected_patterns, authority_repo)
         human_decisions = self.policy.decision_mode == "human"
-        auto_accept_policy.record_eligibility(
-            self.db, escalation_id, reported_blocker, protected=protected_now or not observed_paths,
-            human_decisions=human_decisions,
-        )
+        validators = "blocked" if rung_one_validator_blocked else "passed"
         assessment = auto_accept_policy.assess(
             self.db, ticket_id, run_id, blocker_value, self._auto_accept(),
             parked_for_human=_is_parked_for_human(final),
             protected=protected_now,
             human_decisions=human_decisions,
             paths_unknown=not observed_paths,
+            validators=validators,
+        )
+        if not rung_one_validator_blocked and _has_blocker_hooks(workflow):
+            # Option 1 is an automatic answer too: it goes through the same
+            # configured decision validators as a rung-1 answer.  They run only
+            # for an answer Harbor would otherwise give; anything else stays
+            # ``unchecked``, which First Mate also refuses.
+            validators = "unchecked"
+            if assessment.accepted:
+                validators = await self._validate_auto_accept(
+                    workflow, ticket_id, run_id, blocker_value, escalation_id, assessment.option, authority_repo,
+                )
+                if validators != "passed":
+                    assessment = auto_accept_policy.Assessment(
+                        "refused", assessment.option, assessment.method, auto_accept_policy.VALIDATOR_BLOCKED_REASON,
+                    )
+        auto_accept_policy.record_eligibility(
+            self.db, escalation_id, reported_blocker, protected=protected_now or not observed_paths,
+            human_decisions=human_decisions, validators=validators,
         )
         if assessment.accepted and escalation_id is not None and run_id:
             accepted = await self._auto_accept_first_option(
@@ -1644,6 +1669,34 @@ class UnblockLadder:
             reason=reason,
             escalation=escalation,
         )
+
+    async def _validate_auto_accept(
+        self,
+        workflow: Any,
+        ticket_id: str,
+        run_id: str,
+        blocker_value: Mapping[str, Any],
+        escalation_id: Any,
+        option: str,
+        authority_repo: Path | None,
+    ) -> str:
+        """Run the project's ``blocker`` hooks on option 1; ``passed`` or ``blocked``."""
+
+        from harbor.hooks import execute_event
+        from harbor.workflow_store import record
+
+        decision = {
+            "answer": option,
+            "citation": f"{auto_accept_policy.AUTO_ACCEPT_CITATION}:escalation-{escalation_id}",
+            "reason": "the builder recommended its own first option (structured recommended_option_index = 0); "
+                      "auto-accept-first-option policy",
+        }
+        context = {"project": getattr(self, "workflow_project", None), "ticket": ticket_id, "run_id": run_id,
+                   "blocker": blocker_value, "decision": decision}
+        receipts = await execute_event(workflow, "blocker", context, cwd=authority_repo)
+        for receipt in receipts:
+            record(self.db.connection, receipt)
+        return "blocked" if any(receipt["blocking"] for receipt in receipts) else "passed"
 
     async def _auto_accept_first_option(
         self,

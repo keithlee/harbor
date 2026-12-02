@@ -508,6 +508,7 @@ def assess(
     protected: bool = False,
     human_decisions: bool = False,
     paths_unknown: bool = False,
+    validators: str = "passed",
 ) -> Assessment:
     if not policy.enabled:
         return Assessment("not_applicable", reason=f"auto-accept is off ({policy.disabled_by or SETTING})")
@@ -530,6 +531,13 @@ def assess(
             "refused", option, choice.method,
             "Harbor could not observe the worktree's changed paths (no git worktree), so whether a protected "
             "path is touched is unknown",
+        )
+    if validators == "blocked":
+        return Assessment("refused", option, choice.method, VALIDATOR_BLOCKED_REASON)
+    if validators != "passed":
+        return Assessment(
+            "refused", option, choice.method,
+            "Harbor has no passing result from the project's decision validators for option 1",
         )
     if parked_for_human:
         return Assessment(
@@ -714,6 +722,17 @@ def blocker_digest(blocker: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+# What the project's ``blocker`` hooks said about answering with option 1:
+# ``passed`` (every required hook passed, or none is configured), ``blocked``
+# (a required hook blocked option 1, or the rung-1 answer for this blocker),
+# or ``unchecked`` (Harbor did not run them).  Only ``passed`` may be
+# auto-accepted.
+VALIDATOR_STATES = ("passed", "blocked", "unchecked")
+
+
+VALIDATOR_BLOCKED_REASON = "a required decision validator blocked it (the project's blocker hooks)"
+
+
 def _eligibility_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         """CREATE TABLE IF NOT EXISTS auto_accept_assessments (
@@ -721,21 +740,32 @@ def _eligibility_schema(connection: sqlite3.Connection) -> None:
             blocker_digest TEXT NOT NULL,
             protected INTEGER NOT NULL,
             human_decisions INTEGER NOT NULL,
-            at TEXT NOT NULL
+            at TEXT NOT NULL,
+            validators TEXT NOT NULL DEFAULT 'unchecked'
         )"""
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(auto_accept_assessments)")}
+    if "validators" not in columns:  # a ledger written by an earlier build of this feature
+        connection.execute(
+            "ALTER TABLE auto_accept_assessments ADD COLUMN validators TEXT NOT NULL DEFAULT 'unchecked'"
+        )
 
 
 def record_eligibility(
     db: Any, escalation_id: Any, blocker: Mapping[str, Any], *, protected: bool, human_decisions: bool,
+    validators: str = "unchecked",
 ) -> None:
-    """Store the ladder's protected-path and decision-mode facts for one escalation and blocker.
+    """Store the ladder's protected-path, decision-mode and validator facts for one escalation and blocker.
 
-    First Mate has no protected-path configuration or worktree diff of its
-    own, so it reads these facts instead of re-deriving them from a reason
-    string.  An escalation without a row, or whose row was recorded for a
-    different blocker, is never auto-accepted by First Mate.
+    First Mate has no protected-path configuration, worktree diff or blocker
+    hooks of its own, so it reads these facts instead of re-deriving them
+    from a reason string.  An escalation without a row, or whose row was
+    recorded for a different blocker, is never auto-accepted by First Mate,
+    and neither is one whose ``validators`` is not ``passed``.
     """
+
+    if validators not in VALIDATOR_STATES:
+        raise ValueError(f"unknown validator state {validators!r}")
 
     connection = _connection(db)
     if connection is None or escalation_id is None:
@@ -745,8 +775,9 @@ def record_eligibility(
         _eligibility_schema(connection)
         connection.execute(
             "INSERT OR REPLACE INTO auto_accept_assessments(escalation_id, blocker_digest, protected, "
-            "human_decisions, at) VALUES (?,?,?,?,?)",
-            (int(escalation_id), blocker_digest(blocker), int(bool(protected)), int(bool(human_decisions)), now),
+            "human_decisions, at, validators) VALUES (?,?,?,?,?,?)",
+            (int(escalation_id), blocker_digest(blocker), int(bool(protected)), int(bool(human_decisions)), now,
+             validators),
         )
 
 
@@ -758,12 +789,15 @@ def eligibility(db: Any, escalation_id: Any) -> dict[str, Any] | None:
         return None
     _eligibility_schema(connection)
     row = connection.execute(
-        "SELECT blocker_digest, protected, human_decisions FROM auto_accept_assessments WHERE escalation_id = ?",
+        "SELECT blocker_digest, protected, human_decisions, validators FROM auto_accept_assessments "
+        "WHERE escalation_id = ?",
         (int(escalation_id),),
     ).fetchone()
     if row is None:
         return None
-    return {"blocker_digest": str(row[0]), "protected": bool(row[1]), "human_decisions": bool(row[2])}
+    validators = str(row[3]) if row[3] in VALIDATOR_STATES else "unchecked"
+    return {"blocker_digest": str(row[0]), "protected": bool(row[1]), "human_decisions": bool(row[2]),
+            "validators": validators, "validator_blocked": validators != "passed"}
 
 
 MERGE_NOTE = (

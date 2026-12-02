@@ -692,7 +692,7 @@ def test_run_result_schema_carries_recommended_option_index():
 
 def _case(db, value, *, run_id="builder-session"):
     row = db.record_escalation("SAMPLE-7", run_id, value["kind"], value["question"], 2, status="open")
-    auto_accept.record_eligibility(db, row["id"], value, protected=False, human_decisions=False)
+    auto_accept.record_eligibility(db, row["id"], value, protected=False, human_decisions=False, validators="passed")
     return recovery.Case("Sample", "SAMPLE-7", run_id, "blocked", "blocked", value, linear_id="linear-7")
 
 
@@ -1258,5 +1258,124 @@ def test_a_failed_ladder_resume_clears_the_auto_accepted_answer(tmp_path):
         assert len(harness.linear.comments) == 1
         assert "auto-accepted option 1" not in harness.linear.comments[0][1]
         assert "could not be resumed" in harness.linear.comments[0][1]
+    finally:
+        harness.db.close()
+
+
+# --------------------------------------------------------------------------
+# Required blocker validators (PR #62 review: Codex P1, unblock.py)
+# --------------------------------------------------------------------------
+
+_HOOK_SCRIPT = (
+    "import json, os, sys\n"
+    "payload = json.load(sys.stdin)\n"
+    "log = os.environ.get('HARBOR_TEST_HOOK_LOG')\n"
+    "if log:\n"
+    "    open(log, 'a').write(json.dumps(payload['decision']) + '\\n')\n"
+    "citation = payload['decision'].get('citation') or ''\n"
+    "verdict = os.environ.get('HARBOR_TEST_HOOK_VERDICT', 'fail')\n"
+    "if verdict == 'only_auto_accept':\n"
+    "    verdict = 'pass' if citation.startswith('harbor:auto-accept-first-option:') else 'fail'\n"
+    "print(json.dumps({'status': verdict, 'reason': 'test validator ' + verdict}))\n"
+)
+
+
+def _validated_workflow(tmp_path, mode="required"):
+    """The bundled workflow plus one ``blocker`` hook driven by env vars."""
+
+    path = config(tmp_path)
+    script = path.parent / "scripts" / "test_validator.py"
+    script.write_text(_HOOK_SCRIPT)
+    path.write_text(path.read_text() + (
+        "\n[hooks.test_validator]\n"
+        'event = "blocker"\n'
+        f'mode = "{mode}"\n'
+        'executor = "script"\n'
+        'command = ["python3", "scripts/test_validator.py"]\n'
+        'protocol = "json"\n'
+        "timeout_seconds = 15\n"
+    ))
+    return load_workflow(path)
+
+
+def _validated_harness(tmp_path, monkeypatch, verdict, **ladder):
+    log = tmp_path / "hook.log"
+    monkeypatch.setenv("HARBOR_TEST_HOOK_LOG", str(log))
+    monkeypatch.setenv("HARBOR_TEST_HOOK_VERDICT", verdict)
+    harness = Harness(tmp_path, **ladder)
+    harness.ladder.workflow = _validated_workflow(tmp_path)
+    harness.ladder.workflow_project = "Sample"
+    return harness, log
+
+
+def test_a_required_blocker_validator_that_rejects_option_1_keeps_the_escalation(tmp_path, monkeypatch):
+    harness, log = _validated_harness(tmp_path, monkeypatch, "fail")
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "park" and harness.resumed == [] and harness.receipts() == []
+        assert harness.db.escalations()[-1]["status"] == "open"
+        assert "a required decision validator blocked it" in harness.linear.comments[-1][1]
+        decisions = [json.loads(line) for line in log.read_text().splitlines()]
+        assert decisions and decisions[-1]["answer"] == OPTIONS[0]
+        assert decisions[-1]["citation"].startswith("harbor:auto-accept-first-option:escalation-")
+        # First Mate later sees the same escalation and must not answer it either.
+        escalation_id = harness.db.escalations()[-1]["id"]
+        assert auto_accept.eligibility(harness.db, escalation_id)["validator_blocked"] is True
+        case = recovery.Case("Sample", "SAMPLE-7", "builder-session", "blocked", "blocked", blocker("Option 1"),
+                             linear_id="linear-7")
+        decision = recovery.apply_auto_accept(harness.db, case, {"action": "escalate", "reason": "r"}, AutoAcceptPolicy())
+        assert decision["action"] == "escalate"
+        assert "a required decision validator blocked it" in decision["reason"]
+        assert harness.receipts() == []
+    finally:
+        harness.db.close()
+
+
+def test_a_validator_that_blocked_the_rung_1_answer_also_keeps_auto_accept_away(tmp_path, monkeypatch):
+    """The reviewer's first case: triage resolves, a required hook blocks it, and
+    the ladder must not then auto-accept option 1 instead."""
+
+    from harbor import unblock
+
+    async def resolving_triage(*args, **kwargs):
+        return unblock.TriageResult("resolve", answer="Use the long wording", citation="ticket:SAMPLE-7:1",
+                                    reason="the ticket says so")
+
+    monkeypatch.setattr(unblock, "triage", resolving_triage)
+    # The hook passes only auto-accept decisions, so only the rung-1 block can stop it.
+    harness, log = _validated_harness(tmp_path, monkeypatch, "only_auto_accept")
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "park" and harness.resumed == [] and harness.receipts() == []
+        assert "a required decision validator blocked it" in harness.linear.comments[-1][1]
+        escalation_id = harness.db.escalations()[-1]["id"]
+        assert auto_accept.eligibility(harness.db, escalation_id)["validator_blocked"] is True
+    finally:
+        harness.db.close()
+
+
+def test_a_passing_required_validator_lets_option_1_through(tmp_path, monkeypatch):
+    harness, log = _validated_harness(tmp_path, monkeypatch, "pass")
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "resume" and len(harness.resumed) == 1
+        decisions = [json.loads(line) for line in log.read_text().splitlines()]
+        assert decisions[-1]["answer"] == OPTIONS[0]
+        assert auto_accept.eligibility(harness.db, harness.db.escalations()[-1]["id"])["validator_blocked"] is False
+    finally:
+        harness.db.close()
+
+
+def test_the_bundled_decision_policy_validator_accepts_an_auto_accepted_option(tmp_path):
+    """The shipped ``decision_policy`` hook is required; it must not silently disable the feature."""
+
+    workflow = load_workflow(config(tmp_path))
+    assert any(hook["event"] == "blocker" and hook["mode"] == "required" for hook in workflow.config["hooks"].values())
+    harness = Harness(tmp_path)
+    harness.ladder.workflow = workflow
+    harness.ladder.workflow_project = "Sample"
+    try:
+        result = harness.block(blocker("Option 1"))
+        assert result.action == "resume" and len(harness.resumed) == 1
     finally:
         harness.db.close()
