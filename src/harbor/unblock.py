@@ -10,6 +10,7 @@ there is no replacement-session fallback.
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import inspect
 import json
@@ -26,6 +27,7 @@ from typing import Any, Literal
 
 from harbor import auto_accept as auto_accept_policy
 from harbor.auto_accept import AutoAcceptPolicy
+from harbor import decision_risk
 from harbor.db import apply_phase7_migration
 from harbor.facts.remediation import RemediationResult, execute_remediation
 from harbor.resources import runtime_asset
@@ -1605,24 +1607,47 @@ class UnblockLadder:
                     workflow, ticket_id, run_id, blocker_value, escalation_id, assessment.option, authority_repo,
                 )
                 if validators != "passed":
-                    assessment = auto_accept_policy.Assessment(
-                        "refused", assessment.option, assessment.method, auto_accept_policy.VALIDATOR_BLOCKED_REASON,
+                    assessment = dataclasses.replace(
+                        assessment, status="refused", reason=auto_accept_policy.VALIDATOR_BLOCKED_REASON,
                     )
+        if assessment.accepted and (escalation_id is None or not run_id):
+            assessment = dataclasses.replace(
+                assessment, status="refused", reason="the escalation has no ledger id or builder session",
+            )
         auto_accept_policy.record_eligibility(
             self.db, escalation_id, reported_blocker, protected=protected_now or not observed_paths,
             human_decisions=human_decisions, validators=validators,
+            # The real reason the ladder kept option 1 with a human, so First
+            # Mate (and the audit log) never report a stand-in reason.
+            note="" if assessment.accepted else assessment.reason,
         )
-        if assessment.accepted and escalation_id is not None and run_id:
-            accepted = await self._auto_accept_first_option(
-                ticket, ticket_id, run_id, kind, question, blocker_value, escalation, assessment, remediation, searched,
+        audit_id = None
+        if assessment.risk is not None:
+            audit_id = decision_risk.record(
+                self.db, project=getattr(self, "workflow_project", None), ticket=ticket_id,
+                escalation_id=escalation_id, run_id=run_id, source="ladder", blocker=blocker_value,
+                options=list(assessment.options), classification=assessment.risk,
+                decision="auto_accepted" if assessment.accepted else "escalated", reason=assessment.reason,
             )
+        if assessment.accepted:
+            try:
+                accepted = await self._auto_accept_first_option(
+                    ticket, ticket_id, run_id, kind, question, blocker_value, escalation, assessment, remediation,
+                    searched,
+                )
+            except auto_accept_policy.EscalationNotOpen:
+                # A human answered while the validators ran: their answer
+                # wins, and Harbor neither comments, notifies nor resumes.
+                why = f"a human answered {label} before Harbor could auto-accept option 1"
+                decision_risk.update(self.db, audit_id, decision="escalated", reason=why)
+                return UnblockResult(
+                    ticket_id, run_id, kind, question, 2, "park", False, searched=searched,
+                    remediation=remediation, reason=why, escalation=escalation,
+                )
             if isinstance(accepted, UnblockResult):
                 return accepted
-            assessment = auto_accept_policy.Assessment("refused", assessment.option, assessment.method, accepted)
-        elif assessment.accepted:
-            assessment = auto_accept_policy.Assessment(
-                "refused", assessment.option, assessment.method, "the escalation has no ledger id or builder session",
-            )
+            decision_risk.update(self.db, audit_id, decision="escalated", reason=accepted)
+            assessment = dataclasses.replace(assessment, status="refused", reason=accepted)
         body = (
             f"[harbor] Blocked {ticket_id} after deterministic remediation and rung-1 triage ({label}).\n"
             f"Question: {question}\n"

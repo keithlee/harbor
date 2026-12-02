@@ -12,7 +12,12 @@ decision is deterministic and fails closed:
    a roman numeral, an ordinal, "plan B", "other", "instead"...), may not
    paraphrase another option at least as closely as option 1, and may not be
    negative or conditional.
-3. Anything else stays with a human.
+3. Option 1 must be classified LOW risk (``harbor.decision_risk``): merging,
+   approval, gates, permission or sandbox widening, protected paths,
+   secrets, money, destructive, irreversible or deploy actions are high;
+   uncertain or consequential options are medium.  Every classification is
+   recorded in ``decision_audit`` for the owner to audit and tune.
+4. Anything else stays with a human.
 
 What this is NOT: a security boundary.  An auto-answer gives the builder no
 capability it did not already have.  The real boundaries are the builder's
@@ -85,12 +90,18 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
+from harbor.decision_risk import RiskClassification, RiskRules, classify_options, classify_text, rules_from_config
+
 AUTO_ACCEPT_CITATION = "harbor:auto-accept-first-option"
 SETTING = "decisions.auto_accept_first_option"
 LIMIT_SETTING = "decisions.max_auto_accepts"
+TICKET_LIMIT_SETTING = "decisions.max_auto_accepts_per_ticket"
 DEFAULT_ENABLED = True
 DEFAULT_MAX_AUTO_ACCEPTS = 2
 MAX_AUTO_ACCEPTS_CEILING = 10
+# A new builder run id resets the per-run cap; this one does not.
+DEFAULT_MAX_AUTO_ACCEPTS_PER_TICKET = 5
+MAX_AUTO_ACCEPTS_PER_TICKET_CEILING = 50
 # Token overlap at or above this counts as the same question re-asked.
 EQUIVALENT_QUESTION_OVERLAP = 0.8
 
@@ -261,7 +272,11 @@ _DOTENV_RE = re.compile(r"(?:^|[\s/'\"`(])\.env\b", re.IGNORECASE)
 _GATE_RE = re.compile(
     r"\b(?:merg(?:e|es|ed|ing)|automerge|lgtm|approv(?:e|es|ed|ing|al|als)|"
     r"(?:un)?sandbox(?:es|ed|ing)?|permissions?|permit(?:s|ted|ting)?|allow ?lists?|whitelists?|sudo|"
-    r"dangerously|privileg(?:e|es|ed)|elevat(?:e|es|ed|ing)|force push(?:es|ed|ing)?|push(?:es|ed|ing)? force|"
+    r"dangerously|privileg(?:e|es|ed)|elevat(?:e|es|ed|ing)|access|full access|yolo|"
+    r"administrators?|superusers?|as root|root (?:access|user)|"
+    r"sign ?offs?|signed off|tiers?|automatically|auto ?approv\w*|"
+    r"(?:rewrit(?:e|es|ing)|rewrote|edit(?:s|ed|ing)?|chang(?:e|es|ed|ing)) (?:the )?(?:git )?history|"
+    r"history of|trunk|force push(?:es|ed|ing)?|push(?:es|ed|ing)? force|"
     r"push(?:es|ed|ing)?(?: \w+){0,4} (?:to|into|onto) (?:the )?(?:main|master|base|default|trunk|release)|"
     r"branch protection|protect(?:ed|ion|ions)?|rulesets?|bypass(?:es|ed|ing)?|"
     r"skip(?:s|ped|ping)?|disabl(?:e|es|ed|ing)|ignor(?:e|es|ed|ing)|waiv(?:e|es|ed|er|ing)|xfail\w*|"
@@ -278,6 +293,8 @@ class AutoAcceptPolicy:
     enabled: bool = DEFAULT_ENABLED
     max_auto_accepts: int = DEFAULT_MAX_AUTO_ACCEPTS
     disabled_by: str = ""  # the setting that turned it off, for doctor
+    max_auto_accepts_per_ticket: int = DEFAULT_MAX_AUTO_ACCEPTS_PER_TICKET
+    risk_rules: RiskRules = RiskRules()
 
 
 def validate_settings(decisions: Mapping[str, Any]) -> None:
@@ -289,6 +306,13 @@ def validate_settings(decisions: Mapping[str, Any]) -> None:
         value = decisions["max_auto_accepts"]
         if type(value) is not int or not 0 <= value <= MAX_AUTO_ACCEPTS_CEILING:
             raise ValueError(f"{LIMIT_SETTING} must be an integer from 0 to {MAX_AUTO_ACCEPTS_CEILING}")
+    if "max_auto_accepts_per_ticket" in decisions:
+        value = decisions["max_auto_accepts_per_ticket"]
+        if type(value) is not int or not 0 <= value <= MAX_AUTO_ACCEPTS_PER_TICKET_CEILING:
+            raise ValueError(
+                f"{TICKET_LIMIT_SETTING} must be an integer from 0 to {MAX_AUTO_ACCEPTS_PER_TICKET_CEILING}"
+            )
+    rules_from_config(decisions)
 
 
 def policy_from_config(config: Mapping[str, Any] | None) -> AutoAcceptPolicy:
@@ -301,10 +325,12 @@ def policy_from_config(config: Mapping[str, Any] | None) -> AutoAcceptPolicy:
     decisions = (config or {}).get("decisions") or {}
     validate_settings(decisions)
     limit = decisions.get("max_auto_accepts", DEFAULT_MAX_AUTO_ACCEPTS)
+    ticket_limit = decisions.get("max_auto_accepts_per_ticket", DEFAULT_MAX_AUTO_ACCEPTS_PER_TICKET)
+    rules = rules_from_config(decisions)
     if decisions.get("mode") == "human":
-        return AutoAcceptPolicy(False, limit, 'decisions.mode = "human"')
+        return AutoAcceptPolicy(False, limit, 'decisions.mode = "human"', ticket_limit, rules)
     enabled = decisions.get("auto_accept_first_option", DEFAULT_ENABLED)
-    return AutoAcceptPolicy(enabled, limit, "" if enabled else f"{SETTING} = false")
+    return AutoAcceptPolicy(enabled, limit, "" if enabled else f"{SETTING} = false", ticket_limit, rules)
 
 
 def describe(policy: AutoAcceptPolicy) -> str:
@@ -313,10 +339,10 @@ def describe(policy: AutoAcceptPolicy) -> str:
     if not policy.enabled:
         return f"Auto-accept first option: off ({policy.disabled_by or f'{SETTING} = false'})"
     return (
-        f"Auto-accept first option: on · at most {policy.max_auto_accepts} per builder run · "
-        f"pure decisions in plain prose only · best-effort keyword heuristics for money, deletion, credentials "
-        f"and gates · does not authorize a merge "
-        f"(opt out: {SETTING} = false)"
+        f"Auto-accept first option: on for low-risk options only · at most {policy.max_auto_accepts} per "
+        f"builder run and {policy.max_auto_accepts_per_ticket} per ticket · "
+        f"pure decisions in plain prose only · every decision recorded for audit (harbor decisions audit) · "
+        f"does not authorize a merge (opt out: {SETTING} = false)"
     )
 
 
@@ -499,6 +525,8 @@ class Assessment:
     method: str = ""
     reason: str = ""
     count: int = 0  # auto-accepts already made in this run
+    risk: RiskClassification | None = None  # option 1's risk, once option 1 is the recommendation
+    options: tuple = ()  # every option with its risk, for the audit record
 
     @property
     def accepted(self) -> bool:
@@ -517,6 +545,7 @@ def assess(
     human_decisions: bool = False,
     paths_unknown: bool = False,
     validators: str = "passed",
+    validator_note: str = "",
 ) -> Assessment:
     if not policy.enabled:
         return Assessment("not_applicable", reason=f"auto-accept is off ({policy.disabled_by or SETTING})")
@@ -530,39 +559,48 @@ def assess(
         return Assessment("not_applicable", reason=choice.reason)
     raw_option = _options(blocker)[0]
     option = raw_option.strip()
+    risk = classify_text(
+        raw_option, question=str(blocker.get("question") or ""),
+        recommendation=str(blocker.get("recommendation") or ""), rules=policy.risk_rules, protected=protected, paths_unknown=paths_unknown,
+    )
+    options = tuple(classify_options(blocker, rules=policy.risk_rules, protected=protected,
+                                     paths_unknown=paths_unknown))
+    status, reason, count = _guard(
+        db, ticket, run_id, blocker, policy, raw_option, option, risk,
+        parked_for_human=parked_for_human, protected=protected, paths_unknown=paths_unknown,
+        validators=validators, validator_note=validator_note,
+    )
+    return Assessment(status, option, choice.method, reason, count, risk, options)
+
+
+def _guard(
+    db: Any, ticket: str, run_id: str, blocker: Mapping[str, Any], policy: AutoAcceptPolicy, raw_option: str,
+    option: str, risk: RiskClassification, *, parked_for_human: bool, protected: bool, paths_unknown: bool,
+    validators: str, validator_note: str,
+) -> tuple[Literal["accept", "refused"], str, int]:
+    """Every guardrail after option 1 is known to be the recommendation: ``(status, reason, count)``."""
+
     if protected:
-        return Assessment(
-            "refused", option, choice.method, "the blocker touches a protected path, which always needs a human",
-        )
+        return "refused", "the blocker touches a protected path, which always needs a human", 0
     if paths_unknown:
-        return Assessment(
-            "refused", option, choice.method,
-            "Harbor could not observe the worktree's changed paths (no git worktree), so whether a protected "
-            "path is touched is unknown",
-        )
+        return ("refused", "Harbor could not observe the worktree's changed paths (no git worktree), so whether a "
+                "protected path is touched is unknown", 0)
     if validators == "blocked":
-        return Assessment("refused", option, choice.method, VALIDATOR_BLOCKED_REASON)
-    if validators != "passed":
-        return Assessment(
-            "refused", option, choice.method,
-            "Harbor has no passing result from the project's decision validators for option 1",
-        )
+        return "refused", VALIDATOR_BLOCKED_REASON, 0
     if parked_for_human:
-        return Assessment(
-            "refused", option, choice.method,
-            "the run is merge-ready and waiting on a human merge; an answer never stands in for merge approval",
-        )
-    sensitive = sensitive_reason(blocker)
-    if sensitive:
-        return Assessment("refused", option, choice.method, sensitive)
-    # The allowlist that decides; the deny-lists above only explain the
+        return ("refused", "the run is merge-ready and waiting on a human merge; an answer never stands in for "
+                "merge approval", 0)
+    if risk.level != "low":
+        return ("refused", f"option 1 is classified {risk.level} risk ({risk.summary()}); only low-risk options "
+                "are auto-accepted", 0)
+    # The allowlist that decides; the risk rules above only explain the
     # common cases more precisely.
     prose = plain_prose_reason(raw_option)  # the unstripped raw text
     if prose:
-        return Assessment("refused", option, choice.method, f"option 1 is ineligible: {prose}")
+        return "refused", f"option 1 is ineligible: {prose}", 0
     if _connection(db) is None:
         # No durable ledger means no loop guard; fail closed.
-        return Assessment("refused", option, choice.method, "no Harbor ledger is available to enforce the loop guard")
+        return "refused", "no Harbor ledger is available to enforce the loop guard", 0
     prior = history(db, ticket)
     question = str(blocker.get("question") or "")
     # The loop guard counts only answers that reached (or are reaching) the
@@ -573,22 +611,28 @@ def assess(
             continue
         if _equivalent(row["question"], question) or _norm(row["option"]) == _norm(option):
             label = f"escalation #{row['escalation_id']}" if row.get("escalation_id") is not None else "an earlier escalation"
-            return Assessment(
-                "refused", option, choice.method,
-                f"Harbor already auto-accepted this recommendation for {label} and the builder blocked again "
-                "with an equivalent question (80% word overlap or the same option), so a human must decide",
-            )
+            return ("refused",
+                    f"Harbor already auto-accepted this recommendation for {label} and the builder blocked again "
+                    "with an equivalent question (80% word overlap or the same option), so a human must decide", 0)
     in_run = [row for row in prior if str(row.get("run_id") or "") == str(run_id or "")]
     count = len(in_run)
     if count >= policy.max_auto_accepts:
         undelivered = sum(1 for row in in_run if row.get("delivered") == 0)
         why = (f"; {undelivered} earlier auto-accept(s) in this run were not delivered" if undelivered else "")
-        return Assessment(
-            "refused", option, choice.method,
-            f"the limit of {policy.max_auto_accepts} auto-accepts per builder run is reached ({LIMIT_SETTING}){why}",
-            count,
-        )
-    return Assessment("accept", option, choice.method, count=count)
+        return ("refused",
+                f"the limit of {policy.max_auto_accepts} auto-accepts per builder run is reached ({LIMIT_SETTING}){why}",
+                count)
+    # A new builder run id resets the per-run count; the ticket ceiling does not.
+    if len(prior) >= policy.max_auto_accepts_per_ticket:
+        return ("refused",
+                f"the limit of {policy.max_auto_accepts_per_ticket} auto-accepts per ticket is reached "
+                f"({TICKET_LIMIT_SETTING}), across all builder runs", count)
+    if validators != "passed":
+        # First Mate only: the ladder did not pass option 1 through the
+        # project's validators, and ``validator_note`` says why.
+        detail = f": Harbor's ladder refused it first ({validator_note})" if validator_note else ""
+        return "refused", f"Harbor has no passing result from the project's decision validators for option 1{detail}", count
+    return "accept", "", count
 
 
 def record(
@@ -749,7 +793,8 @@ def _eligibility_schema(connection: sqlite3.Connection) -> None:
             protected INTEGER NOT NULL,
             human_decisions INTEGER NOT NULL,
             at TEXT NOT NULL,
-            validators TEXT NOT NULL DEFAULT 'unchecked'
+            validators TEXT NOT NULL DEFAULT 'unchecked',
+            note TEXT
         )"""
     )
     columns = {row[1] for row in connection.execute("PRAGMA table_info(auto_accept_assessments)")}
@@ -757,11 +802,14 @@ def _eligibility_schema(connection: sqlite3.Connection) -> None:
         connection.execute(
             "ALTER TABLE auto_accept_assessments ADD COLUMN validators TEXT NOT NULL DEFAULT 'unchecked'"
         )
+    if "note" not in columns:
+        connection.execute("ALTER TABLE auto_accept_assessments ADD COLUMN note TEXT")
 
 
 def record_eligibility(
     db: Any, escalation_id: Any, blocker: Mapping[str, Any], *, protected: bool, human_decisions: bool,
     validators: str = "unchecked",
+    note: str = "",
 ) -> None:
     """Store the ladder's protected-path, decision-mode and validator facts for one escalation and blocker.
 
@@ -769,7 +817,8 @@ def record_eligibility(
     hooks of its own, so it reads these facts instead of re-deriving them
     from a reason string.  An escalation without a row, or whose row was
     recorded for a different blocker, is never auto-accepted by First Mate,
-    and neither is one whose ``validators`` is not ``passed``.
+    and neither is one whose ``validators`` is not ``passed``.  ``note`` is
+    the ladder's own refusal reason, so First Mate can report the real one.
     """
 
     if validators not in VALIDATOR_STATES:
@@ -783,9 +832,9 @@ def record_eligibility(
         _eligibility_schema(connection)
         connection.execute(
             "INSERT OR REPLACE INTO auto_accept_assessments(escalation_id, blocker_digest, protected, "
-            "human_decisions, at, validators) VALUES (?,?,?,?,?,?)",
+            "human_decisions, at, validators, note) VALUES (?,?,?,?,?,?,?)",
             (int(escalation_id), blocker_digest(blocker), int(bool(protected)), int(bool(human_decisions)), now,
-             validators),
+             validators, note or None),
         )
 
 
@@ -797,7 +846,7 @@ def eligibility(db: Any, escalation_id: Any) -> dict[str, Any] | None:
         return None
     _eligibility_schema(connection)
     row = connection.execute(
-        "SELECT blocker_digest, protected, human_decisions, validators FROM auto_accept_assessments "
+        "SELECT blocker_digest, protected, human_decisions, validators, note FROM auto_accept_assessments "
         "WHERE escalation_id = ?",
         (int(escalation_id),),
     ).fetchone()
@@ -805,7 +854,7 @@ def eligibility(db: Any, escalation_id: Any) -> dict[str, Any] | None:
         return None
     validators = str(row[3]) if row[3] in VALIDATOR_STATES else "unchecked"
     return {"blocker_digest": str(row[0]), "protected": bool(row[1]), "human_decisions": bool(row[2]),
-            "validators": validators, "validator_blocked": validators != "passed"}
+            "validators": validators, "validator_blocked": validators != "passed", "note": str(row[4] or "")}
 
 
 MERGE_NOTE = (

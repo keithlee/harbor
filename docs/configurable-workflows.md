@@ -248,12 +248,20 @@ A blocked builder returns `options`, a `recommendation` and
 blocker passes the checks below, Harbor records option 1 as the escalation's
 answer and resumes the same builder session, instead of parking the ticket for
 a human. First Mate's recovery pass applies the same policy when it would
-otherwise escalate a blocked run. This is on by default:
+otherwise escalate a blocked run. This is on by default, **for low-risk
+options only** (see "Risk classification" below), and every decision is
+recorded for audit:
 
 ```toml
 [decisions]
 auto_accept_first_option = true   # false: always wait for a human
 max_auto_accepts = 2              # per builder run, 0-10
+max_auto_accepts_per_ticket = 5   # across all builder runs of a ticket, 0-50
+
+[decisions.risk]                  # optional tuning of the risk classifier
+high_keywords = []                # extra words or phrases that make an option high risk
+medium_keywords = []              # extra words or phrases that make an option medium risk
+low_patterns = []                 # Python regexes (case-insensitive) on option 1 that lower medium to low
 ```
 
 `decisions.mode = "human"` also turns auto-accept off.
@@ -267,6 +275,52 @@ Claude's auto-mode classifier in the way), the merge gate (with the reviewer
 and the risk rating) and server-side branch protection. **Projects where product decisions
 carry cost or data risk should set `auto_accept_first_option = false` or
 `decisions.mode = "human"`.** Expect few auto-accepts.
+
+#### Risk classification
+
+Before auto-accepting, Harbor classifies the risk of every option the blocker
+shows as `low`, `medium` or `high`, and records the rules that matched. Only a
+`low` first option is auto-accepted; `medium` and `high` go to a human with the
+reasons in the Linear comment. The rules are deterministic word and flag
+checks; they explain themselves but match words, not meaning.
+
+- **High:** the blocker touches or names a protected path; the text is about
+  merging, approving (`lgtm`, sign-off, tier), lowering a gate, or widening the
+  builder's access (sandbox, permissions, network or disk access,
+  administrator, yolo); it involves secrets, credentials, money or deleting
+  data; it is destructive or irreversible (erase, permanent, rewrite history);
+  it deploys, releases or pushes; or it matches `high_keywords`. The question,
+  recommendation and option are all read.
+- **Medium (uncertain or consequential):** Harbor could not observe the
+  worktree's changed paths; option 1 is not plain prose; it is longer than 25
+  words; it changes a data model, public interface, dependency or
+  configuration; or it matches `medium_keywords`. Only the option and
+  recommendation are read for these.
+- **Low:** nothing above matched. A `low_patterns` regex that matches option 1
+  lowers `medium` to `low`. It never lowers `high`, and never the
+  unobserved-paths rule.
+
+Bad values fail workflow loading: non-list values, empty or over-long entries
+(200 characters, 100 entries), keywords with no letters or digits, invalid
+regexes and unknown keys. `harbor doctor` prints the effective rules.
+
+**Audit.** Every classification Harbor makes for an auto-accept candidate is
+written to the `decision_audit` table in Harbor's SQLite ledger, accepted or
+escalated: project, ticket, escalation id, run, source (`ladder` or
+`first_mate`), the options shown with each option's risk, the chosen option,
+its risk, the matched rules and reasons, the decision (`auto_accepted` or
+`escalated`) with its reason, and a timestamp. A decision that changes before
+the hand-off (a human answered first, the opt-out was turned on, the builder
+did not start) is updated to `escalated` with that reason. List them with:
+
+```
+harbor decisions audit [PROJECT] [--since 7d|12h|30m|ISO-DATE] [--risk low|medium|high] [--json]
+```
+
+The listing shows whether each auto-accepted answer reached the builder
+(`delivered`, `not delivered`, `in flight`, or `not recorded`). Use it to tune
+`[decisions.risk]`. Nothing is recorded when auto-accept is off or the
+recommendation is not option 1.
 
 #### Structural checks (exact)
 
@@ -329,6 +383,12 @@ These check fields, characters and ledger state, not meaning.
   a passing validator result for the same blocker.
 - **Per-run cap.** At most `max_auto_accepts` auto-accepts per builder run,
   counting attempts that were not delivered.
+- **Per-ticket ceiling.** At most `max_auto_accepts_per_ticket` (default 5)
+  across all builder runs of a ticket, since a new run id resets the per-run
+  cap.
+- **A human answer wins.** If a human answers the escalation while Harbor
+  runs the validators, Harbor drops its auto-accept: no comment, no
+  notification, no resume.
 - **First Mate binding.** The ladder records its protected-path and
   decision-mode facts per escalation with a digest of the exact blocker
   (`auto_accept_assessments`). First Mate answers only the newest open
@@ -407,8 +467,8 @@ paraphrases.
   orders table", "Add a service fee to every order") is not recognised and can
   be auto-accepted. That is why the opt-out above exists.
 
-`harbor doctor` prints the effective setting. An invalid value fails workflow
-loading.
+`harbor doctor` prints the effective setting and risk rules. An invalid value
+fails workflow loading.
 
 ### Merge risk (`auto_merge_risks`)
 

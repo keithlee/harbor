@@ -46,6 +46,19 @@ questions in the PR:
   grant (`device_proof`, `allowed_domains`, `allow_tmp` and new ones) stay
   opt-in, and docs that describe a sandbox guarantee must say it applies with
   `sandbox = true`.
+
+  **Exception (owner decision): auto-accepting a low-risk first option.**
+  When a blocked builder recommends its first option, Harbor and First Mate
+  auto-accept it by default, but only when Harbor's deterministic risk
+  classifier rates that option low. Medium- and high-risk options (merging,
+  approval, gates, permission or sandbox widening, protected paths, secrets,
+  money, destructive, irreversible or deploy actions, and anything uncertain)
+  go to a human as before. Every classification, accepted or escalated, is
+  recorded in the ledger for audit (`harbor decisions audit`), and the rules
+  are tunable under `[decisions.risk]`. `auto_accept_first_option = false` or
+  `decisions.mode = "human"` opts out. This exception covers only this
+  setting; an auto-accepted answer never authorizes a merge or grants a
+  permission.
 - **Which environments does it cover?** State which of these the change was
   run on, and which it was not:
   - macOS and Linux
@@ -121,6 +134,7 @@ domain_rules:
   - protected-path or project-custody changes require review even when within the size budget
   - every new user-facing requirement is opt-in, doctor-checked and documented; defaults stay safe with no maintainer-specific values
   - exception: Claude builders default to auto mode with the Bash sandbox off (sandbox = true and dontAsk are opt-ins); doctor reports the effective runner settings
+  - exception: a blocker's recommended first option is auto-accepted by default only when classified low risk; every decision is recorded for audit (harbor decisions audit)
   - state the platforms (macOS/Linux), providers (Codex/Claude) and GitHub hosts a change was verified on
 spec_approval: auto
 ```

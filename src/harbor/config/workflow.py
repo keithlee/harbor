@@ -21,7 +21,8 @@ MIGRATION_HINT = ("see docs/configurable-workflows.md#migrating: copy workflows/
 SECTIONS = {
     "delivery": {"merge_mode", "auto_merge_risks"},
     "recovery": {"enabled", "delays_seconds", "max_attempts"},
-    "decisions": {"mode", "require_citation", "require_rationale", "auto_accept_first_option", "max_auto_accepts"},
+    "decisions": {"mode", "require_citation", "require_rationale", "auto_accept_first_option", "max_auto_accepts",
+                  "max_auto_accepts_per_ticket", "risk"},
     "cleanup": {"mode", "delay_seconds"},
     "execution": {"deadline_minutes"},
     "evidence": {"feedback", "ci"},

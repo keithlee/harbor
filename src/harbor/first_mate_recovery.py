@@ -504,11 +504,14 @@ def apply_auto_accept(db: Any, case: Case, decision: Mapping[str, Any], policy: 
                                     # First Mate has no blocker hooks of its own: only the ladder's
                                     # passing validator result for this same blocker counts.  Without
                                     # trusted facts ``doubt`` is set and refuses below, with its reason.
-                                    validators=trusted["validators"] if trusted else "passed")
+                                    validators=trusted["validators"] if trusted else "passed",
+                                    validator_note=trusted.get("note", "") if trusted else "")
     if assessment.status == "not_applicable":
         return decision
     if assessment.accepted and doubt:
-        assessment = auto_accept.Assessment("refused", assessment.option, assessment.method, doubt)
+        import dataclasses
+        assessment = dataclasses.replace(assessment, status="refused", reason=doubt)
+    _audit(db, case, escalation_id, assessment)
     if not assessment.accepted:
         decision["reason"] = f"{decision.get('reason') or 'escalated'}; auto-accept of option 1 not applied: {assessment.reason}"
         return decision
@@ -526,6 +529,19 @@ def apply_auto_accept(db: Any, case: Case, decision: Mapping[str, Any], policy: 
                         "question": question, "recommendation": recommendation, "kind": case.kind,
                         "count": assessment.count, "max_auto_accepts": policy.max_auto_accepts},
     }
+
+
+def _audit(db: Any, case: Case, escalation_id: Any, assessment: Any) -> None:
+    """Record First Mate's risk classification and decision for later audit."""
+    from harbor import decision_risk
+    if assessment.risk is None:
+        return
+    decision_risk.record(
+        db, project=case.project, ticket=case.ticket, escalation_id=escalation_id, run_id=case.run_id,
+        source="first_mate", blocker=case.blocker, options=list(assessment.options),
+        classification=assessment.risk, decision="auto_accepted" if assessment.accepted else "escalated",
+        reason=assessment.reason,
+    )
 
 
 def record_auto_accept(db: Any, case: Case, decision: Mapping[str, Any]) -> None:

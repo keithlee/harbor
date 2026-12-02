@@ -80,7 +80,7 @@ only for a `product_decision` or `ambiguous_ac` blocker whose first option and r
 only ASCII letters, spaces and `, . ' " ! ? ( )` (no digits, hyphens, colons or identifier-shaped
 words). The one exception is that the recommendation may contain the literal phrase `option 1` or
 `option #1`, followed by a colon only when it starts the recommendation. The exact rules are in
-Harbor's `docs/configurable-workflows.md` ("Auto-accepting the builder's first option"). Put a costly,
+Harbor's `docs/configurable-workflows.md` ("Auto-accepting the builder's first option"). Harbor auto-accepts only an option it classifies as low risk. Put a costly,
 destructive or access-related choice anywhere but first, since Harbor's keyword checks for those
 match words, not meaning. Keep `recommendation` short and plain, for example "Take option 1
 because it matches the ticket criteria"; conditions, caveats or mentions of other options send the
