@@ -431,7 +431,8 @@ auto-accepted question (80% word overlap), sounds conditional, or uses
 keywords suggesting money, deletion, credentials or gate changes. They match
 words, not meaning, so synonyms and rewordings get through. An
 auto-answer gives the builder no capability it did not already have; the
-builder sandbox, the merge gate and branch protection are the boundaries.
+builder sandbox (off by default for Claude builders), the merge gate and
+branch protection are the boundaries.
 Projects where product decisions carry cost or data risk should opt out; see
 `docs/configurable-workflows.md`. Empty `decision_authors` accepts visible
 ticket participants; configure Linear user IDs to restrict comment authority.

@@ -261,8 +261,10 @@ max_auto_accepts = 2              # per builder run, 0-10
 **What this is, and what it is not.** An auto-answer gives the builder no
 capability it did not already have: it is the builder's own recommendation,
 delivered without waiting. It is not a security boundary. The real boundaries
-are the builder's sandbox, the merge gate (with the reviewer and the risk
-rating) and server-side branch protection. **Projects where product decisions
+are the builder's sandbox (Codex, or Claude with `[builder] sandbox = true`;
+a default Claude builder runs unsandboxed as the operator account, with only
+Claude's auto-mode classifier in the way), the merge gate (with the reviewer
+and the risk rating) and server-side branch protection. **Projects where product decisions
 carry cost or data risk should set `auto_accept_first_option = false` or
 `decisions.mode = "human"`.** Expect few auto-accepts.
 

@@ -16,8 +16,9 @@ decision is deterministic and fails closed:
 
 What this is NOT: a security boundary.  An auto-answer gives the builder no
 capability it did not already have.  The real boundaries are the builder's
-sandbox, the merge gate (with the reviewer and the risk rating) and
-server-side branch protection.  Projects where product decisions carry cost
+sandbox (Codex, or Claude with ``[builder] sandbox = true``; a default Claude
+builder runs unsandboxed as the operator account), the merge gate (with the
+reviewer and the risk rating) and server-side branch protection.  Projects where product decisions carry cost
 or data risk should set ``auto_accept_first_option = false`` or
 ``decisions.mode = "human"``.
 
@@ -134,7 +135,8 @@ _FILLER = frozenset(
 # --------------------------------------------------------------------------
 # Fail-closed allowlists.  The deny-lists in this module are an extra layer;
 # these decide.  This is defense in depth, NOT a security boundary: the
-# builder's sandbox and server-side branch protection are the boundary.
+# builder's sandbox (where it is on) and server-side branch protection are
+# the boundary.
 # --------------------------------------------------------------------------
 
 # Only pure decision kinds are ever auto-accepted.  An environment, access,
