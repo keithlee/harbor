@@ -132,33 +132,21 @@
   "--effort",
   "high",
   "--permission-mode",
-  "dontAsk",
+  "auto",
   "--tools",
-  "Bash,Read,Glob,Grep,Skill,Agent",
+  "Bash,Read,Glob,Grep,Edit,Write,Skill,Agent,TaskStop",
   "--setting-sources",
   "",
   "--strict-mcp-config",
   "--settings",
   {
+    "permissions": {
+      "allow": [
+        "Edit(/<tmp>/wt/**)"
+      ]
+    },
     "sandbox": {
-      "allowUnsandboxedCommands": false,
-      "autoAllowBashIfSandboxed": true,
-      "enabled": true,
-      "failIfUnavailable": true,
-      "filesystem": {
-        "allowWrite": [
-          "<tmp>/state",
-          "<tmp>/repo/.git"
-        ]
-      },
-      "network": {
-        "allowedDomains": [
-          "github.com",
-          "api.github.com",
-          "api.linear.app",
-          "registry.npmjs.org"
-        ]
-      }
+      "enabled": false
     }
   }
 ]

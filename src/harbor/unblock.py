@@ -13,6 +13,7 @@ from __future__ import annotations
 import fnmatch
 import inspect
 import json
+import os
 import re
 import subprocess
 
@@ -28,6 +29,7 @@ from harbor.auto_accept import AutoAcceptPolicy
 from harbor.db import apply_phase7_migration
 from harbor.facts.remediation import RemediationResult, execute_remediation
 from harbor.resources import runtime_asset
+from harbor.safe_git import IGNORE_SUBMODULES, main_git_dir, run_worktree_git
 from harbor.wake import apply_phase3_migration
 
 
@@ -461,43 +463,42 @@ def _protected_from_agents(root: Path) -> tuple[str, ...]:
 PATH_FIELDS = ("path", "file", "paths", "files", "touched_paths", "touchedFiles")
 
 
-def _git_z(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    """Run git with NUL-separated, unquoted path output."""
-
-    return subprocess.run(
-        ["git", "-c", "core.quotePath=false", *args], cwd=repo, capture_output=True, timeout=5, check=check,
-    )
-
-
-def _nul_paths(output: bytes) -> list[str]:
+def _nul_paths(output: str) -> list[str]:
     # A non-UTF-8 byte becomes U+FFFD: the directory part still matches a
     # protected pattern, and the text stays encodable for prompts and JSON.
-    return [item for item in output.decode("utf-8", errors="replace").split("\0") if item]
+    return [item for item in output.split("\0") if item]
 
 
-def _observed_changed_paths(repo: Path, base_branch: str) -> list[str]:
-    """Every changed, staged, untracked and branch path in ``repo``, exactly.
+def _observed_changed_paths(worktree: Path, base_branch: str, *, repo: str | Path | None = None) -> list[str]:
+    """Every changed, staged, untracked and branch path in ``worktree``, exactly.
 
-    ``-z`` output is read as NUL-separated names (no quoting of non-ASCII or
-    special characters), and ``--no-renames`` lists both sides of a rename,
-    so a protected file moved elsewhere still counts.  Raises when git
-    cannot report them; the caller then never auto-accepts.
+    Git runs through :func:`harbor.safe_git.run_worktree_git` (hardened, no
+    credentials, pinned to ``repo``'s verified git directories; ``repo``
+    defaults to ``worktree`` itself).  ``-z`` output is read as NUL-separated
+    names, which git prints verbatim (no quoting of non-ASCII or special
+    characters, whatever ``core.quotePath`` says), and ``--no-renames`` lists both sides of a rename, so a
+    protected file moved elsewhere still counts.  Raises when git cannot
+    report them; the caller then never auto-accepts.
     """
 
-    paths = _nul_paths(_git_z(repo, "diff", "--name-only", "-z", "--no-renames", "HEAD").stdout)
-    paths += _nul_paths(_git_z(repo, "ls-files", "-z", "--others", "--exclude-standard").stdout)
+    repo = worktree if repo is None else repo
+
+    def git(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+        return run_worktree_git(worktree, repo, *args, timeout=5, check=check, errors="replace")
+
+    paths = _nul_paths(git("diff", IGNORE_SUBMODULES, "--name-only", "-z", "--no-renames", "HEAD", check=True).stdout)
+    paths += _nul_paths(git("ls-files", "-z", "--others", "--exclude-standard", check=True).stdout)
     # Linked worktrees are created from the configured remote branch;
     # a matching local branch need not exist and may be stale.
     base_sha = None
     for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
-        resolved = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
-                                  cwd=repo, capture_output=True, text=True, timeout=5)
+        resolved = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
         if resolved.returncode == 0:
             base_sha = resolved.stdout.strip()
             break
     if base_sha is None:
         raise ValueError("cannot inspect changed paths against configured base branch")
-    branch_diff = _git_z(repo, "diff", "--name-only", "-z", "--no-renames", f"{base_sha}...HEAD", check=False)
+    branch_diff = git("diff", IGNORE_SUBMODULES, "--name-only", "-z", "--no-renames", f"{base_sha}...HEAD")
     if branch_diff.returncode != 0:
         raise ValueError("cannot inspect changed paths against configured base branch")
     return paths + _nul_paths(branch_diff.stdout)
@@ -1358,9 +1359,23 @@ class UnblockLadder:
         # Whether Harbor itself observed the worktree's changed paths.  Without
         # that observation protection is unknown, and auto-accept fails closed.
         observed_paths = False
-        if authority_repo is not None and (authority_repo / ".git").exists():
+        # When the project repository is a git checkout (always, for a
+        # registered project), the run's own worktree is always inspected: a
+        # builder that deletes or breaks its ``.git`` must not skip the
+        # observed-diff check and leave the protected-path gate to its own
+        # path claims.  ``run_worktree_git`` raises ``UnsafeGitDirectory`` for a
+        # missing or foreign ``.git``, so the blocker is reported to the
+        # operator and never auto-resolved.
+        must_inspect = authority_repo is not None and authority_repo == run_repo and main_git_dir(self.repo_path) is not None
+        if authority_repo is not None and (must_inspect or os.path.lexists(authority_repo / ".git")):
             # Use observed changes, not only the builder's path claims.
-            paths = _observed_changed_paths(authority_repo, self.base_branch)
+            # This git runs on the host with Harbor's environment, in a
+            # directory the builder controls: ``run_worktree_git`` refuses a
+            # worktree whose metadata is not the project repository's, and runs
+            # with no hooks, fsmonitor or credentials.
+            if self.repo_path is None:
+                raise ValueError("cannot inspect changed paths without the project repository")
+            paths = _observed_changed_paths(authority_repo, self.base_branch, repo=self.repo_path)
             blocker_value["touched_paths"] = sorted(set(paths + _paths(blocker_value.get("touched_paths"))))
             observed_paths = True
         protected = touches_protected_paths(blocker_value, protected_paths=self.protected_paths, repo_path=authority_repo)

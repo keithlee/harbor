@@ -43,14 +43,16 @@ def _factory(db, tmp_path, scenario):
 
 def _build(tmp_path):
     db = ledger(tmp_path, final=FINAL)
-    git_worktree(tmp_path / "wt" / "HAN-86")  # the run's worktree, so Harbor can observe changed paths
+    # The run's worktree, so Harbor can observe changed paths.  It is its own
+    # repository here, which ``run_worktree_git`` accepts as the project repo.
+    worktree = git_worktree(tmp_path / "wt" / "HAN-86")
     supervisor, mate, linear = supervisor_for(tmp_path, db, {"action": "escalate", "reason": "product decision"})
 
     async def notify(reason):
         pass
 
     ladder = UnblockLadder(db, linear=linear, resumer=supervisor.resume_session, notifier=notify,
-                           remediation_executor=lambda command: False)
+                           remediation_executor=lambda command: False, repo_path=worktree)
     ladder.workflow = supervisor.dispatcher.workflow
     supervisor.unblock_ladder = ladder
     notices: list[str] = []
