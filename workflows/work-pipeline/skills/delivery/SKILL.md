@@ -77,15 +77,14 @@ and may resume you with an instruction or start a fresh session.
 
 When your permissions or sandbox deny a command or tool, never ask a person to widen them. Finish
 everything else first, then report `kind = "permission_blocker"` with `commands` (the exact shell
-commands, in order, one program per entry with no `&&`, `|` or `;`), `cwd` (relative to the worktree,
-or null) and the literal denial as `evidence`. Harbor delegates only an allowlist: basic file and text
-tools (`cp`/`mv` of single files), read-only git, `git push origin HEAD:refs/heads/harbor/<ticket>`
-(your own branch, exactly that form), adb screenshot, input, pull and install commands, `xcrun simctl`
-list and screenshots, and curl GET requests to public hosts, with every path inside the worktree and
-never `.git` or a symlink. No scripts, interpreters, package managers, build tools, `$` variables, globs,
-`~`, credentials, environment printing or the GitHub CLI; anything else goes to a person. When the
-project sets `decisions.delegate_permissions = true`, Harbor runs them itself outside your sandbox and
-resumes this session with their exit codes and output. Other blocker kinds set
+commands, one program per entry with no `&&`, `|`, `;` or `$`), `cwd` (relative to the worktree, or
+null) and the literal denial as `evidence`. Harbor runs only read-only git, `git fetch origin`,
+`git push origin HEAD:refs/heads/harbor/<ticket>` (your own branch, exactly that form), adb device
+commands, `xcrun simctl list` and screenshots, and curl GET requests to public hosts. It runs no file
+tools: do file work in the worktree yourself. Paths stay inside the worktree and never name `.git`; no
+credentials, environment printing or the GitHub CLI. When the project sets
+`decisions.delegate_permissions = true`, Harbor runs them itself outside your sandbox and resumes this
+session with their exit codes and output; anything else goes to a person. Other blocker kinds set
 `commands` and `cwd` to null.
 
 Return the run-result schema with the actual PR URL, status, waiting_on and a concrete next_action.

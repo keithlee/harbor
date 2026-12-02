@@ -233,23 +233,22 @@ def _runtime_invocation(config: Any) -> str:
 # An installed workflow keeps its own skill copy, so the launch prompt carries
 # the permission-blocker contract for every project.
 PERMISSION_BLOCKER_INSTRUCTIONS = (
-    "Permission blockers: when your permissions or sandbox deny a command or tool (for example `Operation not "
-    "permitted`, a write outside the allowed paths, a network host the sandbox blocks, or "
+    "Permission blockers: when your sandbox or permissions stop you reaching the project's remote, a device, the "
+    "iOS Simulator or a web host (for example `Operation not permitted`, a blocked network host, or "
     "`adb`/`xcrun simctl` unable to reach their service), do not ask a person to widen your permissions and do "
     "not retry with other tricks. First finish everything else you can. Then return status `blocked` with "
-    "`blocker.kind = \"permission_blocker\"`, `blocker.commands` = the exact commands you need run, in "
-    "order, one program per entry (no `&&`, `|` or `;`), `blocker.cwd` = the directory to run them in "
-    "(relative to the worktree, or null for its root), and "
-    "`blocker.evidence` = the literal denial. Harbor delegates only an allowlist: basic file and text tools "
-    "(`ls`, `cat`, `mkdir`, `rm`, `printf`, and `cp`/`mv` of single files ...), read-only git, "
-    "`git push origin HEAD:refs/heads/harbor/<ticket>` (your own branch, exactly that form), adb "
-    "screenshot, input, pull and install commands, `xcrun simctl` list and screenshots, and curl GET requests "
-    "to public hosts. Every path stays inside the ticket worktree, never `.git` or a symlink; no scripts, "
-    "interpreters, package managers, build tools, `$` variables, globs, `~`, credentials, environment "
-    "printing or the GitHub CLI (use the GitHub helper command instead). Anything else goes to a person. If "
-    "the project allows it, Harbor runs them itself outside your sandbox and resumes this session with their "
-    "exit codes and output; otherwise a "
-    "person is asked. For every other blocker kind set `commands` and `cwd` to null."
+    "`blocker.kind = \"permission_blocker\"`, `blocker.commands` = the exact commands, one program per entry "
+    "(no `&&`, `|`, `;` or `$`), `blocker.cwd` = the directory they name paths from (relative to the worktree, "
+    "or null for its root), and `blocker.evidence` = the literal denial. Harbor runs only: `git status`, "
+    "`git log`, `git rev-parse`, `git branch --show-current`, `git fetch origin`, "
+    "`git push origin HEAD:refs/heads/harbor/<ticket>` (your own branch, exactly that form); adb device "
+    "commands (`devices`, `exec-out screencap -p > FILE`, `shell screencap`, `shell input`, `pull`, `push`, "
+    "`install`, `logcat -d`); `xcrun simctl list` and `xcrun simctl io <device> screenshot FILE`; and curl GET "
+    "requests to public hosts. It runs no file tools: do file work in the worktree yourself. Paths stay inside "
+    "the worktree and never name `.git`; no credentials, environment printing or the GitHub CLI (use the "
+    "GitHub helper command instead). Anything else goes to a person. If the project allows it, Harbor runs "
+    "the commands itself, outside your sandbox, and resumes this session with their exit codes and output; "
+    "otherwise a person is asked. For every other blocker kind set `commands` and `cwd` to null."
 )
 
 # The builder's provider is chosen per launch (and quota fallback can switch it),

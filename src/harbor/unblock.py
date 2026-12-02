@@ -1547,8 +1547,6 @@ class UnblockLadder:
         commands = delegation.blocker_commands(blocker_value)
         secrets_of = getattr(self.operator, "secrets", None)
         secrets = tuple(secrets_of(root, ticket_id)) if callable(secrets_of) else ()
-        temp_of = getattr(self.operator, "temp_dir", None)
-        temp_dir = temp_of(ticket_id) if callable(temp_of) else None
         protected = _normalise_paths(self.protected_paths)
         if authority_repo is not None:
             protected += _protected_from_agents(Path(authority_repo))
@@ -1556,7 +1554,7 @@ class UnblockLadder:
         from harbor.permission_executor import ticket_branch as branch_of
         # The branch Harbor created for this ticket's worktree: the only one a delegated push may update.
         ticket_branch = branch_of(ticket_id)
-        refusal = command_refusal(commands, cwd, root, protected=protected, temp_dir=temp_dir, secrets=secrets,
+        refusal = command_refusal(commands, cwd, root, protected=protected, secrets=secrets,
                                   base_branch=self.base_branch, ticket_branch=ticket_branch)
         if refusal is None and not cwd.is_dir():
             refusal = f"the requested working directory {cwd} does not exist"

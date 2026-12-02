@@ -451,20 +451,18 @@ A resumed decision stays `resume_pending` until a later successful delivery
 result shows progress. `/status --full` includes stop reason and retry receipts.
 First Mate decisions do not relax PR proof, review or merge gates.
 
-When a builder's sandbox or permissions deny a command, the builder reports a
-`permission_blocker` with the exact commands. With
-`[decisions] delegate_permissions = true` (off by default), Harbor runs them
-itself, outside the builder sandbox: one command at a time with no shell and no
-model, in the ticket worktree, with a minimal environment that holds no
-credential. Harbor records a receipt with the real exit codes and redacted
-output, and resumes the same builder session with them. Each command must be
-on an allowlist first: basic file and text tools, read-only git,
-`git push origin HEAD:refs/heads/harbor/<ticket>` (sent to the project's own
-configured URL with the project token only), adb and `xcrun simctl` device
-commands that start no program of the builder's, and curl GET requests to
-public addresses. Paths must stay inside the worktree, off `.git`, protected
-paths and symlinks, checked again just before each command runs. Anything
-else, repeats, more than 3 runs per ticket, and checks that fail at run time go
+When a builder's sandbox stops it reaching the project's remote, a device, the
+iOS Simulator or a web host, it reports a `permission_blocker` with the exact
+commands. With `[decisions] delegate_permissions = true` (off by default),
+Harbor runs them itself, outside the builder sandbox: one program at a time, no
+shell, no model, no credential in the command's environment. The allowlist is
+read-only git, `git fetch origin`, `git push origin HEAD:refs/heads/harbor/<ticket>`
+(to the project's configured URL with the project token only), adb and
+`xcrun simctl` device commands, and curl GET requests to public hosts. No file
+tools are delegated. Harbor copies any file a command reads or writes between
+the worktree and a private directory itself, without following links. Harbor
+records a receipt with the real exit codes and redacted output, and resumes the
+same builder session. Anything else, repeats and more than 3 runs per ticket go
 to a person.
 See `docs/configurable-workflows.md` ("Permission blockers").
 

@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -65,8 +66,7 @@ class Recording(CommandExecutor):
         return self.__dict__.setdefault("_calls", [])
 
     async def run(self, *, ticket, commands, cwd, worktree, reason=""):
-        self.calls.append({"commands": list(commands), "cwd": Path(cwd),
-                           "env": self.environment(Path(worktree).resolve(), ticket)})
+        self.calls.append({"commands": list(commands), "cwd": Path(cwd), "env": self.environment(Path("/private"))})
         return await super().run(ticket=ticket, commands=commands, cwd=cwd, worktree=worktree, reason=reason)
 
 
@@ -78,9 +78,18 @@ def db(tmp_path):
 
 
 @pytest.fixture()
-def worktree(tmp_path):
+def worktree(tmp_path, monkeypatch):
+    """The ticket worktree, with a fake adb first on PATH (see test_permission_executor.FAKE_ADB)."""
+
+    from test_permission_executor import FAKE_ADB
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "adb").write_text(f"#!{sys.executable}\n{FAKE_ADB}")
+    (bin_dir / "adb").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     path = tmp_path / "wt" / "SAMPLE-7"
-    path.mkdir(parents=True)
+    (path / "app").mkdir(parents=True)
     return path
 
 
@@ -117,31 +126,30 @@ def handle(lad, worktree, block):
                           {"status": "blocked", "blocker": block}))
 
 
-# --- reproduction: what happens without the operator rung ----------------------------------
+# --- reproduction: what happens without delegation -----------------------------------------
 
 
 def test_reproduce_permission_blocker_without_the_operator_goes_straight_to_a_person(db, worktree):
     """Today's behaviour, and still the behaviour when the project does not opt in."""
     linear, resumed, notified = LinearFake(), [], []
     result = handle(ladder(db, linear=linear, resumed=resumed, notified=notified), worktree,
-                    blocker("gh pr list --state open"))
+                    blocker("adb devices"))
     assert result.rung == 2 and result.action == "park" and not result.resumed
     assert resumed == [] and notified and linear.states == [("linear-7", "Blocked")]
 
 
 def test_permission_blocker_is_a_valid_builder_result():
     payload = {"status": "blocked", "outcome": "no_pr", "waiting_on": "human", "pr_url": None, "summary": "s",
-               "next_action": None, "blocker": blocker("gh pr list", cwd="app")}
+               "next_action": None, "blocker": blocker("adb devices", cwd="app")}
     assert validate_result(payload) == []
     schema = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "run-result.json").read_text())
-    properties = schema["properties"]["blocker"]["properties"]
-    assert "permission_blocker" in properties["kind"]["enum"]
+    assert "permission_blocker" in schema["properties"]["blocker"]["properties"]["kind"]["enum"]
     assert {"commands", "cwd"} <= set(schema["properties"]["blocker"]["required"])
-    bad = {**payload, "blocker": {**payload["blocker"], "commands": "gh pr list"}}
+    bad = {**payload, "blocker": {**payload["blocker"], "commands": "adb devices"}}
     assert "blocker.commands must be an array of strings or null" in validate_result(bad)
 
 
-# --- auto permission mode on every Claude launch -------------------------------------------
+# --- First Mate's Claude launches stay in auto mode, with no tools ---------------------------
 
 
 def test_first_mate_read_only_claude_command_uses_auto_mode_and_no_tools():
@@ -161,11 +169,10 @@ def test_first_mate_answers_and_fallback_launch_claude_in_auto_mode(monkeypatch)
         commands.append(list(command))
         return stream
 
-    run(FirstMate(runner=claude, model="claude-sonnet-5-5", provider="claude").triage("p"))
-
     async def out_of_usage(command, prompt):
         raise FirstMateQuotaError(None, "codex")
 
+    run(FirstMate(runner=claude, model="claude-sonnet-5-5", provider="claude").triage("p"))
     run(FirstMate(runner=out_of_usage, model="gpt-6-luna", fallback=Profile("claude", "claude-haiku-5-5", "low"),
                   fallback_runner=claude).triage("p"))
     assert len(commands) == 2
@@ -174,30 +181,27 @@ def test_first_mate_answers_and_fallback_launch_claude_in_auto_mode(monkeypatch)
         assert command[command.index("--tools") + 1] == ""
 
 
-# --- the operator rung ---------------------------------------------------------------------
+# --- Harbor runs the commands ----------------------------------------------------------------
 
 
-def test_operator_runs_the_blocked_command_and_resumes_the_builder_with_its_output(db, worktree):
-    (worktree / "app").mkdir()
+def test_harbor_runs_the_blocked_commands_and_resumes_the_builder_with_their_output(db, worktree):
     fake, linear, resumed, notified = Recording(), LinearFake(), [], []
     result = handle(ladder(db, operator=operator(fake), linear=linear, resumed=resumed, notified=notified),
-                    worktree, blocker("printf 'hello' > out.txt", "cat out.txt", "cat missing-file", cwd="app"))
-    # It runs in the requested directory, once, and resumes the same session.
+                    worktree, blocker("adb exec-out screencap -p > shot.png", "adb devices", "adb get-state",
+                                      cwd="app"))
     assert len(fake.calls) == 1 and fake.calls[0]["cwd"] == (worktree / "app").resolve()
-    assert (worktree / "app" / "out.txt").read_text() == "hello"
+    assert (worktree / "app" / "shot.png").read_bytes() == b"PNG-BYTES"
     assert result.rung == 1 and result.action == "resume" and result.resumed and result.same_session
     assert notified == [] and linear.states == []
     run_id, prompt = resumed[0]
-    assert run_id == "builder-session"
-    assert "$ cat out.txt\nexit code: 0\nstdout:\nhello" in prompt
-    assert "$ cat missing-file\nexit code: 1" in prompt and "No such file" in prompt
-    assert "do not load the skill again" in prompt
+    assert run_id == "builder-session" and "Harbor ran these commands for you" in prompt
+    assert "$ adb devices\nexit code: 0\nstdout:\nList of devices attached" in prompt
+    assert "$ adb get-state\nexit code: 1" in prompt and "do not load the skill again" in prompt
     receipt = dict(db.connection.execute("SELECT * FROM permission_delegations").fetchone())
     assert receipt["status"] == "ran" and receipt["ticket"] == "SAMPLE-7" and not receipt["model"]
     assert [item["exit_code"] for item in json.loads(receipt["results_json"])] == [0, 0, 1]
     assert "permission delegation receipt #" in linear.comments[-1][1]
-    escalation = db.escalations()[-1]
-    assert escalation["rung_resolved"] == 1 and escalation["citation"].startswith("first_mate:operator:")
+    assert db.escalations()[-1]["rung_resolved"] == 1
 
 
 def test_env_blocker_with_a_sandbox_denial_and_commands_is_delegated():
@@ -206,91 +210,64 @@ def test_env_blocker_with_a_sandbox_denial_and_commands_is_delegated():
     assert not is_delegable(blocker("adb devices", kind="env_blocker", evidence="adb crashed",
                                     question="Android proof failed."))
     assert not is_delegable(blocker(kind="permission_blocker"))  # nothing to run
-    assert not is_delegable(blocker("gh pr list", kind="product_decision"))
+    assert not is_delegable(blocker("adb devices", kind="product_decision"))
 
 
 def test_a_check_that_fails_when_the_command_runs_falls_through_to_a_person(db, worktree, tmp_path):
-    # The file was a plain file when the builder asked; it is a symlink by the time Harbor runs.
-    (worktree / "notes.txt").write_text("ok")
-    secret = tmp_path / "secret.txt"
+    # The input was a plain file when the builder asked; it is a symlink by the time Harbor runs.
+    (worktree / "app" / "app.apk").write_text("apk")
+    secret = tmp_path / "secret.apk"
     secret.write_text("outside")
 
     class Swapping(Recording):
         async def run(self, **kwargs):
-            (worktree / "notes.txt").unlink()
-            (worktree / "notes.txt").symlink_to(secret)
+            (worktree / "app" / "app.apk").unlink()
+            (worktree / "app" / "app.apk").symlink_to(secret)
             return await super().run(**kwargs)
 
-    fake, linear, resumed, notified = Swapping(), LinearFake(), [], []
-    result = handle(ladder(db, operator=fake, linear=linear, resumed=resumed, notified=notified),
-                    worktree, blocker("cat notes.txt"))
-    assert len(fake.calls) == 1 and result.rung == 2 and result.action == "park" and resumed == [] and notified
-    assert "Harbor stopped" in result.reason and "symlink" in result.reason
+    fake, resumed, notified = Swapping(), [], []
+    result = handle(ladder(db, operator=fake, resumed=resumed, notified=notified), worktree,
+                    blocker("adb install app/app.apk"))
+    assert len(fake.calls) == 1 and result.rung == 2 and resumed == [] and notified
+    assert "Harbor stopped" in result.reason and "without following a link" in result.reason
     assert db.connection.execute("SELECT status FROM permission_delegations").fetchone()[0] == "refused"
 
 
 def test_a_missing_program_falls_through_to_a_person(db, worktree, monkeypatch, tmp_path):
-    empty = tmp_path / "empty-bin"
-    empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
-    resumed, notified = [], []
-    result = handle(ladder(db, operator=operator(), resumed=resumed, notified=notified), worktree,
-                    blocker("ls"))
-    assert result.rung == 2 and resumed == [] and notified and "not installed" in result.reason
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    result = handle(ladder(db, operator=operator(), resumed=[], notified=[]), worktree, blocker("adb devices"))
+    assert result.rung == 2 and "not installed" in result.reason
 
 
 @pytest.mark.parametrize("command, why", [
-    ("touch migrations/0001.sql", "protected path"),
-    ("printf x > ../other-ticket/file", "outside the ticket worktree"),
-    ("cp /etc/hosts notes.txt", "outside the ticket worktree"),
-    ("cd / && ls", "one command per entry"),
-    ("cd /", "not on Harbor's list of delegated programs"),
-    ("echo `whoami`", "command substitution"),
+    ("adb install migrations/0001.apk", "protected path"),
+    ("adb pull /sdcard/x ../other-ticket/file", "outside the ticket worktree"),
+    ("cp /etc/hosts notes.txt", "delegates no file tools"),
+    ("cd / && ls", "no shell"),
+    ("echo `whoami`", "no shell"),
 ])
-def test_commands_that_leave_the_worktree_or_touch_protected_paths_never_run(db, worktree, command, why):
+def test_commands_that_are_not_on_the_allowlist_never_run(db, worktree, command, why):
     fake, resumed, notified = Recording(), [], []
     result = handle(ladder(db, operator=operator(fake), resumed=resumed, notified=notified,
                            protected=("migrations/**",)), worktree, blocker(command))
-    assert fake.calls == [] and resumed == [] and result.rung == 2 and notified
-    assert why in result.reason
+    assert fake.calls == [] and resumed == [] and result.rung == 2 and notified and why in result.reason
 
 
 def test_cwd_outside_the_worktree_never_runs(db, worktree):
     fake = Recording()
-    result = handle(ladder(db, operator=operator(fake), notified=[]), worktree, blocker("ls", cwd="../.."))
+    result = handle(ladder(db, operator=operator(fake), notified=[]), worktree, blocker("adb devices", cwd="../.."))
     assert fake.calls == [] and "outside the ticket worktree" in result.reason
-
-
-def test_only_the_operators_own_temp_directory_is_allowed_outside_the_worktree(db, worktree, tmp_path):
-    import tempfile
-    op = operator(Recording(), temp_root=tmp_path / "optmp")
-    target = op.temp_dir("SAMPLE-7") / "out.txt"
-    resumed = []
-    result = handle(ladder(db, operator=op, resumed=resumed), worktree,
-                    blocker(f"printf ok > {target}", f"cat {target}"))
-    assert result.rung == 1 and len(op.calls) == 1 and "stdout:\nok" in resumed[0][1]
-    assert op.calls[0]["env"]["TMPDIR"] == str(op.temp_dir("SAMPLE-7"))
-    # The shared system temp directory is no longer a blanket exception.
-    shared = Path(tempfile.gettempdir()).resolve() / "harbor-permission-delegation-test.txt"
-    fake = Recording()
-    refused = handle(ladder(db, operator=operator(fake, temp_root=tmp_path / "optmp"), notified=[]), worktree,
-                     blocker(f"printf ok > {shared}"))
-    assert fake.calls == [] and "outside the ticket worktree" in refused.reason
 
 
 def test_the_same_commands_never_run_twice(db, worktree):
     fake, resumed, notified = Recording(), [], []
     lad = ladder(db, operator=operator(fake), resumed=resumed, notified=notified)
-    first = handle(lad, worktree, blocker("printf one >> count.txt"))
-    # The same blocked result delivered again (a replay) is a no-op, not a page.
-    replay = handle(lad, worktree, blocker("printf one >> count.txt"))
+    first = handle(lad, worktree, blocker("adb devices"))
+    replay = handle(lad, worktree, blocker("adb devices"))  # the same blocked result again: a no-op
     assert first.rung == 1 and len(fake.calls) == 1 and len(resumed) == 1
     assert replay.rung == 1 and not replay.resumed and "already delegated and resumed" in replay.reason
-    assert notified == []
-    # The builder blocking again on the same commands after they ran goes to a person.
-    again = handle(lad, worktree, blocker("printf one >> count.txt", question="Still blocked after the run."))
-    assert len(fake.calls) == 1 and (worktree / "count.txt").read_text() == "one"
-    assert again.rung == 2 and "already handled these exact commands" in again.reason and notified
+    again = handle(lad, worktree, blocker("adb devices", question="Still blocked after the run."))
+    assert len(fake.calls) == 1 and again.rung == 2 and "already handled these exact commands" in again.reason
 
 
 def test_a_replay_is_not_a_no_op_when_the_resume_failed(db, worktree):
@@ -299,98 +276,84 @@ def test_a_replay_is_not_a_no_op_when_the_resume_failed(db, worktree):
     async def unavailable(run_id, prompt):
         return False
 
-    lad = UnblockLadder(db, resumer=unavailable, notifier=lambda message: notified.append(message),
-                        operator=operator(fake))
-    handle(lad, worktree, blocker("printf one"))
-    replay = handle(lad, worktree, blocker("printf one"))
+    lad = UnblockLadder(db, resumer=unavailable, notifier=lambda message: notified.append(message), operator=fake)
+    handle(lad, worktree, blocker("adb devices"))
+    replay = handle(lad, worktree, blocker("adb devices"))
     assert len(fake.calls) == 1 and replay.rung == 2 and notified
 
 
 def test_per_ticket_cap_falls_through_to_a_person(db, worktree):
-    fake, resumed, notified = Recording(), [], []
-    lad = ladder(db, operator=operator(fake), resumed=resumed, notified=notified)
+    fake, notified = Recording(), []
+    lad = ladder(db, operator=operator(fake), resumed=[], notified=notified)
     for index in range(MAX_DELEGATIONS_PER_TICKET):
-        assert handle(lad, worktree, blocker(f"printf {index}")).rung == 1
-    capped = handle(lad, worktree, blocker("printf last"))
-    assert len(fake.calls) == MAX_DELEGATIONS_PER_TICKET
-    assert capped.rung == 2 and "cap" in capped.reason and notified
+        assert handle(lad, worktree, blocker(f"adb shell input tap {index} 1")).rung == 1
+    capped = handle(lad, worktree, blocker("adb shell input tap 9 9"))
+    assert len(fake.calls) == MAX_DELEGATIONS_PER_TICKET and capped.rung == 2 and "cap" in capped.reason
 
 
-def test_no_token_value_in_commands_receipt_resume_or_comment(db, worktree, monkeypatch):
-    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
-    monkeypatch.setenv("SAMPLE_GH_TOKEN", TOKEN + "x")
-    # A builder-written file that holds the token: its output must come back redacted.
-    (worktree / "leak.txt").write_text(f"token={TOKEN}\n")
-    fake, linear, resumed = Recording(), LinearFake(), []
-    op = operator(fake, env=github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_GH_TOKEN"},
-                                                {"SAMPLE_GH_TOKEN": TOKEN + "x"}),
-                  secret_names=("SAMPLE_GH_TOKEN",))
-    result = handle(ladder(db, operator=op, linear=linear, resumed=resumed), worktree,
-                    blocker("cat leak.txt", evidence=f"denied with {TOKEN}"))
-    assert result.rung == 1
-    env = fake.calls[0]["env"]
-    # No credential, project token included, reaches a delegated command's environment.
-    assert "SAMPLE_GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and "GH_TOKEN" not in env
-    assert TOKEN not in json.dumps(env) and TOKEN + "x" not in json.dumps(env)
+# --- credentials -----------------------------------------------------------------------------
+
+
+def _project_executor(fake=None):
+    return operator(fake, env=github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_GH_TOKEN"},
+                                                  {"SAMPLE_GH_TOKEN": TOKEN}), secret_names=("SAMPLE_GH_TOKEN",))
+
+
+def _stored(db, resumed, linear):
     rows = [json.dumps(dict(row)) for row in db.connection.execute("SELECT * FROM permission_delegations")]
     rows += [json.dumps(dict(row)) for row in db.escalations()]
-    for text in (*rows, resumed[0][1], *(body for _, body in linear.comments)):
-        assert TOKEN not in text
+    return (*rows, resumed[0][1], *(body for _, body in linear.comments))
+
+
+def test_no_credential_in_a_commands_environment_and_printenv_is_refused(db, worktree, monkeypatch):
+    for name, value in {"GITHUB_TOKEN": TOKEN, "AWS_SECRET_ACCESS_KEY": "aws-secret-value-123456",
+                        "HARBOR_LINEAR_API_KEY": "lin_api_examplevalue123", "HARBOR_DB_PATH": "/ledger.db"}.items():
+        monkeypatch.setenv(name, value)
+    fake = _project_executor(Recording())
+    refused = handle(ladder(db, operator=fake, notified=[]), worktree, blocker("printenv"))
+    assert fake.calls == [] and "prints or changes the environment" in refused.reason
+    assert handle(ladder(db, operator=fake, resumed=[]), worktree, blocker("adb devices")).rung == 1
+    env = fake.calls[0]["env"]
+    for name in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "HARBOR_LINEAR_API_KEY", "HARBOR_DB_PATH", "SAMPLE_GH_TOKEN"):
+        assert name not in env
+    assert TOKEN not in json.dumps(env)
+
+
+def _transforms(token: str) -> dict[str, str]:
+    import base64
+    raw = token.encode()
+    return {"raw": token, "reversed": token[::-1], "base64": base64.b64encode(raw).decode(),
+            "base64 after a prefix": base64.b64encode(b"token=" + raw + b"\n").decode(),
+            "base64 with a one-byte prefix": base64.b64encode(b"x" + raw).decode(),
+            "urlsafe base64": base64.urlsafe_b64encode(b"ab" + raw).decode().rstrip("="), "hex": raw.hex()}
+
+
+@pytest.mark.parametrize("name", list(_transforms(TOKEN)))
+def test_a_token_in_any_spelling_is_never_stored_or_resumed(db, worktree, name):
+    leaked = _transforms(TOKEN)[name]
+    (worktree / "app" / "leak.json").write_text(f"{leaked}\n")  # the fake adb prints what it pushes
+    linear, resumed = LinearFake(), []
+    result = handle(ladder(db, operator=_project_executor(), linear=linear, resumed=resumed), worktree,
+                    blocker("adb push app/leak.json /sdcard/leak.json", evidence=f"denied {TOKEN}"))
+    assert result.rung == 1
+    for text in _stored(db, resumed, linear):
+        assert leaked not in text and leaked[8:-8] not in text
     assert "[redacted]" in resumed[0][1]
 
 
-def test_the_ledger_stores_redacted_command_text(db, worktree, monkeypatch):
-    # A command can name a credential in a form the guard does not see as one; the
-    # ledger still never stores it.
+def test_the_ledger_stores_redacted_command_text(db, worktree):
     from harbor import permission_delegation as delegation
-    connection = db.connection
-    claimed = delegation.claim(connection, "SAMPLE-7", "run", "digest", worktree,
-                               [delegation.redact(f"cat {TOKEN[::-1]}.txt", (TOKEN,))])
-    stored = connection.execute("SELECT commands_json FROM permission_delegations WHERE id=?",
-                                (claimed.receipt_id,)).fetchone()[0]
+    claimed = delegation.claim(db.connection, "SAMPLE-7", "run", "digest", worktree,
+                               [delegation.redact(f"adb install {TOKEN[::-1]}.apk", (TOKEN,))])
+    stored = db.connection.execute("SELECT commands_json FROM permission_delegations WHERE id=?",
+                                   (claimed.receipt_id,)).fetchone()[0]
     assert TOKEN[::-1] not in stored and "[redacted]" in stored
 
 
-def test_commands_get_a_minimal_environment_and_printenv_is_refused(db, worktree, monkeypatch):
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value-123456")
-    monkeypatch.setenv("DATABASE_URL", "postgres://admin:hunter2@db.internal/app")
-    monkeypatch.setenv("HARBOR_LINEAR_API_KEY", "lin_api_examplevalue123")
-    monkeypatch.setenv("SAMPLE_UNRELATED", "visible-if-leaked")
-    monkeypatch.setenv("HARBOR_DB_PATH", "/var/harbor/ledger.db")
-    fake, resumed = Recording(), []
-    op = operator(fake, env=github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_GH_TOKEN"},
-                                                {"SAMPLE_GH_TOKEN": TOKEN}), secret_names=("SAMPLE_GH_TOKEN",))
-    refused = handle(ladder(db, operator=op, notified=[]), worktree, blocker("printenv"))
-    assert fake.calls == [] and refused.rung == 2 and "prints or changes the environment" in refused.reason
-    result = handle(ladder(db, operator=op, resumed=resumed), worktree, blocker("printf done"))
-    assert result.rung == 1
-    env = fake.calls[0]["env"]
-    for name in ("AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "HARBOR_LINEAR_API_KEY", "SAMPLE_UNRELATED",
-                 "HARBOR_DB_PATH", "SAMPLE_GH_TOKEN"):
-        assert name not in env
-    assert env["PATH"] and env["TMPDIR"] == str(op.temp_dir("SAMPLE-7"))
-
-
-def test_a_command_containing_a_credential_never_runs(db, worktree, monkeypatch):
-    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
-    fake = Recording()
-    result = handle(ladder(db, operator=operator(fake), notified=[]), worktree,
-                    blocker(f"curl -H 'Authorization: Bearer {TOKEN}' https://api.github.com"))
-    assert fake.calls == [] and result.rung == 2 and "credential" in result.reason
-    assert TOKEN not in result.reason
-
-
 def test_github_operator_env_passes_only_the_projects_configured_token():
-    # #50: one token per project, read from the variable github_token_env names.
-    # The operator never gets gh's own variables, so no broader token reaches it.
     env = github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_TOKEN", "HARBOR_GITHUB_API_URL": "https://api.github.com"},
                               {"SAMPLE_TOKEN": "value-1234567", "GH_TOKEN": "b-12345678"})
-    assert env["SAMPLE_TOKEN"] == "value-1234567"
-    assert "GH_TOKEN" not in env and "GH_ENTERPRISE_TOKEN" not in env
-    enterprise = github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_TOKEN",
-                                      "HARBOR_GITHUB_API_URL": "https://ghe.example.com/api/v3"},
-                                     {"SAMPLE_TOKEN": "value-1234567", "GH_ENTERPRISE_TOKEN": "c-12345678"})
-    assert "GH_ENTERPRISE_TOKEN" not in enterprise and enterprise["SAMPLE_TOKEN"] == "value-1234567"
+    assert env["SAMPLE_TOKEN"] == "value-1234567" and "GH_TOKEN" not in env and "GH_ENTERPRISE_TOKEN" not in env
 
 
 # --- configuration -------------------------------------------------------------------------
@@ -399,8 +362,7 @@ def test_github_operator_env_passes_only_the_projects_configured_token():
 def test_operator_is_off_unless_the_project_opts_in():
     assert operator_for(enabled=False)[0] is None
     op, line = operator_for(enabled=True, repo="/no/such/repo", base_branch="trunk")
-    assert isinstance(op, CommandExecutor) and op.base_branch == "trunk" and line.startswith("on:")
-    assert "no model" in line
+    assert isinstance(op, CommandExecutor) and op.base_branch == "trunk" and "no model" in line
 
 
 def test_delegate_permissions_must_be_boolean(tmp_path):
@@ -408,7 +370,6 @@ def test_delegate_permissions_must_be_boolean(tmp_path):
     from workflow_support import config
     path = config(tmp_path)
     text = path.read_text()
-    assert "delegate_permissions = false" in text
     assert load_workflow(path).config["decisions"]["delegate_permissions"] is False
     path.write_text(text.replace("delegate_permissions = false", 'delegate_permissions = "yes"'))
     with pytest.raises(ValueError, match="delegate_permissions"):
@@ -425,89 +386,21 @@ def test_launch_prompt_and_skill_tell_the_builder_to_report_permission_blockers(
     monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "ledger.db"))
     cfg = ProjectConfig(name="SampleProject", linear_project_slug="sample", workflow_path=str(config(tmp_path)))
     prompt = " ".join(_pipeline_text(cfg).split())
-    assert 'blocker.kind = "permission_blocker"' in prompt and "`blocker.commands`" in prompt
-    assert "do not ask a person to widen your permissions" in prompt
+    assert 'blocker.kind = "permission_blocker"' in prompt and "no file tools" in prompt
     skill = (Path(__file__).resolve().parents[1] / "workflows/work-pipeline/skills/delivery/SKILL.md").read_text()
     assert 'kind = "permission_blocker"' in " ".join(skill.split())
 
 
-def _doctor_with_delegation(tmp_path, provider):
-    import os
-    import sys
+def test_doctor_reports_delegation(tmp_path):
     from test_github_transport import run_doctor
-    run_doctor(tmp_path, provider, None)  # builds the throwaway registry, pipeline and repo
+    result = run_doctor(tmp_path, "codex", None)
+    assert "Permission delegation: off (set [decisions] delegate_permissions = true" in result.stdout
     workflow = tmp_path / "repo" / ".harbor" / "workflow" / "workflow.toml"
     workflow.write_text(workflow.read_text().replace("delegate_permissions = false", "delegate_permissions = true"))
     env = {k: v for k, v in os.environ.items() if k not in ("LINEAR_API_KEY", "HARBOR_LINEAR_API_KEY")}
     env.update(HARBOR_PROJECTS_FILE=str(tmp_path / "projects.md"), HARBOR_DB_PATH=str(tmp_path / "harbor.db"),
-               GITHUB_TOKEN="dummy-token-value", HARBOR_CLAUDE_EXECUTABLE="/bin/echo",
-               HARBOR_CODEX_EXECUTABLE="/bin/echo")
-    return subprocess.run([sys.executable, "-c", "import sys; from harbor.cli import main; sys.exit(main())",
-                           "doctor", "SampleProject"], env=env, capture_output=True, text=True, timeout=60)
-
-
-def test_doctor_reports_delegation_off_by_default(tmp_path):
-    from test_github_transport import run_doctor
-    result = run_doctor(tmp_path, "claude", None)
-    assert "Permission delegation: off (set [decisions] delegate_permissions = true" in result.stdout
-
-
-@pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_doctor_reports_delegation_on_for_any_provider(tmp_path, provider):
-    result = _doctor_with_delegation(tmp_path, provider)
-    assert ("Permission delegation: on: Harbor runs allowlisted permission-blocked commands itself "
-            "(no model, no shell)") in result.stdout, result.stdout + result.stderr
-    assert "dummy-token-value" not in result.stdout + result.stderr
-
-
-def test_permission_operator_needs_no_claude(monkeypatch):
-    from types import SimpleNamespace
-    import harbor.cli as cli
-    monkeypatch.setattr(cli, "builder_github", lambda *a, **k: {"env": {}, "token_env": None})
-    monkeypatch.setattr(cli.PipelineProfile, "from_project", staticmethod(lambda config: SimpleNamespace()))
-    workflow = SimpleNamespace(config={"decisions": {"delegate_permissions": True}})
-    codex = SimpleNamespace(firstmate_provider="codex", builder_provider="codex", repo_path="/repo")
-    operator, line, ok = cli.permission_operator(codex, workflow, env={})
-    assert isinstance(operator, CommandExecutor) and ok and line.startswith("on:")
-    assert str(operator.repo) == "/repo"
-    off = SimpleNamespace(config={"decisions": {}})
-    assert cli.permission_operator(codex, off, env={})[2] is True  # off by default, nothing to fix
-
-
-def _transforms(token: str) -> dict[str, str]:
-    import base64
-    raw = token.encode()
-    return {
-        "reversed": token[::-1],
-        "base64": base64.b64encode(raw).decode(),
-        "base64 after a prefix": base64.b64encode(b"token=" + raw + b"\n").decode(),
-        "base64 with a one-byte prefix": base64.b64encode(b"x" + raw).decode(),
-        "urlsafe base64": base64.urlsafe_b64encode(b"ab" + raw).decode().rstrip("="),
-        "hex": raw.hex(),
-    }
-
-
-@pytest.mark.parametrize("name", list(_transforms(TOKEN)))
-def test_a_transformed_token_is_never_stored_or_resumed(db, worktree, name):
-    # N1: output that carries the token base64-encoded, reversed or hex-encoded is
-    # redacted before it reaches the receipt, the resume text or Linear.
-    leaked = _transforms(TOKEN)[name]
-    (worktree / "leak.txt").write_text(f"{leaked}\n")
-    fake, linear, resumed = Recording(), LinearFake(), []
-    op = operator(fake, env=github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_GH_TOKEN"},
-                                                {"SAMPLE_GH_TOKEN": TOKEN}), secret_names=("SAMPLE_GH_TOKEN",))
-    result = handle(ladder(db, operator=op, linear=linear, resumed=resumed), worktree, blocker("cat leak.txt"))
-    assert result.rung == 1
-    rows = [json.dumps(dict(row)) for row in db.connection.execute("SELECT * FROM permission_delegations")]
-    for text in (*rows, resumed[0][1], *(body for _, body in linear.comments)):
-        assert leaked not in text
-        assert leaked[8:-8] not in text  # not even the stable middle of the encoding
-    assert "[redacted]" in resumed[0][1]
-
-
-def test_delegated_commands_never_find_a_program_planted_in_the_worktree(worktree, monkeypatch, tmp_path):
-    planted = worktree / "node_modules" / ".bin"
-    planted.mkdir(parents=True)
-    monkeypatch.setenv("PATH", f"{planted}:/usr/bin:/bin")
-    env = operator(temp_root=tmp_path / "optmp").environment(worktree.resolve(), "SAMPLE-7")
-    assert str(planted) not in env["PATH"].split(":") and "/usr/bin" in env["PATH"].split(":")
+               GITHUB_TOKEN="dummy-token-value", HARBOR_CODEX_EXECUTABLE="/bin/echo")
+    on = subprocess.run([sys.executable, "-c", "import sys; from harbor.cli import main; sys.exit(main())",
+                         "doctor", "SampleProject"], env=env, capture_output=True, text=True, timeout=60)
+    assert "Permission delegation: on: Harbor runs allowlisted permission-blocked commands itself" in on.stdout, on.stdout
+    assert "dummy-token-value" not in on.stdout + on.stderr

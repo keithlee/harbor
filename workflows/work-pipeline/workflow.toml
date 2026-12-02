@@ -44,9 +44,9 @@ max_attempts = 3
 mode = "cite_only"
 require_citation = true
 require_rationale = true
-# true: when the builder's sandbox or permissions deny a command on Harbor's
-# allowlist, Harbor runs it itself (no model, no shell) in the ticket worktree,
-# OUTSIDE the builder sandbox, and resumes the builder with the output.
+# true: when the builder's sandbox stops a command on Harbor's short allowlist
+# (git fetch/push, adb, simctl, curl GET), Harbor runs it itself (no model, no
+# shell) OUTSIDE the builder sandbox and resumes the builder with the output.
 # false: a person is asked instead.
 delegate_permissions = false
 
