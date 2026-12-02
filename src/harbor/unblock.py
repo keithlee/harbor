@@ -539,36 +539,51 @@ def _ticket_pr_links(ticket: Mapping[str, Any]) -> list[str]:
     return links
 
 
-PUSHED_REF_PREFIX = "refs/harbor/unblock/"
-
-
 def pushed_changed_paths(repo_path: str | Path, base_sha: str, head_sha: str, *, remote: str = "origin",
                          timeout: float = 120) -> list[str]:
     """Paths that differ between Harbor's recorded base and a pull request head GitHub reported.
 
-    Runs in the operator's checkout, comparing two commits named by SHA, so
-    nothing the builder controls in its worktree (``HEAD``, branches, refs)
-    is consulted.  A head that is not in the local object store is fetched
-    from the operator's configured remote into a private ref.  Fails closed
-    when either commit cannot be read.
+    The operator's object store is shared with every builder worktree, so a
+    builder can plant its own object under the head's SHA (git does not check
+    an object's hash when it reads it for a diff).  Both commits are therefore
+    fetched from the operator's configured remote into a private, empty
+    repository, where ``index-pack`` verifies every object it receives, and
+    diffed there.  Only commits and trees are fetched (``--depth=1
+    --filter=blob:none``): a name-only diff without rename detection reads no
+    blob.  Fails closed when the remote, either commit or the diff cannot be
+    read.
     """
 
     for sha in (base_sha, head_sha):
         if not _FULL_SHA.fullmatch(sha or ""):
             raise ChangedPathsUnobservable(f"not a full commit SHA: {sha!r}")
-    present = run_git(repo_path, "cat-file", "-e", f"{head_sha}^{{commit}}", timeout=timeout)
-    if present.returncode != 0:
-        fetched = run_git(repo_path, "fetch", "--no-tags", "--no-write-fetch-head", "--quiet", "--end-of-options",
-                          remote, f"+{head_sha}:{PUSHED_REF_PREFIX}{head_sha}", timeout=timeout)
+    url = run_git(repo_path, "remote", "get-url", "--end-of-options", remote, timeout=timeout)
+    if url.returncode != 0 or not url.stdout.strip():
+        raise ChangedPathsUnobservable(f"cannot read the URL of remote {remote}: {(url.stderr or '').strip()}")
+    with tempfile.TemporaryDirectory(prefix="harbor-unblock-head-") as scratch:
+        private = Path(scratch) / "repo.git"
+        created = run_git(scratch, "init", "--quiet", "--bare", str(private), timeout=timeout)
+        if created.returncode != 0:
+            raise ChangedPathsUnobservable(f"cannot create a private repository: {created.stderr.strip()}")
+        # A named remote: a partial fetch records its promisor remote by name.
+        named = run_git(private, "config", "remote.harbor.url", url.stdout.strip(), timeout=timeout)
+        if named.returncode != 0:
+            raise ChangedPathsUnobservable(f"cannot configure the private repository: {named.stderr.strip()}")
+        fetched = run_git(private, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1",
+                          "--filter=blob:none", "--end-of-options", "harbor",
+                          f"{base_sha}:refs/harbor/base", f"{head_sha}:refs/harbor/head", timeout=timeout)
         if fetched.returncode != 0:
             raise ChangedPathsUnobservable(
-                f"cannot fetch pull request head {head_sha} from {remote}: {(fetched.stderr or '').strip()[-300:]}"
+                f"cannot fetch pull request head {head_sha} and base {base_sha} from {remote}: "
+                f"{(fetched.stderr or '').strip()[-300:]}"
             )
-    diffed = run_git(repo_path, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=dirty",
-                     base_sha, head_sha, "--", timeout=timeout)
-    if diffed.returncode != 0:
-        raise ChangedPathsUnobservable(f"cannot diff pull request head {head_sha} against base {base_sha}: {diffed.stderr.strip()}")
-    return nul_paths(diffed.stdout)
+        diffed = run_git(private, "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--",
+                         timeout=timeout)
+        if diffed.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot diff pull request head {head_sha} against base {base_sha}: {diffed.stderr.strip()}"
+            )
+        return nul_paths(diffed.stdout)
 
 
 def protected_paths_at_base(repo_path: str | Path, base_sha: str, *, timeout: float | None = 10) -> tuple[str, ...]:

@@ -14,6 +14,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +42,8 @@ def project(tmp_path: Path, monkeypatch) -> SimpleNamespace:
         monkeypatch.delenv(key, raising=False)
     remote, checkout = tmp_path / "remote.git", tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    # As GitHub does: the PR-head check fetches commits and trees only.
+    subprocess.run(["git", "-C", str(remote), "config", "uploadpack.allowFilter", "true"], check=True)
     subprocess.run(["git", "clone", "-q", str(remote), str(checkout)], check=True, capture_output=True)
     (checkout / "README.md").write_text("main\n", encoding="utf-8")
     (checkout / "AGENTS.md").write_text(AGENTS, encoding="utf-8")
@@ -479,3 +482,31 @@ def test_an_edit_behind_a_forged_index_stat_is_still_observed(project) -> None:
     assert "README.md" in observed_changed_paths(project.wt, project.checkout, base, ()).paths
     assert_parked(project, handle(project))
 
+
+# --- a PR head object in the shared object store is the builder's to forge ---------------------
+
+
+def forge_loose_commit(checkout: Path, sha: str, like: str) -> None:
+    """Replace the shared store's object ``sha`` with the body of commit ``like`` (its tree, not ``sha``'s)."""
+
+    body = subprocess.run(["git", "cat-file", "commit", like], cwd=checkout, check=True,
+                          capture_output=True).stdout
+    loose = checkout / ".git" / "objects" / sha[:2] / sha[2:]
+    loose.parent.mkdir(parents=True, exist_ok=True)
+    if loose.exists():
+        loose.chmod(0o644)
+    loose.write_bytes(zlib.compress(b"commit %d\0" % len(body) + body))
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_a_forged_local_pr_head_object_does_not_hide_pushed_changes(project, present) -> None:
+    head = push_protected_side_branch(project)
+    base = git(project.checkout, "rev-parse", "origin/main")
+    if not present:
+        # Only the remote has the real head; the builder plants its own copy locally.
+        loose = project.checkout / ".git" / "objects" / head[:2] / head[2:]
+        loose.chmod(0o644)
+        loose.unlink()
+    forge_loose_commit(project.checkout, head, base)
+    assert git(project.checkout, "diff", "--name-only", base, head) == ""  # guard: the local store now lies
+    assert_parked(project, handle(project, pr_urls=(PR_URL,), github=FakeGitHub(head), github_repository="acme/widgets"))
