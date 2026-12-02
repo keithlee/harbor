@@ -235,9 +235,13 @@ def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: b
 
 
 def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout: float | None = None,
-                     check: bool = False, environ: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                     check: bool = False, environ: Mapping[str, str] | None = None,
+                     errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened, credential-free git in a builder ``worktree`` of ``repo``, pinned to verified git dirs.
 
+    With ``errors`` (``"replace"``, say) output is decoded as UTF-8 with that
+    handler, so a caller reading path names survives non-UTF-8 names; without
+    it, the locale encoding is used strictly, as before.
     Raises :class:`UnsafeGitDirectory` without running git when the worktree's
     metadata does not belong to ``repo``.
     """
@@ -251,7 +255,8 @@ def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout
         args = (args[0], IGNORE_SUBMODULES, *(a for a in args[1:] if not a.startswith("--ignore-submodules")))
     return subprocess.run(
         git_argv(*args), cwd=str(work), env=env,
-        capture_output=True, text=True, timeout=timeout, check=check,
+        capture_output=True, text=True, encoding="utf-8" if errors else None, errors=errors,
+        timeout=timeout, check=check,
     )
 
 

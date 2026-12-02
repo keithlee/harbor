@@ -10,6 +10,7 @@ there is no replacement-session fallback.
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import inspect
 import json
@@ -24,6 +25,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from harbor import auto_accept as auto_accept_policy
+from harbor.auto_accept import AutoAcceptPolicy
+from harbor import decision_risk
 from harbor.db import apply_phase7_migration
 from harbor.facts.remediation import RemediationResult, execute_remediation
 from harbor.resources import runtime_asset
@@ -293,6 +297,7 @@ class UnblockResult:
     linear_writes: tuple[str, ...] = ()
     reason: str = ""
     escalation: Mapping[str, Any] | None = None
+    auto_accept: Mapping[str, Any] | None = None
 
     @property
     def same_session(self) -> bool:
@@ -322,6 +327,7 @@ class UnblockResult:
             "linear_writes": list(self.linear_writes),
             "reason": self.reason,
             "escalation": dict(self.escalation) if self.escalation else None,
+            "auto_accept": dict(self.auto_accept) if self.auto_accept else None,
         }
 
 
@@ -456,6 +462,74 @@ def _protected_from_agents(root: Path) -> tuple[str, ...]:
     return ()
 
 
+PATH_FIELDS = ("path", "file", "paths", "files", "touched_paths", "touchedFiles")
+
+
+def _nul_paths(output: str) -> list[str]:
+    # A non-UTF-8 byte becomes U+FFFD: the directory part still matches a
+    # protected pattern, and the text stays encodable for prompts and JSON.
+    return [item for item in output.split("\0") if item]
+
+
+def _audit_escalated(db: Any, audit_id: int | None, reason: str) -> None:
+    """Correct an audit row to ``escalated``; a ledger error never breaks blocker handling."""
+    try:
+        decision_risk.update(db, audit_id, decision="escalated", reason=reason)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _auto_accept_delivered(db: Any, escalation_id: Any) -> bool:
+    """Whether the ladder's auto-accept receipt for ``escalation_id`` reached a builder."""
+    try:
+        return any(
+            row.get("escalation_id") == escalation_id and row.get("source") == "ladder" and row.get("delivered") == 1
+            for row in auto_accept_policy.history_for_escalation(db, escalation_id)
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_blocker_hooks(workflow: Any) -> bool:
+    hooks = (getattr(workflow, "config", None) or {}).get("hooks", {}) if workflow else {}
+    return any(hook.get("event") == "blocker" and hook.get("mode") != "off" for hook in hooks.values())
+
+
+def _observed_changed_paths(worktree: Path, base_branch: str, *, repo: str | Path | None = None) -> list[str]:
+    """Every changed, staged, untracked and branch path in ``worktree``, exactly.
+
+    Git runs through :func:`harbor.safe_git.run_worktree_git` (hardened, no
+    credentials, pinned to ``repo``'s verified git directories; ``repo``
+    defaults to ``worktree`` itself).  ``-z`` output is read as NUL-separated
+    names, which git prints verbatim (no quoting of non-ASCII or special
+    characters, whatever ``core.quotePath`` says), and ``--no-renames`` lists both sides of a rename, so a
+    protected file moved elsewhere still counts.  Raises when git cannot
+    report them; the caller then never auto-accepts.
+    """
+
+    repo = worktree if repo is None else repo
+
+    def git(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+        return run_worktree_git(worktree, repo, *args, timeout=5, check=check, errors="replace")
+
+    paths = _nul_paths(git("diff", IGNORE_SUBMODULES, "--name-only", "-z", "--no-renames", "HEAD", check=True).stdout)
+    paths += _nul_paths(git("ls-files", "-z", "--others", "--exclude-standard", check=True).stdout)
+    # Linked worktrees are created from the configured remote branch;
+    # a matching local branch need not exist and may be stale.
+    base_sha = None
+    for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
+        resolved = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+        if resolved.returncode == 0:
+            base_sha = resolved.stdout.strip()
+            break
+    if base_sha is None:
+        raise ValueError("cannot inspect changed paths against configured base branch")
+    branch_diff = git("diff", IGNORE_SUBMODULES, "--name-only", "-z", "--no-renames", f"{base_sha}...HEAD")
+    if branch_diff.returncode != 0:
+        raise ValueError("cannot inspect changed paths against configured base branch")
+    return paths + _nul_paths(branch_diff.stdout)
+
+
 def touches_protected_paths(
     blocker: Mapping[str, Any],
     *,
@@ -464,9 +538,10 @@ def touches_protected_paths(
 ) -> bool:
     """Fail closed when observed paths overlap the configured protected set."""
 
+    # The union of every path-bearing field: no key (an empty reported
+    # ``paths``, say) may shadow the observed paths in ``touched_paths``.
     touched = _normalise_paths(
-        list(_paths(_value(blocker, "path", "file", default=None)))
-        + _paths(_value(blocker, "paths", "files", "touched_paths", "touchedFiles", default=None))
+        [item for name in PATH_FIELDS for item in _paths(_value(blocker, name, default=None))]
     )
     configured = _normalise_paths(protected_paths)
     if repo_path is not None:
@@ -492,6 +567,60 @@ def touches_protected_paths(
             ):
                 return True
     return False
+
+
+def _mentions_protected_path(
+    blocker: Mapping[str, Any], protected_paths: Iterable[str], repo_path: str | Path | None,
+) -> bool:
+    """Whether the question, options or recommendation MENTION a protected path.
+
+    A path the builder has not touched yet is still protected: "Edit
+    infra/deploy.yml" names it before any diff exists.  Matching is
+    case-folded, and a bare word equal to a protected pattern's leading
+    directory ("infra" for ``infra/**``) counts too.
+    """
+
+    from harbor.auto_accept import mentioned_paths
+
+    patterns = list(protected_paths)
+    if repo_path is not None:
+        patterns += list(_protected_from_agents(Path(repo_path)))
+    folded = [pattern.casefold() for pattern in _normalise_paths(patterns)]
+    if not folded:
+        return False
+    mentioned = mentioned_paths(blocker)
+    if touches_protected_paths({"touched_paths": mentioned}, protected_paths=folded):
+        return True
+    words = set(mentioned)
+    return any(name in words for pattern in folded for name in _protected_names(pattern))
+
+
+# Path segments too generic to identify a protected area by name.
+_GENERIC_SEGMENTS = frozenset(
+    {"src", "lib", "libs", "app", "apps", "test", "tests", "spec", "specs", "doc", "docs", "pkg", "packages",
+     "internal", "cmd", "bin", "source", "sources", "main", "core", "common", "utils", "util"}
+)
+
+
+def _protected_names(pattern: str) -> set[str]:
+    """Whole-word names that identify a protected pattern: every non-wildcard
+    segment (except generic ones such as ``src``), plus a file pattern's stem.
+
+    ``src/harbor/security/**`` yields ``harbor`` and ``security``;
+    ``src/harbor/worktree.py`` yields ``harbor``, ``worktree.py`` and
+    ``worktree``.  A near-name such as "infrastructure" for ``infra/**`` is not
+    matched (a documented limitation).
+    """
+
+    names: set[str] = set()
+    for segment in pattern.strip("/").split("/"):
+        if not segment or any(char in segment for char in "*?[") or segment in _GENERIC_SEGMENTS:
+            continue
+        names.add(segment)
+        stem = segment.rsplit(".", 1)[0] if "." in segment.strip(".") else ""
+        if stem and stem not in _GENERIC_SEGMENTS:
+            names.add(stem)
+    return names
 
 
 def is_product_decision(blocker: Mapping[str, Any]) -> bool:
@@ -948,9 +1077,13 @@ class UnblockLadder:
         policy: BlockerPolicy | None = None,
         base_branch: str = "main",
         linear_projects: Iterable[str] = (),
+        auto_accept: AutoAcceptPolicy | None = None,
         github_profile: Any | None = None,
     ) -> None:
         self.db = db
+        # ``None`` reads the project's workflow ([decisions]) on every blocker,
+        # falling back to the default policy (on) when no workflow is attached.
+        self.auto_accept_policy = auto_accept
         # The project's PipelineProfile: names the GitHub token variable a
         # github_transport blocker is checked against (never the gh login).
         self.github_profile = github_profile
@@ -1078,6 +1211,32 @@ class UnblockLadder:
         command = build_resume_command(run_id, prompt)
         resumed = await _invoke_resume(self.resumer, command)
         return resumed, command
+
+    def _auto_accept_withdrawn(self) -> str:
+        """Why auto-accept is now off (re-read at launch), or ``""``."""
+
+        if self.policy.decision_mode == "human":
+            return "auto-accept was turned off before the builder started (the decision mode is human)"
+        policy = self._auto_accept()
+        if not policy.enabled:
+            return f"auto-accept was turned off before the builder started ({policy.disabled_by or 'disabled'})"
+        return ""
+
+    def _auto_accept(self) -> AutoAcceptPolicy:
+        """The current auto-accept policy; an unreadable workflow disables it."""
+
+        if self.auto_accept_policy is not None:
+            return self.auto_accept_policy
+        workflow = getattr(self, "workflow", None)
+        if workflow is None:
+            return AutoAcceptPolicy()
+        try:
+            reload = getattr(workflow, "reload", None)
+            if callable(reload):
+                workflow = self.workflow = reload()
+            return auto_accept_policy.policy_from_config(workflow.config)
+        except (OSError, ValueError):
+            return AutoAcceptPolicy(enabled=False)
 
     async def _notify(self, reason: str) -> bool:
         if self.notifier is None:
@@ -1215,6 +1374,9 @@ class UnblockLadder:
         if ticket.get("blocked_by"):
             raise TicketNotUnblockable("blocked ticket has unresolved dependencies")
         blocker_value = dict(blocker or _blocker(final))
+        # The blocker exactly as the builder reported it, before Harbor adds
+        # observed paths: First Mate binds its answer to this digest.
+        reported_blocker = dict(blocker_value)
         ticket_id = _identifier(ticket)
         run_id = _run_id(run)
         kind = _kind(blocker_value)
@@ -1224,6 +1386,9 @@ class UnblockLadder:
         run_repo = Path(str(run_repo_value)) if run_repo_value else None
         authority_repo = run_repo if run_repo is not None and run_repo.is_dir() else self.repo_path
 
+        # Whether Harbor itself observed the worktree's changed paths.  Without
+        # that observation protection is unknown, and auto-accept fails closed.
+        observed_paths = False
         # When the project repository is a git checkout (always, for a
         # registered project), the run's own worktree is always inspected: a
         # builder that deletes or breaks its ``.git`` must not skip the
@@ -1240,27 +1405,9 @@ class UnblockLadder:
             # with no hooks, fsmonitor or credentials.
             if self.repo_path is None:
                 raise ValueError("cannot inspect changed paths without the project repository")
-
-            def git(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
-                return run_worktree_git(authority_repo, self.repo_path, *args, timeout=5, check=check)
-
-            paths = git("diff", IGNORE_SUBMODULES, "--name-only", "HEAD", check=True).stdout.splitlines()
-            paths += git("ls-files", "--others", "--exclude-standard", check=True).stdout.splitlines()
-            # Linked worktrees are created from the configured remote branch;
-            # a matching local branch need not exist and may be stale.
-            base_sha = None
-            for ref in (f"refs/remotes/origin/{self.base_branch}", f"refs/heads/{self.base_branch}"):
-                resolved = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-                if resolved.returncode == 0:
-                    base_sha = resolved.stdout.strip()
-                    break
-            if base_sha is None:
-                raise ValueError("cannot inspect changed paths against configured base branch")
-            branch_diff = git("diff", IGNORE_SUBMODULES, "--name-only", f"{base_sha}...HEAD")
-            if branch_diff.returncode != 0:
-                raise ValueError("cannot inspect changed paths against configured base branch")
-            paths += branch_diff.stdout.splitlines()
-            blocker_value["touched_paths"] = list(set(paths + _paths(blocker_value.get("touched_paths"))))
+            paths = _observed_changed_paths(authority_repo, self.base_branch, repo=self.repo_path)
+            blocker_value["touched_paths"] = sorted(set(paths + _paths(blocker_value.get("touched_paths"))))
+            observed_paths = True
         protected = touches_protected_paths(blocker_value, protected_paths=self.protected_paths, repo_path=authority_repo)
         adapter = (
             deterministic_capability_adapter(blocker_value, authority_repo)
@@ -1373,6 +1520,9 @@ class UnblockLadder:
         # adapter returns a hand-built TriageResult rather than going through
         # ``triage``'s validator.
         workflow = getattr(self, "workflow", None)
+        # A required validator that blocked an automatic answer for this
+        # blocker keeps it with a human: auto-accept must not route around it.
+        rung_one_validator_blocked = False
         if workflow and triage_result.resolved:
             from harbor.hooks import execute_event
             from harbor.workflow_store import record
@@ -1382,6 +1532,7 @@ class UnblockLadder:
             for receipt in receipts:
                 record(self.db.connection,receipt)
             if any(receipt["blocking"] for receipt in receipts):
+                rung_one_validator_blocked = True
                 triage_result = TriageResult("escalate",reason="configured decision validator blocked resolution")
         if triage_result.resolved and triage_result.citation.strip() and triage_result.answer.strip():
             escalation = self._decide(
@@ -1445,6 +1596,103 @@ class UnblockLadder:
         )
         escalation_id = _value(escalation, "id", default=None) if isinstance(escalation, Mapping) else None
         label = f"escalation #{escalation_id}" if escalation_id is not None else "escalation"
+        # The builder recommended its own first option: record that option as
+        # the answer and resume, unless a guardrail keeps it with a human.
+        # Recompute protection here: triage can escalate (human decision mode,
+        # conflicting instructions, the rung-1 cap) before its own check.
+        # (A builder-reported ``protected_paths`` key is rejected by the
+        # run-result validator, so only the project's patterns and AGENTS.md
+        # apply here.)
+        protected_patterns = list(self.protected_paths)
+        protected_now = protected or triage_result.reason == "protected path" or touches_protected_paths(
+            blocker_value, protected_paths=protected_patterns, repo_path=authority_repo,
+        ) or _mentions_protected_path(blocker_value, protected_patterns, authority_repo)
+        human_decisions = self.policy.decision_mode == "human"
+        validators = "blocked" if rung_one_validator_blocked else "passed"
+        assessment = auto_accept_policy.assess(
+            self.db, ticket_id, run_id, blocker_value, self._auto_accept(),
+            parked_for_human=_is_parked_for_human(final),
+            protected=protected_now,
+            human_decisions=human_decisions,
+            paths_unknown=not observed_paths,
+            validators=validators,
+        )
+        if not rung_one_validator_blocked and _has_blocker_hooks(workflow):
+            # Option 1 is an automatic answer too: it goes through the same
+            # configured decision validators as a rung-1 answer.  They run only
+            # for an answer Harbor would otherwise give; anything else stays
+            # ``unchecked``, which First Mate also refuses.
+            validators = "unchecked"
+            if assessment.accepted:
+                validators = await self._validate_auto_accept(
+                    workflow, ticket_id, run_id, blocker_value, escalation_id, assessment.option, authority_repo,
+                )
+                if validators != "passed":
+                    assessment = dataclasses.replace(
+                        assessment, status="refused", reason=auto_accept_policy.VALIDATOR_BLOCKED_REASON,
+                    )
+        if assessment.accepted and (escalation_id is None or not run_id):
+            assessment = dataclasses.replace(
+                assessment, status="refused", reason="the escalation has no ledger id or builder session",
+            )
+        auto_accept_policy.record_eligibility(
+            self.db, escalation_id, reported_blocker, protected=protected_now or not observed_paths,
+            human_decisions=human_decisions, validators=validators,
+            # The real reason the ladder kept option 1 with a human, so First
+            # Mate (and the audit log) never report a stand-in reason.
+            note="" if assessment.accepted else assessment.reason,
+        )
+        audit_id = None
+        if assessment.risk is not None:
+            # The audit write can never break blocker handling; if it fails,
+            # Harbor does not auto-accept, so no accept goes unaudited.
+            try:
+                audit_id = decision_risk.record(
+                    self.db, project=getattr(self, "workflow_project", None), ticket=ticket_id,
+                    escalation_id=escalation_id, run_id=run_id, source="ladder", blocker=blocker_value,
+                    options=list(assessment.options), classification=assessment.risk,
+                    decision="auto_accepted" if assessment.accepted else "escalated", reason=assessment.reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                audit_id = None
+                if assessment.accepted:
+                    assessment = dataclasses.replace(
+                        assessment, status="refused",
+                        reason=f"Harbor could not record the audit entry for this decision ({exc})",
+                    )
+            else:
+                if assessment.accepted and audit_id is None:
+                    assessment = dataclasses.replace(
+                        assessment, status="refused", reason="Harbor could not record the audit entry for this decision",
+                    )
+        if assessment.accepted:
+            try:
+                accepted = await self._auto_accept_first_option(
+                    ticket, ticket_id, run_id, kind, question, blocker_value, escalation, assessment, remediation,
+                    searched,
+                )
+            except auto_accept_policy.EscalationNotOpen:
+                # A human answered while the validators ran: their answer
+                # wins, and Harbor neither comments, notifies nor resumes.
+                why = f"a human answered {label} before Harbor could auto-accept option 1"
+                _audit_escalated(self.db, audit_id, why)
+                return UnblockResult(
+                    ticket_id, run_id, kind, question, 2, "park", False, searched=searched,
+                    remediation=remediation, reason=why, escalation=escalation,
+                )
+            except BaseException as exc:
+                # Resumer, hand-off callback or ledger errors, and
+                # cancellation: unless option 1 already reached a builder,
+                # the audit row must not keep saying auto_accepted.  The
+                # correction never masks the original error.
+                if not _auto_accept_delivered(self.db, escalation_id):
+                    _audit_escalated(self.db, audit_id, f"the auto-accept did not reach the builder: "
+                                     f"{type(exc).__name__}: {exc}".rstrip(": "))
+                raise
+            if isinstance(accepted, UnblockResult):
+                return accepted
+            _audit_escalated(self.db, audit_id, accepted)
+            assessment = dataclasses.replace(assessment, status="refused", reason=accepted)
         body = (
             f"[harbor] Blocked {ticket_id} after deterministic remediation and rung-1 triage ({label}).\n"
             f"Question: {question}\n"
@@ -1454,6 +1702,7 @@ class UnblockLadder:
             f"Recommendation: {blocker_value.get('recommendation') or 'No supported recommendation'}\n"
             f"Evidence: {json.dumps(blocker_value.get('evidence', []))}\n"
             f"Prior attempts: {self._prior_rung_zero(ticket_id, kind) + self._prior_rung_one(ticket_id, kind)}\n"
+            + (auto_accept_policy.refusal_line(assessment) if assessment.status == "refused" else "")
             + _reply_instruction(escalation_id)
         )
         writes: list[str] = []
@@ -1496,6 +1745,164 @@ class UnblockLadder:
             linear_writes=tuple(writes),
             reason=reason,
             escalation=escalation,
+        )
+
+    async def _validate_auto_accept(
+        self,
+        workflow: Any,
+        ticket_id: str,
+        run_id: str,
+        blocker_value: Mapping[str, Any],
+        escalation_id: Any,
+        option: str,
+        authority_repo: Path | None,
+    ) -> str:
+        """Run the project's ``blocker`` hooks on option 1; ``passed`` or ``blocked``."""
+
+        from harbor.hooks import execute_event
+        from harbor.workflow_store import record
+
+        decision = {
+            "answer": option,
+            "citation": f"{auto_accept_policy.AUTO_ACCEPT_CITATION}:escalation-{escalation_id}",
+            "reason": "the builder recommended its own first option (structured recommended_option_index = 0); "
+                      "auto-accept-first-option policy",
+        }
+        context = {"project": getattr(self, "workflow_project", None), "ticket": ticket_id, "run_id": run_id,
+                   "blocker": blocker_value, "decision": decision}
+        receipts = await execute_event(workflow, "blocker", context, cwd=authority_repo)
+        for receipt in receipts:
+            record(self.db.connection, receipt)
+        return "blocked" if any(receipt["blocking"] for receipt in receipts) else "passed"
+
+    async def _auto_accept_first_option(
+        self,
+        ticket: Mapping[str, Any],
+        ticket_id: str,
+        run_id: str,
+        kind: str,
+        question: str,
+        blocker_value: Mapping[str, Any],
+        escalation: Mapping[str, Any] | None,
+        assessment: auto_accept_policy.Assessment,
+        remediation: RemediationResult,
+        searched: tuple[str, ...],
+    ) -> UnblockResult | str:
+        """Answer an escalation with the builder's recommended first option.
+
+        Returns the result, or -- when nothing was handed over -- the reason
+        to show in the park comment.  The project policy is re-read right
+        before the resume and again when the runner begins its launch; if
+        auto-accept was turned off meanwhile (``auto_accept_first_option =
+        false`` or ``decisions.mode = "human"``) the launch is abandoned,
+        the receipt withdrawn and the escalation left open.
+
+        The receipt is written before the resume, so a re-block inside the
+        same resumed session sees it and the loop guard holds.  It is marked
+        delivered at the hand-off: when a Harbor runner has actually started
+        the builder process with option 1 (``SpawnObserver``), or -- for a
+        resumer that never reaches a runner -- when it returns success.  A
+        runner's early failure (deadline exhausted, executable missing,
+        session unavailable) is not a hand-off.  From the hand-off on, the
+        Linear comment is posted even if the turn is later cancelled or fails,
+        and the escalation is NOT reopened.  Without a hand-off the
+        escalation is reopened, the receipt marked undelivered, and ``None``
+        returned so the escalation is parked for a human as usual.
+
+        Ordering: on the nested ``WorktreeDispatcher`` path the resume returns
+        only after the builder's whole turn, so this comment is posted after
+        any comments that turn produced.
+        """
+
+        escalation_id = _value(escalation, "id", default=None)
+        withdrawn = self._auto_accept_withdrawn()
+        if withdrawn:
+            return withdrawn  # nothing recorded; the escalation stays open
+        policy = self._auto_accept()
+        recommendation = _text(blocker_value.get("recommendation")).strip()
+        auto_accept_policy.record(
+            self.db, escalation_id=escalation_id, ticket=ticket_id, run_id=run_id, source="ladder", kind=kind,
+            question=question, option=assessment.option, recommendation=recommendation, method=assessment.method,
+        )
+        answer = auto_accept_policy.answer_text(escalation_id, assessment.option)
+        citation = f"{auto_accept_policy.AUTO_ACCEPT_CITATION}:escalation-{escalation_id}"
+        launched = False
+
+        def handed_over() -> None:
+            nonlocal launched
+            if not launched:
+                auto_accept_policy.mark_delivered(self.db, escalation_id)
+                launched = True
+
+        from harbor.runner.base import SPAWN_OBSERVER, SpawnObserver
+
+        gate: dict[str, str] = {}
+
+        def still_enabled() -> None:
+            # Called by the runner as it begins the launch, before any spawn.
+            # Remembered here too, in case a layer between converts the error.
+            if launched:
+                return  # this launch already handed option 1 over
+            why = self._auto_accept_withdrawn()
+            if why:
+                gate["withdrawn"] = why
+                raise auto_accept_policy.AutoAcceptWithdrawn(why)
+
+        observer = SpawnObserver(on_start=handed_over, on_attempt=still_enabled)
+        token = SPAWN_OBSERVER.set(observer)
+        writes: list[str] = []
+        resumed, command = False, None
+        withdrawn_reason = ""
+        try:
+            try:
+                resumed, command = await self._resume(
+                    ticket_id, run_id, answer=answer, citation=citation,
+                    reason=f"Harbor auto-accepted option 1 for escalation #{escalation_id}",
+                    next_action="Apply option 1, then verify the ticket acceptance criteria.",
+                )
+            except auto_accept_policy.AutoAcceptWithdrawn as exc:
+                withdrawn_reason = str(exc)
+            finally:
+                SPAWN_OBSERVER.reset(token)
+            # Once the builder started with option 1 the answer is delivered;
+            # a later opt-out cannot withdraw it.
+            withdrawn_reason = "" if launched else (withdrawn_reason or gate.get("withdrawn", ""))
+            # A resumer that never reached a Harbor runner (an embedded or
+            # test seam) can only report success; a real runner reports the
+            # actual process start through the observer.
+            if resumed and not observer.attempted:
+                handed_over()
+        finally:
+            if launched:
+                # The builder has option 1: announce it whatever happens next.
+                body = auto_accept_policy.comment(
+                    ticket_id, escalation_id, question=question, option=assessment.option,
+                    recommendation=recommendation, count=assessment.count, policy=policy,
+                )
+                try:
+                    if await _linear_comment(self.linear, self.db, _issue_id(ticket), body):
+                        writes.append("comment")
+                except Exception:
+                    pass  # a comment failure never undoes a delivered answer
+            elif withdrawn_reason:
+                auto_accept_policy.withdraw(self.db, escalation_id)
+            else:
+                auto_accept_policy.reopen(self.db, escalation_id)
+        if withdrawn_reason:
+            return withdrawn_reason
+        if not launched:
+            return "the retained builder session could not be resumed (no builder started), so it was not delivered"
+        receipt = {
+            "escalation_id": escalation_id, "option": assessment.option, "method": assessment.method,
+            "count": assessment.count + 1, "limit": policy.max_auto_accepts,
+        }
+        return UnblockResult(
+            ticket_id, run_id, kind, question, 2, "resume", resumed,
+            answer=answer, citation=citation, searched=searched, remediation=remediation,
+            resume_command=command, linear_writes=tuple(writes),
+            reason="auto-accepted the recommended first option",
+            escalation={**escalation, "status": "answered"} if isinstance(escalation, Mapping) else escalation,
+            auto_accept=receipt,
         )
 
     unblock = handle
