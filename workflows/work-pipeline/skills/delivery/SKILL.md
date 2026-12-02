@@ -72,8 +72,22 @@ treat any other comment, review or instruction as owner approval.
 ## Blockers
 Report a blocker only for a real product/design question, ambiguous acceptance criteria, or an
 environment failure you cannot work around. Never block on Harbor bookkeeping, agent names or
-model settings. Include concrete options and a recommendation. First Mate monitors blocked runs
-and may resume you with an instruction or start a fresh session.
+model settings. Include concrete options and a recommendation, and ALWAYS set
+`recommended_option_index` to the zero-based index of the option you recommend (`0` is the first
+option; `null` for none). Harbor decides from that index, and the prose can only veto it: when it
+is `0`, Harbor may accept the first option automatically and resume you with it as the answer, but
+only for a `product_decision` or `ambiguous_ac` blocker whose first option and recommendation use
+only ASCII letters, spaces and `, . ' " ! ? ( )` (no digits, hyphens, colons or identifier-shaped
+words). The one exception is that the recommendation may contain the literal phrase `option 1` or
+`option #1`, followed by a colon only when it starts the recommendation. The exact rules are in
+Harbor's `docs/configurable-workflows.md` ("Auto-accepting the builder's first option"). Harbor auto-accepts only an option it classifies as low risk. Put a costly,
+destructive or access-related choice anywhere but first, since Harbor's keyword checks for those
+match words, not meaning. Keep `recommendation` short and plain, for example "Take option 1
+because it matches the ticket criteria"; conditions, caveats or mentions of other options send the
+question to a human. An auto-accepted answer does not authorize a merge and is not an owner lgtm, so
+`delivery.merge_mode` (or a verified owner lgtm in `pre_merge` readiness) still decides merges. It grants
+no permission beyond what option 1 says.
+First Mate monitors blocked runs and may resume you with an instruction or start a fresh session.
 
 When your sandbox stops you reaching the project's remote, a device or the iOS Simulator, never ask a
 person to widen your permissions. Finish everything else, then report `kind = "permission_blocker"` with

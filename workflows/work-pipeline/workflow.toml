@@ -44,9 +44,25 @@ max_attempts = 3
 mode = "cite_only"
 require_citation = true
 require_rationale = true
-# true: when the builder's sandbox stops a command on Harbor's short allowlist
-# (git fetch/push, adb, simctl, curl GET), Harbor runs it itself (no model, no
-# shell) OUTSIDE the builder sandbox and resumes the builder with the output.
+# When a blocked builder recommends the FIRST of its options, Harbor records
+# that option as the answer and resumes the builder (default on; mode = "human"
+# turns it off). Decision kinds in plain-prose ASCII only; not for touched
+# protected paths or merge-ready runs; at most max_auto_accepts per run; not a
+# merge authorization. Repeat-question, protected-name, money, deletion,
+# credential and gate checks match words, not meaning, so set false if product
+# decisions here carry cost or data risk.
+# Only options Harbor classifies as LOW risk are auto-accepted; medium and high
+# go to a human, and every decision is recorded (harbor decisions audit).
+# auto_accept_first_option = true
+# max_auto_accepts = 2              # per builder run, 0-10
+# max_auto_accepts_per_ticket = 5   # across a ticket's builder runs, 0-50
+# [decisions.risk]                  # tune the classifier; see docs/configurable-workflows.md
+# high_keywords = []
+# medium_keywords = []
+# low_patterns = []                 # regexes that lower medium to low, never high
+# true: when the builder's sandbox stops git push/fetch, adb or simctl, Harbor
+# runs the allowlisted commands itself (no model, no shell) OUTSIDE the builder
+# sandbox and resumes the builder with the output.
 # false: a person is asked instead.
 delegate_permissions = false
 

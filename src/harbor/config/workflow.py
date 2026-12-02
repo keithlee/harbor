@@ -21,7 +21,8 @@ MIGRATION_HINT = ("see docs/configurable-workflows.md#migrating: copy workflows/
 SECTIONS = {
     "delivery": {"merge_mode", "auto_merge_risks"},
     "recovery": {"enabled", "delays_seconds", "max_attempts"},
-    "decisions": {"mode", "require_citation", "require_rationale", "delegate_permissions"},
+    "decisions": {"mode", "require_citation", "require_rationale", "auto_accept_first_option", "max_auto_accepts",
+                  "max_auto_accepts_per_ticket", "risk", "delegate_permissions"},
     "cleanup": {"mode", "delay_seconds"},
     "execution": {"deadline_minutes"},
     "evidence": {"feedback", "ci"},
@@ -336,6 +337,8 @@ def load_workflow(path: Path) -> Workflow:
         raise ValueError("invalid cleanup mode")
     if data["decisions"]["mode"] not in {"human", "cite_only", "bounded"}:
         raise ValueError("invalid decision mode")
+    from harbor.auto_accept import validate_settings as validate_auto_accept
+    validate_auto_accept(data["decisions"])
     if type(data["decisions"].get("delegate_permissions", False)) is not bool:
         raise ValueError("decisions.delegate_permissions must be true or false")
     for value in [data["cleanup"]["delay_seconds"], *data["recovery"]["delays_seconds"]]:
