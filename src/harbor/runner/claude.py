@@ -34,10 +34,7 @@ FIRST_MATE_PERMISSION_MODE = "auto"
 
 
 def claude_read_only(executable: str, model: str, effort: str | None) -> list[str]:
-    """First Mate's answer and triage invocation: no tools at all, in ``auto`` mode.
-
-    The empty ``--tools`` keeps an answer read-only.
-    """
+    """First Mate's answer and triage invocation: no tools at all (read-only), in ``auto`` mode."""
     command = [
         executable, "--print", "--verbose", "--output-format", "stream-json", "--model", model,
         "--permission-mode", FIRST_MATE_PERMISSION_MODE,
