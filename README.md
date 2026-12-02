@@ -585,28 +585,49 @@ own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
 
 - **Writes** go only to the worktree and to Harbor's private package caches
   (`~/.harbor/install-cache`: npm cache, pnpm store, uv, Yarn, bun, node-gyp,
-  corepack). They also go to a private `TMPDIR`, and to the download caches of
-  node-gyp, Playwright, Cypress, Electron and Puppeteer. The worktree's `.git`
-  link and the repository's git directory can be neither read nor written, so
-  an install cannot plant git hooks.
-- **Reads** are denied for credentials: `~/.ssh`, `~/.gnupg`, `~/.config/gh`,
-  `~/.harbor`, `~/.claude*`, `~/.codex`, `~/Library/Keychains`, `~/.aws`,
-  `~/.azure`, `~/.config/gcloud`, `~/.docker`, `~/.kube`, `~/.netrc`,
-  `~/.git-credentials`, `~/.gitconfig`, `~/.npmrc` and `~/.yarnrc`. Reads of
-  the operator's main checkout and of Harbor's own code, virtualenv and ledger
-  are denied too.
+  corepack), and to a private `TMPDIR`. Playwright, Cypress, Electron and
+  Puppeteer downloads are pointed at a directory private to the worktree inside
+  that cache (`PLAYWRIGHT_BROWSERS_PATH`, `CYPRESS_CACHE_FOLDER`,
+  `ELECTRON_CACHE`, `electron_config_cache`, `PUPPETEER_CACHE_DIR`). Your own
+  `~/Library/Caches` and `~/.cache` are never writable, so an install cannot
+  plant a browser or a node-gyp header that your tools run later. The
+  worktree's `.git` link and the repository's git directory can be neither
+  read nor written, so an install cannot plant git hooks.
+- **Reads** are an allowlist: the worktree, Harbor's private caches, system
+  and developer-tool paths (`/System`, `/usr`, `/bin`, `/sbin`, `/opt`,
+  `/private/etc`, `/Library/Developer`, Xcode and similar), and Node, Python and
+  package-manager installs. Those are the directories on Harbor's `PATH` (with
+  the prefix above each `bin`) and known version-manager roots under `$HOME`
+  (`.nvm/versions`, `.volta`, `.asdf/installs`, mise, fnm, uv's Pythons,
+  `Library/pnpm`, `.local/bin`, `.bun/bin`, `.pyenv/versions`, `.cargo/bin` and
+  similar). Everything else under `$HOME` is unreadable, including other
+  repositories, shell history, browser data and tool credentials such as
+  `~/.cargo/credentials.toml`. `stat()` works everywhere, so file names and
+  sizes can be probed, but not contents. Credential locations (`~/.ssh`,
+  `~/.config/gh`, `~/.harbor`, `~/.npmrc` and others), the operator's main
+  checkout and Harbor's own code, virtualenv and ledger stay denied even if a
+  `PATH` entry contains them.
 - **Services**: the profile starts from `(deny default)`, and only logging,
   user lookup, DNS, network configuration and TLS trust services can be
   reached. So the install cannot use the keychain, `open` (LaunchServices),
   Apple Events (`osascript`), `launchctl submit`, the SSH agent or any other
   unix socket.
-- **Network** to any host is allowed, because registries need it. With
-  credentials unreadable and Harbor's credentials removed from the environment,
-  the install has nothing to send but the worktree, which the builder already
-  has.
+- **Network**: outbound TCP to any host and port. `sandbox-exec` cannot filter
+  by host name, so Harbor cannot limit egress to your registries. Anything the
+  install can read can be sent anywhere. That covers the worktree, the
+  toolchain and system paths above, Harbor's shared package caches, and the
+  environment variables below. Do not put secrets in any of those, such as in a
+  `PATH` directory or in `/opt`.
 
-Harbor also removes its own credentials and `SSH_AUTH_SOCK` from the
-environment, and finds the package manager by absolute path on its own `PATH`,
+The environment is an allowlist too. Only `PATH`, `HOME`, user and locale
+variables, proxy variables, CA-bundle variables, version-manager roots,
+`npm_config_*`, and `YARN_`, `PNPM_`, `COREPACK_`, `UV_` and `PIP_` variables
+that do not look like secrets pass through. So do the registry tokens
+`NPM_TOKEN` and `NODE_AUTH_TOKEN`. Cloud keys, API tokens, database URLs and
+everything else in Harbor's environment are dropped, as are Harbor's own
+credentials and `SSH_AUTH_SOCK`. What does pass is readable by install scripts
+and can be sent out: registry tokens, `npm_config_*` auth settings, and
+credentials embedded in a proxy URL. Harbor finds the package manager by absolute path on its own `PATH`,
 ignoring relative and worktree entries such as `node_modules/.bin`. It pins
 pnpm to the installed version (`--config.manage-package-manager-versions=false`),
 so a `packageManager` field cannot make it download and run another one.
@@ -621,7 +642,12 @@ are not readable. A private registry needs its token in the environment
 a token is visible to install scripts. Dependencies over `git+ssh` do not work,
 because there is no SSH agent and no `~/.ssh`. An install that runs `git` in
 the worktree (`husky install`) cannot. The first sandboxed install downloads
-packages into Harbor's own cache instead of reusing yours.
+packages into Harbor's own cache instead of reusing yours. Browsers and
+binaries that a postinstall downloads (Playwright, Cypress, Electron,
+Puppeteer) land in Harbor's private per-worktree cache, not in
+`~/Library/Caches`. A builder that runs them later must install them itself,
+or set the same variable. A toolchain outside `PATH` and outside the known
+version-manager roots is unreadable; put it on Harbor's `PATH`.
 
 **Linux.** There is no install sandbox there. Harbor refuses the pre-turn
 reinstall with a `dependency_install` blocker that says to install by hand, and
@@ -825,7 +851,7 @@ needs and keeps the delivery instructions opaque.
 | `src/harbor/unblock.py` | Rung 0 remediation, deterministic capability adapters, bounded restart retry, Terra cite-or-escalate, operator parking, and same-session resume. |
 | `src/harbor/worktree.py` | Fresh `origin/main` worktrees, disk/lock safety, install, and verified-merge cleanup. |
 | `src/harbor/dependencies.py` | The pre-turn reinstall: lockfile hashes in the ledger, install-output checks, credential-free install environment, builder note and blocker. |
-| `src/harbor/install_sandbox.py` | The per-run macOS `sandbox-exec` profile every Harbor-side install runs in: credential reads denied, writes only to the worktree and Harbor's caches, no git metadata, keychain, LaunchServices or launchd. |
+| `src/harbor/install_sandbox.py` | The per-run macOS `sandbox-exec` profile every opted-in Harbor-side install runs in: reads limited to the worktree, system and toolchain paths, writes only to the worktree and Harbor's caches, no git metadata, keychain, LaunchServices or launchd; outbound TCP open. |
 | `src/harbor/runner/base.py` | Runner lifecycle, deadlines, result normalization, liveness, and orphan handling. |
 | `src/harbor/runner/codex.py` | Persistent Luna `codex exec`/`resume` in the isolated worktree. |
 | `src/harbor/runner/stream.py` | JSONL event parsing and final run-result extraction. |
@@ -869,10 +895,12 @@ needs and keeps the delivery instructions opaque.
   worktree is created. With `[builder] pre_turn_install = true` it also runs
   before a builder turn when the dependency inputs changed or `node_modules`
   is missing, and on macOS every such install, the creation-time one
-  included, runs in Harbor's own `sandbox-exec` install sandbox. That sandbox has no
-  credential reads, writes only to the worktree and Harbor's private caches,
-  no git metadata, and no keychain, LaunchServices or launchd. On Linux the
-  pre-turn reinstall is refused.
+  included, runs in Harbor's own `sandbox-exec` install sandbox. That sandbox reads
+  only the worktree, system and toolchain paths, writes only to the worktree
+  and Harbor's private caches, and has no git metadata, keychain,
+  LaunchServices or launchd. Its environment is an allowlist. Outbound TCP is
+  open to any host, so what it can read (including registry tokens) can be
+  sent out. On Linux the pre-turn reinstall is refused.
 - A Claude builder with the Bash sandbox enabled can use local ports or the
   iOS Simulator when the project lists them in `[builder] device_proof`. Each of those is a
   path out of the sandbox: adb and simctl reach any host, and with `ios` the

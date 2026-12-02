@@ -1161,38 +1161,65 @@ the code. It contains it. `harbor.install_sandbox.MacSandbox` writes a
 `sandbox-exec` profile for each run:
 
 - `(deny default)`, then process, signal and sysctl basics;
-- file reads everywhere, except credential locations under `$HOME`:
-  `.ssh`, `.gnupg`, `.config/gh`, `.config/git`, `.gitconfig`,
+- file reads only from an allowlist (`install_sandbox.SYSTEM_READ_PATHS`,
+  `HOME_TOOLCHAINS`, `toolchain_paths`):
+  - the worktree, the private `TMPDIR` and Harbor's caches;
+  - system and developer-tool paths: `/System`, `/usr`, `/bin`, `/sbin`,
+    `/opt`, `/nix`, `/dev`, `/private/etc`, `/Library/Developer`,
+    `/Library/Frameworks`, `/Applications/Xcode.app` and the like;
+  - every directory on Harbor's `PATH`, plus the prefix above each `bin`;
+  - known version-manager roots under `$HOME`: `.nvm/versions`, `.volta`,
+    `.asdf/installs`, mise, fnm, `.local/share/uv/python`, `Library/pnpm`,
+    `.local/bin`, `.bun/bin`, `.pyenv/versions`, `.cargo/bin`,
+    `.rustup/toolchains` and others.
+
+  The rest of `$HOME` is unreadable: other repositories and their `.env`,
+  shell history, browser data, `~/.cargo/credentials.toml`,
+  `~/.terraform.d`, `~/.gradle`, `~/.config/*` tokens. `file-read-metadata`
+  (`stat`) is allowed everywhere so paths resolve, which reveals whether a
+  named path exists, and its size, but not its contents or a directory listing.
+  These stay denied even if a `PATH` entry contains them: the credential
+  locations `.ssh`, `.gnupg`, `.config/gh`, `.config/git`, `.gitconfig`,
   `.git-credentials`, `.netrc`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pypirc`,
   `.docker`, `.kube`, `.aws`, `.azure`, `.config/gcloud`, `.config/op`,
   `.config/hub`, `.claude*`, `.codex*`, `.harbor*`, `.anthropic`,
-  `Library/Keychains`, `Library/Cookies` and Claude's application support.
-  Reads of the operator's main checkout, Harbor's package, Harbor's
-  virtualenv and the ledger's directory are denied too;
+  `Library/Keychains` and `Library/Cookies`, plus the operator's main
+  checkout, Harbor's package, Harbor's virtualenv and the ledger's directory;
 - file writes only to the worktree, Harbor's private package caches
   (`~/.harbor/install-cache`, set through `npm_config_cache`,
   `npm_config_store_dir`, `npm_config_devdir`, `XDG_CACHE_HOME`,
   `UV_CACHE_DIR`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`,
-  `PIP_CACHE_DIR` and `COREPACK_HOME`), a private `TMPDIR`, the download caches
-  of node-gyp, Playwright, Cypress, Electron and Puppeteer, and `/dev/null`
-  and ttys;
+  `PIP_CACHE_DIR` and `COREPACK_HOME`), a private `TMPDIR`, and `/dev/null`
+  and ttys. Playwright, Cypress, Electron and Puppeteer downloads go to
+  `~/.harbor/install-cache/tools/<worktree hash>/` (`PLAYWRIGHT_BROWSERS_PATH`,
+  `CYPRESS_CACHE_FOLDER`, `ELECTRON_CACHE`, `electron_config_cache`,
+  `PUPPETEER_CACHE_DIR`). The operator's `~/Library/Caches` and `~/.cache` are
+  never writable: a trojan Chromium, `Cypress.app` or node-gyp `common.gypi`
+  there would run later, outside any sandbox;
 - no access at all, read or write, to the worktree's `.git` link or the
   repository's git directory;
 - Mach lookups only for notification, user and group lookup, logging, DNS,
   network configuration, preferences, FSEvents and TLS trust. That leaves no
   keychain (`securityd`), no LaunchServices (`open`), no launchd job submission
   and no Apple Events (`osascript`);
-- TCP and UDP to any host, and unix-domain sockets only for DNS
+- outbound TCP to any host and port, and unix-domain sockets only for DNS
   (`/private/var/run/mDNSResponder`). There is no SSH agent, Docker socket or
-  other local service.
+  other local service. `sandbox-exec` network rules accept only `*` or
+  `localhost` as a host, so egress cannot be limited to the registry hosts.
+  **Remaining exposure:** an install can send anything it can read to any
+  host: the worktree, the readable system and toolchain paths, Harbor's shared
+  caches, and the environment variables that pass the allowlist below
+  (registry tokens, `npm_config_*` auth, proxy URLs with embedded
+  credentials).
 
 The caches are Harbor's own, never your `~/.npm` or pnpm store, because an
 install may write its cache. A cache that your own tools read later, outside
 any sandbox, would be a way out. Harbor's caches are used only by Harbor's
 sandboxed installs.
 
-Around the sandbox, Harbor also removes its credentials (see below), every
-`GIT_*` variable and `SSH_AUTH_SOCK` from the environment. It sets
+Around the sandbox, Harbor passes an allowlisted environment (see
+**Environment** below), which drops its own credentials, every `GIT_*`
+variable and `SSH_AUTH_SOCK`. It sets
 `GIT_CONFIG_GLOBAL=/dev/null` and an empty npm user config, and turns off npm's
 update notifier and fund messages. It resolves the package manager by absolute
 path from its own `PATH`, with empty, relative and worktree entries dropped
@@ -1209,7 +1236,13 @@ Harbor past the deadline.
 Proven live with real npm 10 and pnpm 10
 (`tests/test_pre_turn_install_scripts.py`). Each of these runs inside the
 sandbox and cannot read `~/.config/gh/hosts.yml`, `~/.ssh`, the ledger,
-`~/.npmrc`, `~/.git-credentials` or the main checkout. It cannot write
+`~/.npmrc`, `~/.git-credentials` or the main checkout. Planted
+`~/.config/agent-secrets/*`, `~/.cargo/credentials.toml`, `~/.terraform.d`,
+`~/.gradle/gradle.properties`, `~/.config/linear/token`, `~/.zsh_history`,
+browser cookies and another repository's `.env` are unreadable, `$HOME`
+cannot be listed, `AWS_SECRET_ACCESS_KEY`-style variables are absent, and the
+operator's `~/Library/Caches/{ms-playwright,Cypress,electron,electron-builder,node-gyp}`
+and `~/.cache/{node-gyp,puppeteer,ms-playwright}` are not writable. It cannot write
 `<repo>/.git/hooks`, the worktree's `.git`, `~/.zshrc`, `~/Library/LaunchAgents`
 or a file outside the worktree, and cannot run `launchctl submit` or connect to
 a local unix socket:
@@ -1247,8 +1280,13 @@ boundary. Any other value fails closed.
   way.
 - The first sandboxed install fills Harbor's own cache from the registry.
 - `HOME` is not redirected: version-manager shims (volta, asdf, mise, nvm,
-  corepack) resolve from it. The credential denials, not a private `HOME`, keep
-  secrets out of reach.
+  corepack) resolve from it. The read allowlist, not a private `HOME`, keeps
+  the rest of `$HOME` out of reach.
+- A toolchain that is neither on Harbor's `PATH` nor under a known
+  version-manager root cannot be read. Put it on the `PATH` Harbor runs with.
+- Browsers and binaries that a postinstall downloads go to Harbor's per-worktree
+  tool cache, not `~/Library/Caches`. A builder that runs Playwright or Cypress
+  later must install them itself.
 
 **Linux and hosts without `sandbox-exec`.** There is no install sandbox, so the
 pre-turn reinstall is refused with a `dependency_install` blocker: install by
@@ -1288,16 +1326,31 @@ see the project's GitHub token. Each runs by absolute path from
 Harbor's `PATH`, with empty, relative and worktree entries removed, in a private
 temporary directory.
 
-**Environment.** Both installs drop Harbor's own credentials:
+**Environment.** Both opted-in installs get an allowlisted environment
+(`dependencies.install_environment`). These pass:
 
-- `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
-  `GITHUB_PAT`, `LINEAR_API_KEY`, `HARBOR_LINEAR_API_KEY`, `ANTHROPIC_API_KEY`,
-  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY` and
-  `CODEX_API_KEY`;
-- the variable that `HARBOR_GITHUB_TOKEN_ENV` (or `github_token_env`) names;
-- any `HARBOR_`, `LINEAR_`, `ANTHROPIC_`, `OPENAI_`, `CLAUDE_`, `CODEX_`,
-  `GITHUB_` or `GH_` variable whose name contains `TOKEN`, `KEY`, `SECRET`,
-  `PASSWORD` or `CREDENTIAL`.
+- `PATH` (with empty, relative and worktree entries removed), `HOME`, `USER`,
+  `LOGNAME`, `SHELL`, `TERM`, `TZ`, `LANG`, `LC_*` and `CI`;
+- color settings;
+- the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, in
+  either case);
+- CA bundles (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `REQUESTS_CA_BUNDLE`);
+- Xcode selection (`DEVELOPER_DIR`, `SDKROOT`);
+- version-manager roots (`NVM_DIR`, `VOLTA_HOME`, `PNPM_HOME` and similar);
+- every `npm_config_*`, and the `YARN_`, `PNPM_`, `COREPACK_`, `UV_` and `PIP_`
+  variables whose names do not contain `TOKEN`, `KEY`, `SECRET`, `PASSWORD`,
+  `CREDENTIAL`, `AUTH`, `COOKIE` or `SESSION`;
+- the registry tokens `NPM_TOKEN` and `NODE_AUTH_TOKEN`.
+
+Everything else is dropped: `AWS_SECRET_ACCESS_KEY`, `STRIPE_*`,
+`SENTRY_AUTH_TOKEN`, `SLACK_*`, `DATABASE_URL`, and every other variable. So
+are Harbor's own credentials (`GITHUB_TOKEN`, `GH_TOKEN`, `LINEAR_API_KEY`, the
+model keys, and the variable `HARBOR_GITHUB_TOKEN_ENV` or `github_token_env`
+names), even where a name would otherwise pass. What does pass is visible to
+install scripts and can be sent out over the open network: registry tokens,
+`npm_config_*` auth, and proxy URLs with credentials. Keep only registry-scoped
+tokens there.
 
 **`harbor doctor`.** It prints one `Dependency installs:` line: the command
 and when it runs, whether the pre-turn reinstall is on, and the install sandbox
