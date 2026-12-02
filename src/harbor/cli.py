@@ -224,7 +224,6 @@ def _builder_environment(config: Any) -> BuilderEnvironment:
     """
 
     from harbor.builder_env import git_common_dir, resolve_builder_environment
-    from harbor.clients.github import GITHUB_TOKEN_ENV_VARS
     profile = PipelineProfile.from_project(config)
     repo = getattr(config, "repo_path", None)
     roots: list[Path] = [_worktree_root(config)]
@@ -233,7 +232,7 @@ def _builder_environment(config: Any) -> BuilderEnvironment:
         roots.append(git_common_dir(repo) or Path(repo).expanduser() / ".git")
     return resolve_builder_environment(
         config, db_path=_db_path(),
-        token_names=(profile.github_token_env, *GITHUB_TOKEN_ENV_VARS),
+        github_token_env=profile.github_token_env,
         writable_roots=roots,
     )
 

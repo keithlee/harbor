@@ -158,7 +158,10 @@ eligible builder dispatch in the background so the prompt remains usable
 while an agent works.
 
 `start` also settles the builder environment once: every builder inherits the
-project, registry and ledger paths, the GitHub token variables, and a Harbor
+project, registry and ledger paths, the project's GitHub token (with
+`github_token_env` set, only that variable: Harbor removes a broader
+`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`
+from the builder environment), and a Harbor
 `harbor` shim first on `PATH` (kept under `~/.local/state/harbor`), so
 builders run plain `harbor workflow check --ticket <ID> --event ...`. Harbor
 refuses a shim location inside a directory its sandbox lets builders write, so

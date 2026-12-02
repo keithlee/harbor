@@ -411,13 +411,19 @@ Precedence:
 2. `github_token_env` is not set: `GITHUB_TOKEN`, then `GH_TOKEN`. This is how
    Harbor behaved before the key existed.
 
-**Known limitation:** this precedence decides which token Harbor and its
-helpers *use*, not which tokens a builder *can see*. A `GITHUB_TOKEN` or
-`GH_TOKEN` exported in the shell that runs `harbor start` still reaches every
-builder process (and its child agents) as an environment variable, even when
-`github_token_env` names a narrower token, and a builder command could read
-and use it. To keep a builder to the project's token, do not export a broader
-`GITHUB_TOKEN`/`GH_TOKEN` in the environment that starts Harbor.
+The same rule decides which tokens a builder *can see*. With
+`github_token_env` set, builders (and their child agents) get only that
+variable. Harbor removes `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+`GITHUB_ENTERPRISE_TOKEN` from the builder environment, unless one of them is
+the configured variable, so a broader token exported in the shell that runs
+`harbor start` never reaches a builder. Without `github_token_env`, builders
+get `GITHUB_TOKEN` and `GH_TOKEN` as before.
+
+Builders push with your git credential helper, not with this token. A helper
+that reads its own store (for example macOS's `osxkeychain`) is unaffected. A
+helper that reads `GITHUB_TOKEN`/`GH_TOKEN` (for example
+`gh auth git-credential`) no longer sees them when `github_token_env` is set,
+and uses its stored login instead.
 
 A whitespace-only value counts as unset in every reader.
 
@@ -1288,15 +1294,15 @@ builder process (and every child agent it starts) inherits it:
   holds anything besides `harbor`, and rewrites the shim before each builder
   starts.
 - `HARBOR_BIN`: the shim's absolute path.
-- The GitHub token variables (`github_token_env`, then `GITHUB_TOKEN` /
-  `GH_TOKEN`), with the values Harbor had at start (removed for builders when
-  unset then). Values are held in memory and handed only to the builder
-  process; they are never written to the shim, config, ledger, prompt or logs.
-  All three are passed, so when `github_token_env` is set, a broader
-  `GITHUB_TOKEN`/`GH_TOKEN` exported at start still reaches the builder. This
-  is a known limitation of the one-token-per-project rule (see
-  [the token precedence](#github-transport-github)); the builder's helpers
-  still use only the project's token.
+- The project's GitHub token, with the value Harbor had at start (removed
+  for builders when unset then). With `github_token_env` set, that variable
+  only: `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+  `GITHUB_ENTERPRISE_TOKEN` are removed unless one of them is the configured
+  variable (see [the token precedence](#github-transport-github)). Without it,
+  `GITHUB_TOKEN` and `GH_TOKEN`. Values are held in memory and handed only to
+  the builder process; they are never written to the shim, config, ledger,
+  prompt or logs. `harbor doctor` names only the configured variable, and says
+  `(not set)` when it is unset.
 
 Harbor launches `codex` / `claude` by the absolute path it finds on its own
 `PATH`, never through the builder's `PATH`, so a `codex` or `claude` placed
