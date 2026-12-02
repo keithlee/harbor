@@ -245,7 +245,7 @@ def run_git_batch(repo: str | Path, *args: str, input: bytes, timeout: float | N
 
 def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout: float | None = None,
                      check: bool = False, environ: Mapping[str, str] | None = None,
-                     index_file: str | Path | None = None) -> subprocess.CompletedProcess[str]:
+                     index_file: str | Path | None = None, input: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened, credential-free git in a builder ``worktree`` of ``repo``, pinned to verified git dirs.
 
     Raises :class:`UnsafeGitDirectory` without running git when the worktree's
@@ -263,7 +263,7 @@ def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout
         # Whatever the caller passed, never let git enter a submodule.
         args = (args[0], IGNORE_SUBMODULES, *(a for a in args[1:] if not a.startswith("--ignore-submodules")))
     return subprocess.run(
-        git_argv(*args), cwd=str(work), env=env,
+        git_argv(*args), cwd=str(work), env=env, input=input,
         capture_output=True, text=True, timeout=timeout, check=check,
     )
 

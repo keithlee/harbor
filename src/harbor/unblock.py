@@ -17,6 +17,7 @@ import json
 import os
 import posixpath
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -703,6 +704,43 @@ def protected_paths_at_base(repo_path: str | Path, base_sha: str, *, timeout: fl
     return _parse_protected_paths(objects.read([oid], "blob")[oid].decode("utf-8", "replace"))
 
 
+def _differs(work: Path, path: str, mode: str, oid: str, algorithm: str) -> bool:
+    """Whether the work tree's ``path`` is not the base entry ``(mode, oid)``, hashed by Harbor, not git.
+
+    No clean filter, text conversion or other attribute applies: those are
+    the builder's to configure, and git would run them on the host.
+    """
+
+    full = work / path
+    try:
+        info = os.lstat(full)
+        if Path(os.path.realpath(full.parent)) != full.parent:
+            return True  # a symlinked directory on the way: this is some other file
+        if mode == "160000":
+            return not stat.S_ISDIR(info.st_mode)  # a submodule's checkout is not read
+        if mode == "120000":
+            if not stat.S_ISLNK(info.st_mode):
+                return True
+            content = os.fsencode(os.readlink(full))
+            digest = hashlib.new(algorithm, b"blob %d\0" % len(content) + content)
+        elif mode in _FILE_MODES:
+            if not stat.S_ISREG(info.st_mode) or bool(info.st_mode & stat.S_IXUSR) != (mode == "100755"):
+                return True
+            digest = hashlib.new(algorithm, b"blob %d\0" % info.st_size)
+            read = 0
+            with open(full, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+                    read += len(chunk)
+            if read != info.st_size:
+                return True
+        else:
+            return True
+    except OSError:
+        return True
+    return digest.hexdigest() != oid
+
+
 def _protected_pathspecs(patterns: Iterable[str]) -> list[str]:
     """Git pathspecs covering at least every path ``touches_protected_paths`` matches for ``patterns``.
 
@@ -751,28 +789,35 @@ def observed_changed_paths(
     base is Harbor's recorded commit, never a ref the builder can move.
     """
 
-    if not _FULL_SHA.fullmatch(base_sha or ""):
-        raise ChangedPathsUnobservable("no recorded base commit for this worktree")
+    objects = _VerifiedObjects(repo_path, base_sha, timeout=timeout)
+    base = objects.tree()
+    work = worktree_git_dirs(worktree, repo_path)[0]
+    # The worktree's own index is the builder's file (a forged entry's stat
+    # data makes git call an edit clean), and git compares content only
+    # after running the clean filter that the builder's attributes and config
+    # name.  So Harbor hashes every base path itself.
+    paths = [path for path, (mode, oid) in base.items() if _differs(work, path, mode, oid, objects.algorithm)]
 
     with tempfile.TemporaryDirectory(prefix="harbor-unblock-index-") as scratch:
-        # The worktree's own index is the builder's file.  An entry that pairs
-        # the committed blob with the edited file's stat data makes git's
-        # stat cache report an edit as clean, with no flag ``ls-files -v``
-        # would show.  So the work tree is compared through a fresh index of
-        # the base tree, which carries no stat data: git has to read every
-        # file's content.
+        # Untracked files are listed against an index of the verified base
+        # tree, built in Harbor's scratch directory.  Listing reads no content.
         index = Path(scratch) / "index"
 
-        def git(*args: str, fresh: bool = True) -> list[str]:
+        def git(*args: str, fresh: bool = True, input: str | None = None) -> list[str]:
             result = run_worktree_git(worktree, repo_path, *args, timeout=timeout,
-                                      index_file=index if fresh else None)
+                                      index_file=index if fresh else None, input=input)
             if result.returncode != 0:
                 raise ChangedPathsUnobservable(f"git {args[0]} failed while reading changed paths: {result.stderr.strip()}")
             return nul_paths(result.stdout)
 
-        git("read-tree", base_sha)
-        paths = git("diff", "--name-only", "-z", "--no-renames", base_sha, "--")
-        paths += git("diff", "--name-only", "-z", "--no-renames", base_sha, "HEAD", "--", fresh=False)
+        try:
+            listing = "".join(f"{mode} {oid}\t{path}\0" for path, (mode, oid) in base.items())
+            listing.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ChangedPathsUnobservable(f"a base path is not UTF-8: {exc}") from exc
+        git("update-index", "-z", "--index-info", input=listing)
+        paths += git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                     base_sha, "HEAD", "--", fresh=False)
         paths += git("ls-files", "-z", "--others", "--exclude-standard")
         specs = _protected_pathspecs(protected)
         if specs:

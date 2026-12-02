@@ -461,10 +461,14 @@ fetches the base and the head (commits and trees only) from the configured
 remote into a private, empty repository and diffs them there. It counts
 committed, staged, unstaged and untracked changes; both names of a rename;
 non-ASCII names exactly as stored; and untracked files under a protected
-pattern even when a `.gitignore` hides them. The worktree's index is the
-builder's file too, so the work tree is compared by content through a fresh
-index of the base tree, never through the index's cached stat data. An index
-entry flagged `assume-unchanged` or `skip-worktree` counts as a protected
+pattern even when a `.gitignore` hides them. The worktree's index, its
+attributes and the shared git config are the builder's to write too, so
+Harbor hashes every file of the base tree in the work tree itself: no index
+stat cache, clean filter or text conversion decides what changed, and no
+filter command runs. Every base object Harbor reads (the commit, its trees
+and `AGENTS.md`) is checked against its id, so a planted object fails closed.
+A symlinked `AGENTS.md` is followed to a file of the same base tree, and fails
+closed if it points anywhere else. An index entry flagged `assume-unchanged` or `skip-worktree` counts as a protected
 change, and cleanup keeps a worktree that has one. The builder's own path
 claims (`path`, `file`, `paths`, `files`, `touched_paths`, `touchedFiles`) only
 add to this: each key counts, so none can stand in for what Harbor observed.

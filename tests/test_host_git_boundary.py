@@ -166,8 +166,13 @@ def test_unblock_ladder_refuses_a_planted_gitdir_without_running_it(project) -> 
     assert ran(project) == ""
 
 
-def test_unblock_ladder_git_gets_no_secrets_even_for_the_operators_own_filters(project, spy) -> None:
-    """A legitimate worktree is still inspected, with an environment holding no credential."""
+def test_unblock_ladder_git_gets_no_secrets_and_runs_no_filter(project, spy) -> None:
+    """A legitimate worktree is still inspected, with an environment holding no credential.
+
+    The protected-path gate hashes the work tree itself, so no clean filter
+    runs, not even one from the operator's own global config: the builder's
+    attributes choose which filter applies to which file.
+    """
 
     # The operator's own global filter, applied by the builder's .gitattributes.
     (project.home / ".gitconfig").write_text(f"[filter \"probe\"]\n\tclean = {project.payload} clean\n")
@@ -176,7 +181,7 @@ def test_unblock_ladder_git_gets_no_secrets_even_for_the_operators_own_filters(p
     ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",))
     result = asyncio.run(ladder.handle(*_ladder_args(project.worktree.path)))
     assert result.reason == "protected path" and not result.resumed
-    assert "clean token=absent linear=absent" in ran(project) and TOKEN not in ran(project)
+    assert ran(project) == ""
     # Git in the worktree is pinned to its verified git dirs; reading the
     # protected list from the operator's checkout at the base is not in a
     # worktree, but is just as credential-free.

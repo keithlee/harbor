@@ -512,6 +512,46 @@ def test_a_forged_local_pr_head_object_does_not_hide_pushed_changes(project, pre
     assert_parked(project, handle(project, pr_urls=(PR_URL,), github=FakeGitHub(head), github_repository="acme/widgets"))
 
 
+# --- no builder-chosen filter decides what changed, or runs on the host ------------------------
+
+
+def plant_hiding_filter(p: SimpleNamespace, where: str) -> Path:
+    """A clean filter that turns any README.md back into the committed text, and leaves a marker when run."""
+
+    marker = p.tmp / "filter-ran"
+    script = p.tmp / "hide.sh"
+    script.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat >/dev/null\nprintf 'main\\n'\n")
+    script.chmod(0o755)
+    git(p.checkout, "config", "filter.hide.clean", str(script))  # the shared .git/config
+    if where == "info/attributes":
+        info = Path(git(p.wt, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("README.md filter=hide\n")
+    else:
+        (p.wt / ".gitattributes").write_text("README.md filter=hide\n")
+    (p.wt / "README.md").write_text("edit\n")  # the committed size, so git compares content (through the filter)
+    subprocess.run(["git", "update-index", "-q", "--refresh"], cwd=p.wt, capture_output=True)
+    assert "README.md" not in git(p.wt, "status", "--porcelain")  # guard: git's own view is clean
+    assert marker.exists()  # guard: the filter really runs when git compares content
+    marker.unlink()
+    return marker
+
+
+@pytest.mark.parametrize("where", ["info/attributes", ".gitattributes"])
+def test_a_clean_filter_cannot_hide_a_protected_edit(project, where) -> None:
+    marker = plant_hiding_filter(project, where)
+    assert_parked(project, handle(project))
+    assert not marker.exists(), "Harbor ran a builder-configured filter command"
+
+
+@pytest.mark.parametrize("where", ["info/attributes", ".gitattributes"])
+def test_observed_paths_never_run_a_filter(project, where) -> None:
+    marker = plant_hiding_filter(project, where)
+    base = git(project.checkout, "rev-parse", "origin/main")
+    assert "README.md" in observed_changed_paths(project.wt, project.checkout, base, ("README.md",)).paths
+    assert not marker.exists(), "Harbor ran a builder-configured filter command"
+
+
 # --- the base's AGENTS.md is verified against its object id -----------------------------------
 
 
