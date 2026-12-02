@@ -471,21 +471,22 @@ def test_rung_zero_never_runs_a_package_manager_and_takes_the_ledger_lock(tmp_pa
     assert dependencies.recorded(ledger, worktree).status == "stale"
 
 
-def test_gh_auth_status_cannot_be_redirected_to_a_planted_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_rung_zero_host_tool_cannot_be_redirected_to_a_planted_program(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     worktree = tmp_path / "wt" / "SAMPLE-1"
     planted_bin, harbor_bin = worktree / "node_modules" / ".bin", tmp_path / "harbor-bin"
     for directory, label in ((planted_bin, "planted"), (worktree, "planted-cwd"), (harbor_bin, "harbor")):
         directory.mkdir(parents=True, exist_ok=True)
-        gh = directory / "gh"
-        gh.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path / label}\n")
-        gh.chmod(0o755)
+        adb = directory / "adb"
+        adb.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path / label}\n")
+        adb.chmod(0o755)
     monkeypatch.chdir(worktree)
     monkeypatch.setenv("PATH", os.pathsep.join([str(planted_bin), ".", "", str(harbor_bin), os.environ["PATH"]]))
-    result = asyncio.run(execute_remediation({"kind": "github_transport"}, cwd=worktree))
+    result = asyncio.run(execute_remediation({"evidence": "error: cannot connect to adb server"}, cwd=worktree))
     assert result.fixed, result.error
-    assert (tmp_path / "harbor").read_text().strip() == "auth status --hostname github.com"
+    assert (tmp_path / "harbor").read_text().strip() == "start-server"
     assert not (tmp_path / "planted").exists() and not (tmp_path / "planted-cwd").exists()
-    assert result.outputs[0].args[0] == str(harbor_bin / "gh")
+    assert result.outputs[0].args[0] == str(harbor_bin / "adb")
 
 
 def test_a_failed_install_that_prints_cannot_find_module_does_not_run_remediation(
