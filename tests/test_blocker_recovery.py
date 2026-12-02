@@ -290,7 +290,7 @@ def test_committed_protected_path_parks_with_full_context(tmp_path):
     async def forbidden(*args, **kwargs):
         raise AssertionError("protected path must not invoke model or resume")
     ladder = UnblockLadder(db, linear=Linear(), first_mate=forbidden, resumer=forbidden, repo_path=repo,
-                           protected_paths=("secret-policy.py",), policy=BlockerPolicy())
+                           protected_paths=("secret-policy.py",), policy=BlockerPolicy(), fetch_url=str(remote))
     result = asyncio.run(ladder.handle({"identifier":"MOCK-5", "id":"uuid-5"}, {"id":"retained-5", "worktree":str(worktree)},
                                       {"blocker":{"kind":"product_decision", "question":"Which option?", "options":["A","B"], "recommendation":"A", "evidence":"Partial auth code committed"}}))
     assert not result.resumed and result.reason == "protected path"

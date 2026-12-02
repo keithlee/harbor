@@ -232,10 +232,40 @@ def _remote_program_overrides(*, environ: Mapping[str, str] | None = None) -> li
     """
 
     configured = subprocess.run(
-        git_argv("config", "--global", "--get", "core.sshCommand"), cwd="/", env=git_env(environ=environ),
+        git_argv("-C", "/", "config", "--global", "--get", "core.sshCommand"), cwd="/", env=git_env(environ=environ),
         capture_output=True, text=True, check=False,
     ).stdout.strip()
     return ["-c", f"core.sshCommand={configured or 'ssh'}"]
+
+
+def _refused_fetch_config(repo: str | Path, source: str, *, environ: Mapping[str, str] | None = None) -> str:
+    """Why a ``fetch`` of ``source`` in ``repo`` must not run, or ``""``.
+
+    The repository's own config (``.git/config`` and what it includes) is
+    shared with builder worktrees, and none of these settings can be undone
+    with ``-c``, because git uses the first value it reads:
+
+    * ``core.gitProxy``: a command git runs for ``git://`` URLs;
+    * ``remote.<name>.vcs``: a ``git-remote-<vcs>`` helper program;
+    * ``url.<base>.insteadOf`` matching ``source``: sends the fetch elsewhere.
+
+    The operator's global and system config are not the builder's, and are
+    not checked.
+    """
+
+    listed = subprocess.run(
+        git_argv("-C", str(repo), "config", "--local", "--includes", "--get-regexp",
+                 r"^(core\.gitproxy|remote\..*\.vcs|url\..*\.insteadof)$"),
+        cwd=str(repo), env=git_env(environ=environ), capture_output=True, text=True, check=False,
+    )
+    if listed.returncode not in (0, 1):
+        return f"cannot read the configuration of {repo}: {listed.stderr.strip()}"
+    found = []
+    for line in listed.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if not key.endswith(".insteadof") or (value and source.startswith(value)):
+            found.append(key)
+    return f"{', '.join(sorted(set(found)))} in the repository config would redirect or run a program" if found else ""
 
 
 def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: bool = False,
@@ -250,6 +280,10 @@ def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: b
     network = args[:1] == ("fetch",) or args[:2] == ("worktree", "add")
     overrides: list[str] = []
     if args[:1] == ("fetch",):
+        source = next((arg for arg in args[1:] if not arg.startswith("-")), "")
+        refused = _refused_fetch_config(repo, source, environ=environ)
+        if refused:
+            return subprocess.CompletedProcess(["git", *args], 128, "", f"Harbor refused to fetch: {refused}\n")
         overrides = _remote_program_overrides(environ=environ)
         # Never the builder-writable ``remote.<name>.uploadpack``, which local
         # and ssh transports run through the shell.
@@ -289,8 +323,11 @@ def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout
     if args and args[0] in {"status", "diff"}:
         # Whatever the caller passed, never let git enter a submodule.
         args = (args[0], IGNORE_SUBMODULES, *(a for a in args[1:] if not a.startswith("--ignore-submodules")))
+    # A scratch index is Harbor's own file: never split it into a shared
+    # index beside the builder's, and always checksum it.
+    scratch = ("-c", "core.splitIndex=false", "-c", "index.skipHash=false") if index_file is not None else ()
     return subprocess.run(
-        git_argv(*args), cwd=str(work), env=env, input=input,
+        git_argv(*scratch, *args), cwd=str(work), env=env, input=input,
         capture_output=True, text=True, timeout=timeout, check=check,
     )
 

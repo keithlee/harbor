@@ -10,6 +10,7 @@ there is no replacement-session fallback.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import hashlib
 import inspect
@@ -544,46 +545,99 @@ def _ticket_pr_links(ticket: Mapping[str, Any]) -> list[str]:
     return links
 
 
-def pushed_changed_paths(repo_path: str | Path, base_sha: str, head_sha: str, *, remote: str = "origin",
-                         timeout: float = 120) -> list[str]:
+def _private_repository(scratch: str, fetch_url: str, *, timeout: float | None) -> Path:
+    """An empty bare repository in ``scratch`` whose only remote, ``harbor``, is Harbor's own ``fetch_url``.
+
+    Its config is Harbor's, not the shared one a builder can write, so no
+    builder setting (``insteadOf``, ``uploadpack``, ``promisor``) applies.
+    """
+
+    private = Path(scratch) / "repo.git"
+    created = run_git(scratch, "init", "--quiet", "--bare", str(private), timeout=timeout)
+    if created.returncode != 0:
+        raise ChangedPathsUnobservable(f"cannot create a private repository: {created.stderr.strip()}")
+    # A named remote: a partial fetch records its promisor remote by name.
+    named = run_git(private, "config", "remote.harbor.url", fetch_url, timeout=timeout)
+    if named.returncode != 0:
+        raise ChangedPathsUnobservable(f"cannot configure the private repository: {named.stderr.strip()}")
+    return private
+
+
+def _require_fetch_url(fetch_url: str | None) -> str:
+    if not fetch_url:
+        # Never the repository config's remote URL: a builder can rewrite it.
+        raise ChangedPathsUnobservable(
+            "Harbor has no git URL for the project's GitHub repository, so it cannot verify the base commit"
+            " or read pull request heads"
+        )
+    return fetch_url
+
+
+def verify_base_on_branch(base_sha: str, *, fetch_url: str | None, base_branch: str = "main",
+                          timeout: float = 120) -> None:
+    """Fail closed unless ``base_sha`` is on the GitHub repository's ``base_branch``.
+
+    The recorded base is the commit ``WorktreeManager.create`` checked out
+    after a fetch in the operator's repository, whose remote URL a builder
+    can rewrite: ticket A's builder could point it at a repository whose
+    ``main`` carries a protected change, so ticket B's base would carry it
+    too.  The branch's commit history (commits only, ``--filter=tree:0``) is
+    fetched from Harbor's own URL into a private repository, and the base
+    must be its tip or an ancestor of it.
+    """
+
+    url = _require_fetch_url(fetch_url)
+    if not _FULL_SHA.fullmatch(base_sha or ""):
+        raise ChangedPathsUnobservable(f"not a full commit SHA: {base_sha!r}")
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", base_branch or "") or ".." in base_branch:
+        raise ChangedPathsUnobservable(f"not a usable base branch name: {base_branch!r}")
+    with tempfile.TemporaryDirectory(prefix="harbor-unblock-base-") as scratch:
+        private = _private_repository(scratch, url, timeout=timeout)
+        fetched = run_git(private, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--filter=tree:0",
+                          "--end-of-options", "harbor", f"+refs/heads/{base_branch}:refs/harbor/branch",
+                          timeout=timeout)
+        if fetched.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot fetch {base_branch} from the project's GitHub repository: {(fetched.stderr or '').strip()[-300:]}"
+            )
+        on_branch = run_git(private, "merge-base", "--is-ancestor", base_sha, "refs/harbor/branch", timeout=timeout)
+        if on_branch.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"the recorded base {base_sha} is not on {base_branch} of the project's GitHub repository"
+                " (was the repository's remote URL changed?)"
+            )
+
+
+def pushed_changed_paths(base_sha: str, head_sha: str, *, fetch_url: str | None, timeout: float = 120) -> list[str]:
     """Paths that differ between Harbor's recorded base and a pull request head GitHub reported.
 
     The operator's object store is shared with every builder worktree, so a
     builder can plant its own object under the head's SHA (git does not check
-    an object's hash when it reads it for a diff).  Both commits are therefore
-    fetched from the operator's configured remote into a private, empty
-    repository, where ``index-pack`` verifies every object it receives, and
-    diffed there.  Only commits and trees are fetched (``--depth=1
-    --filter=blob:none``): a name-only diff without rename detection reads no
-    blob.  Fails closed when the remote, either commit or the diff cannot be
-    read.
+    an object's hash when it reads it for a diff), and its remote URL is in
+    the shared config.  Both commits are therefore fetched from Harbor's own
+    URL for the project's GitHub repository into a private, empty repository,
+    where ``index-pack`` verifies every object it receives, and diffed there.
+    Only commits and trees are fetched (``--depth=1 --filter=blob:none``): a
+    name-only diff without rename detection reads no blob.  Fails closed
+    when there is no URL, or either commit or the diff cannot be read.
     """
 
+    url = _require_fetch_url(fetch_url)
     for sha in (base_sha, head_sha):
         if not _FULL_SHA.fullmatch(sha or ""):
             raise ChangedPathsUnobservable(f"not a full commit SHA: {sha!r}")
-    url = run_git(repo_path, "remote", "get-url", "--end-of-options", remote, timeout=timeout)
-    if url.returncode != 0 or not url.stdout.strip():
-        raise ChangedPathsUnobservable(f"cannot read the URL of remote {remote}: {(url.stderr or '').strip()}")
     with tempfile.TemporaryDirectory(prefix="harbor-unblock-head-") as scratch:
-        private = Path(scratch) / "repo.git"
-        created = run_git(scratch, "init", "--quiet", "--bare", str(private), timeout=timeout)
-        if created.returncode != 0:
-            raise ChangedPathsUnobservable(f"cannot create a private repository: {created.stderr.strip()}")
-        # A named remote: a partial fetch records its promisor remote by name.
-        named = run_git(private, "config", "remote.harbor.url", url.stdout.strip(), timeout=timeout)
-        if named.returncode != 0:
-            raise ChangedPathsUnobservable(f"cannot configure the private repository: {named.stderr.strip()}")
+        private = _private_repository(scratch, url, timeout=timeout)
         fetched = run_git(private, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1",
                           "--filter=blob:none", "--end-of-options", "harbor",
                           f"{base_sha}:refs/harbor/base", f"{head_sha}:refs/harbor/head", timeout=timeout)
         if fetched.returncode != 0:
             raise ChangedPathsUnobservable(
-                f"cannot fetch pull request head {head_sha} and base {base_sha} from {remote}: "
+                f"cannot fetch pull request head {head_sha} and base {base_sha} from the project's GitHub repository: "
                 f"{(fetched.stderr or '').strip()[-300:]}"
             )
-        diffed = run_git(private, "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--",
-                         timeout=timeout)
+        diffed = run_git(private, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                         base_sha, head_sha, "--", timeout=timeout)
         if diffed.returncode != 0:
             raise ChangedPathsUnobservable(
                 f"cannot diff pull request head {head_sha} against base {base_sha}: {diffed.stderr.strip()}"
@@ -722,6 +776,24 @@ def refuse_partial_clone(repo_path: str | Path, *, timeout: float | None = 10) -
         )
     if configured.returncode != 1:
         raise ChangedPathsUnobservable(f"cannot read the configuration of {repo_path}: {configured.stderr.strip()}")
+    # A promisor remote alone (without the extension) is a lazy-fetch source too.
+    promisors = run_git(repo_path, "config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$", timeout=timeout)
+    if promisors.returncode not in (0, 1):
+        raise ChangedPathsUnobservable(f"cannot read the configuration of {repo_path}: {promisors.stderr.strip()}")
+    marked = [line.split(" ", 1)[0] for line in promisors.stdout.splitlines() if line.endswith(" true")]
+    if marked:
+        raise ChangedPathsUnobservable(
+            f"{repo_path} marks a promisor remote ({', '.join(marked)}), which Harbor never sets up"
+        )
+
+
+def _ignores_case(worktree: Path, repo_path: str | Path) -> bool:
+    """Whether ``worktree`` names files case-insensitively: its file system does, or ``core.ignorecase`` says so."""
+
+    if os.path.lexists(worktree / ".GIT") and os.path.lexists(worktree / ".git"):
+        return True  # the ``.git`` file answers to another case: a case-insensitive file system
+    configured = run_worktree_git(worktree, repo_path, "config", "--type=bool", "--get", "core.ignorecase", timeout=10)
+    return configured.returncode == 0 and configured.stdout.strip() == "true"
 
 
 def _files_under(work: Path, directory: str) -> list[str]:
@@ -850,6 +922,10 @@ def observed_changed_paths(
                                       index_file=index if fresh else None, input=input)
             if result.returncode != 0:
                 raise ChangedPathsUnobservable(f"git {args[0]} failed while reading changed paths: {result.stderr.strip()}")
+            if result.stderr.strip():
+                # ``ls-files`` warns "could not open directory" and still
+                # exits 0: an unreadable directory may hide anything.
+                raise ChangedPathsUnobservable(f"git {args[0]} could not read everything: {result.stderr.strip()[-300:]}")
             return nul_paths(result.stdout)
 
         try:
@@ -897,8 +973,14 @@ def touches_protected_paths(
     *,
     protected_paths: Iterable[str] = (),
     repo_path: str | Path | None = None,
+    ignore_case: bool = False,
 ) -> bool:
-    """Fail closed when observed paths overlap the configured protected set."""
+    """Fail closed when observed paths overlap the configured protected set.
+
+    ``ignore_case``: on a case-insensitive file system (or with
+    ``core.ignorecase``) ``Deploy/prod.yml`` is the file ``deploy/**``
+    protects, so names are compared case-folded.
+    """
 
     # Every key counts, not only the first present: the gate writes observed
     # paths to ``touched_paths``, and a builder's own ``paths: []`` must not
@@ -913,8 +995,17 @@ def touches_protected_paths(
         configured += _protected_from_agents(Path(repo_path))
     if not touched or not configured:
         return False
+    if ignore_case:
+        touched = tuple(path.casefold() for path in touched)
+        configured = tuple(pattern.casefold() for pattern in configured)
     for path in touched:
         for pattern in configured:
+            # The directory a ``dir/**`` or ``dir/*`` pattern protects is
+            # itself protected: a file, symlink or submodule named ``dir``
+            # replaces everything under it.
+            root = re.sub(r"(/\*{1,2})+$", "", pattern)
+            if root != pattern and root and (path == root or path.endswith(f"/{root}")):
+                return True
             if path == pattern or fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(path, f"*/{pattern}"):
                 return True
             # A directory pattern must protect everything under it.  Plain
@@ -1391,7 +1482,7 @@ class UnblockLadder:
         github: Any | None = None,
         github_repository: str | None = None,
         github_web_host: str | None = None,
-        git_remote: str = "origin",
+        fetch_url: str | None = None,
         github_profile: Any | None = None,
     ) -> None:
         self.db = db
@@ -1424,7 +1515,9 @@ class UnblockLadder:
         self.github = github
         self.github_repository = github_repository if github_repository and github_repository.count("/") == 1 else None
         self.github_web_host = github_web_host or DEFAULT_WEB_HOST
-        self.git_remote = git_remote
+        # Harbor's own git URL for the project's GitHub repository, never the
+        # shared config's remote URL (see ``verify_base_on_branch``).
+        self.fetch_url = fetch_url
         self.policy = policy or BlockerPolicy(decision_mode="cite_only", unblock_attempts=rung_one_cap)
         self.rung_one_cap = self.policy.unblock_attempts
 
@@ -1688,15 +1781,23 @@ class UnblockLadder:
                 raise ChangedPathsUnobservable(
                     f"Harbor has no recorded base commit for {ticket_id}'s worktree {run_repo}, so its changes cannot be checked"
                 )
+            # The base came from a fetch through the shared config's remote
+            # URL, which the builder can rewrite: it must be on the GitHub
+            # repository's base branch, read from Harbor's own URL.
+            await asyncio.to_thread(verify_base_on_branch, base_sha, fetch_url=self.fetch_url,
+                                    base_branch=self.base_branch)
             patterns = tuple(_paths(list(configured) + list(protected_paths_at_base(repo, base_sha))))
-            observed = observed_changed_paths(run_repo, repo, base_sha, patterns)
+            # Git and hashing run off the event loop.
+            observed = await asyncio.to_thread(observed_changed_paths, run_repo, repo, base_sha, patterns)
             pushed: list[str] = []
             for head_sha in await self._pull_request_heads(ticket, ticket_id):
-                pushed += pushed_changed_paths(repo, base_sha, head_sha, remote=self.git_remote)
+                pushed += await asyncio.to_thread(pushed_changed_paths, base_sha, head_sha, fetch_url=self.fetch_url)
             blocker_value["touched_paths"] = list(dict.fromkeys(
                 list(observed.paths) + pushed + _paths(blocker_value.get("touched_paths"))
             ))
-            return patterns, bool(observed.hidden) or touches_protected_paths(blocker_value, protected_paths=patterns)
+            return patterns, bool(observed.hidden) or touches_protected_paths(
+                blocker_value, protected_paths=patterns, ignore_case=_ignores_case(run_repo, repo),
+            )
         if run_repo is not None and run_repo.is_dir() and os.path.lexists(run_repo / ".git"):
             # Git metadata Harbor cannot verify against a project repository.
             if repo is None:

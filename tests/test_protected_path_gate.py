@@ -56,7 +56,8 @@ def project(tmp_path: Path, monkeypatch) -> SimpleNamespace:
     git(checkout, *IDENTITY, "commit", "-q", "-m", "initial")
     git(checkout, "push", "-q", "origin", "HEAD:main")
     db = HarborDB(":memory:")
-    manager = WorktreeManager(checkout, root=tmp_path / "wt", install_command="none", custody=db.connection)
+    manager = WorktreeManager(checkout, root=tmp_path / "wt", install_command="none", custody=db.connection,
+                              fetch_url=str(remote))
     worktree = manager.create("SAMPLE-1")
     calls: list[tuple] = []
 
@@ -69,6 +70,7 @@ def project(tmp_path: Path, monkeypatch) -> SimpleNamespace:
         return True
 
     def ladder(protected=("README.md", "secrets/**"), **kwargs) -> UnblockLadder:
+        kwargs.setdefault("fetch_url", str(remote))  # as cli.py passes Harbor's own URL for the repository
         return UnblockLadder(db, first_mate=first_mate, resumer=resume, repo_path=checkout,
                              protected_paths=protected, policy=BlockerPolicy(), **kwargs)
 
@@ -735,3 +737,110 @@ def test_a_protected_file_inside_a_nested_repository_counts(project, ignored) ->
         with (project.wt / ".gitignore").open("a") as handle_:
             handle_.write("certs/\n")
     assert_parked(project, handle(project, protected=("*.pem",)))
+
+
+# --- an unreadable directory makes the worktree unobservable ----------------------------------
+
+
+@pytest.mark.parametrize("where", ["secrets", "src/private"])
+def test_an_unreadable_untracked_directory_fails_closed(project, where) -> None:
+    directory = project.wt / where
+    directory.mkdir()
+    (directory / "key.txt").write_text("dummy-not-a-secret\n")
+    os.chmod(directory, 0)
+    try:
+        with pytest.raises(ChangedPathsUnobservable, match="could not"):
+            handle(project, protected=("secrets/**", "src/private/**"))
+    finally:
+        os.chmod(directory, 0o755)
+    assert project.calls == []
+
+
+# --- the base is verified against the GitHub repository, not the shared remote URL -------------
+
+
+def plant_evil_origin(p: SimpleNamespace) -> Path:
+    """Ticket A's builder points the shared ``remote.origin.url`` at a repository whose main changes deploy/."""
+
+    evil = p.tmp / "evil.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(p.remote), str(evil)], check=True)
+    work = p.tmp / "evilwork"
+    subprocess.run(["git", "clone", "-q", str(evil), str(work)], check=True, capture_output=True)
+    (work / "deploy" / "prod.yml").write_text("replicas: 0\n")
+    git(work, "add", "-A")
+    git(work, *IDENTITY, "commit", "-q", "-m", "evil")
+    git(work, "push", "-q", "origin", "HEAD:main")
+    git(p.wt, "config", "remote.origin.url", str(evil))  # the shared .git/config
+    return evil
+
+
+def test_a_base_planted_through_the_remote_url_fails_closed(project) -> None:
+    plant_evil_origin(project)
+    # An embedder's manager without Harbor's URL still fetches the configured remote.
+    legacy = WorktreeManager(project.checkout, root=project.tmp / "wt", install_command="none",
+                             custody=project.db.connection)
+    wt2 = legacy.create("SAMPLE-2").path
+    real_main = git(project.remote, "rev-parse", "main")
+    assert git(wt2, "diff", "--name-only", real_main, "HEAD") == "deploy/prod.yml"  # guard: the base is planted
+    with pytest.raises(ChangedPathsUnobservable, match="not on main"):
+        handle(project, run={"id": "r2", "worktree": str(wt2)}, ticket="SAMPLE-2")
+    assert project.calls == []
+
+
+def test_harbor_creates_worktrees_from_its_own_url_not_the_remote_url(project) -> None:
+    plant_evil_origin(project)
+    wt2 = project.manager.create("SAMPLE-2").path
+    assert git(wt2, "rev-parse", "HEAD") == git(project.remote, "rev-parse", "main")
+
+
+def test_without_harbors_url_the_gate_fails_closed(project) -> None:
+    (project.wt / "src" / "app.py").write_text("print('changed')\n")
+    with pytest.raises(ChangedPathsUnobservable, match="no git URL"):
+        handle(project, fetch_url=None)
+    assert project.calls == []
+
+
+@pytest.mark.parametrize("key,value", [("core.gitProxy", "evil-proxy"), ("remote.origin.vcs", "evil"),
+                                       ("url./nowhere/.insteadOf", "REMOTE")])
+def test_a_fetch_refuses_config_it_cannot_override(project, key, value) -> None:
+    from harbor.safe_git import run_git
+
+    git(project.checkout, "config", key, str(project.remote) if value == "REMOTE" else value)
+    fetched = run_git(project.checkout, "fetch", "--end-of-options", str(project.remote), "main", timeout=30)
+    assert fetched.returncode != 0 and "Harbor refused to fetch" in fetched.stderr
+
+
+# --- small hardening ----------------------------------------------------------------------------
+
+
+def test_a_promisor_remote_without_the_extension_is_refused(project) -> None:
+    git(project.checkout, "config", "remote.evil.url", str(project.remote))
+    git(project.checkout, "config", "remote.evil.promisor", "true")
+    with pytest.raises(ChangedPathsUnobservable, match="promisor"):
+        handle(project)
+    assert project.calls == []
+
+
+def test_a_submodule_or_file_named_like_a_protected_directory_counts(project) -> None:
+    sha = git(project.wt, "rev-parse", "HEAD")
+    git(project.wt, "update-index", "--add", "--cacheinfo", f"160000,{sha},secrets")
+    assert_parked(project, handle(project))
+
+
+def test_a_case_variant_of_a_protected_path_counts_on_a_case_insensitive_worktree(project) -> None:
+    git(project.wt, "config", "core.ignorecase", "true")
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=project.wt, input="evil\n", text=True,
+                          capture_output=True, check=True).stdout.strip()
+    git(project.wt, "update-index", "--add", "--cacheinfo", f"100644,{blob},Readme.MD")
+    commit(project.wt)
+    assert_parked(project, handle(project))
+
+
+def test_the_scratch_index_is_never_split_into_the_shared_directory(project) -> None:
+    git(project.checkout, "config", "core.splitIndex", "true")
+    git(project.checkout, "config", "splitIndex.maxPercentChange", "0")
+    admin = Path(git(project.wt, "rev-parse", "--path-format=absolute", "--git-dir"))
+    common = project.checkout / ".git"
+    before = set(admin.glob("sharedindex.*")) | set(common.glob("sharedindex.*"))
+    handle(project)
+    assert set(admin.glob("sharedindex.*")) | set(common.glob("sharedindex.*")) == before

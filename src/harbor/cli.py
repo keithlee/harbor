@@ -336,6 +336,15 @@ def _deadline_seconds(config: Any, default_minutes: float = 90.0) -> float:
     return max(60.0, minutes * 60.0)
 
 
+def _harbor_fetch_url(config: Any) -> str | None:
+    """Harbor's own git URL for the project's GitHub repository (never the repository config's remote URL)."""
+
+    from harbor.device_proof import git_fetch_url
+
+    profile = PipelineProfile.from_project(config)
+    return git_fetch_url(profile.github_api_url, profile.repository if profile.repository_owner else None)
+
+
 def _worktree_root(config: Any) -> Path:
     configured = getattr(config, "worktree_root", None)
     if configured:
@@ -421,6 +430,7 @@ def build_production_dispatcher(
             repo_name=config.name,
             base_branch=_pipeline_setting(config, "base_branch", "main"),
             remote=_pipeline_setting(config, "git_remote", "origin"),
+            fetch_url=_harbor_fetch_url(config),
             install_command=getattr(config, "install_command", None),
             disk_floor_gb=_disk_floor_gb(config),
             custody=db.connection,
@@ -1008,6 +1018,7 @@ async def _start(
                 repo_name=config.name,
                 base_branch=_pipeline_setting(config, "base_branch", "main"),
                 remote=_pipeline_setting(config, "git_remote", "origin"),
+                fetch_url=_harbor_fetch_url(config),
                 install_command=getattr(config, "install_command", None),
                 disk_floor_gb=_disk_floor_gb(config),
             custody=db.connection,
@@ -1111,7 +1122,7 @@ async def _start(
                 if getattr(github_poller, "owner", None) and getattr(github_poller, "repo", None) else None
             ),
             github_web_host=getattr(github_poller, "web_host", None),
-            git_remote=_pipeline_setting(config, "git_remote", "origin"),
+            fetch_url=_harbor_fetch_url(config),
             github_profile=profile,
         )
     workflow = getattr(production_dispatcher, "workflow", None)

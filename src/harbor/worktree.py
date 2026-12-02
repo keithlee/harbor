@@ -205,6 +205,7 @@ class WorktreeManager:
         install_timeout_seconds: float = DEFAULT_INSTALL_TIMEOUT_SECONDS,
         installer: object | None = None,
         custody=None,
+        fetch_url: str | None = None,
     ) -> None:
         self.repo = Path(repo).expanduser().resolve()
         if not self.repo.is_dir():
@@ -217,6 +218,10 @@ class WorktreeManager:
         )
         self.remote = remote
         self.base_branch = base_branch
+        # Harbor's own git URL for the project's repository.  When set, the
+        # base is fetched from it rather than from ``remote``'s URL, which
+        # lives in the repository config a builder can rewrite.
+        self.fetch_url = fetch_url
         self.disk_floor_gb = float(disk_floor_gb)
         self._disk_usage = disk_usage or free_disk_gb
         self.install_command = _install_command(install_command)
@@ -271,7 +276,11 @@ class WorktreeManager:
                 worktree = Worktree(self.repo,target,branch,self.base_ref)
             else:
                 _run_git(self.repo, ["worktree", "prune"])
-                _run_git(self.repo, ["fetch", self.remote, self.base_branch])
+                if self.fetch_url:
+                    _run_git(self.repo, ["fetch", "--no-tags", "--end-of-options", self.fetch_url,
+                                         f"+refs/heads/{self.base_branch}:refs/remotes/{self.base_ref}"])
+                else:
+                    _run_git(self.repo, ["fetch", self.remote, self.base_branch])
                 target.parent.mkdir(parents=True, exist_ok=True)
                 _run_git(self.repo, ["worktree", "add", "-b", branch, str(target), self.base_ref])
                 worktree = Worktree(self.repo, target, branch, self.base_ref)

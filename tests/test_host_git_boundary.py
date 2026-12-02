@@ -69,7 +69,7 @@ def project(tmp_path: Path, monkeypatch) -> SimpleNamespace:
     payload.write_text(f"#!/bin/sh\necho \"$1 token=${{GITHUB_TOKEN:-absent}} linear=${{LINEAR_API_KEY:-absent}}\" >> '{marker}'\ncat\n",
                        encoding="utf-8")
     payload.chmod(0o755)
-    return SimpleNamespace(tmp=tmp_path, home=home, checkout=checkout, manager=manager, worktree=worktree, db=db,
+    return SimpleNamespace(tmp=tmp_path, home=home, checkout=checkout, remote=remote, manager=manager, worktree=worktree, db=db,
                            head=git(worktree.path, "rev-parse", "HEAD"), marker=marker, payload=payload)
 
 
@@ -160,7 +160,8 @@ async def _forbidden(*args, **kwargs):
 
 def test_unblock_ladder_refuses_a_planted_gitdir_without_running_it(project) -> None:
     plant_gitdir(project)
-    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",))
+    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",),
+                           fetch_url=str(project.remote))
     with pytest.raises(UnsafeGitDirectory, match="points outside"):
         asyncio.run(ladder.handle(*_ladder_args(project.worktree.path)))
     assert ran(project) == ""
@@ -178,15 +179,22 @@ def test_unblock_ladder_git_gets_no_secrets_and_runs_no_filter(project, spy) -> 
     (project.home / ".gitconfig").write_text(f"[filter \"probe\"]\n\tclean = {project.payload} clean\n")
     (project.worktree.path / ".gitattributes").write_text("* filter=probe\n")
     (project.worktree.path / "README.md").write_text("builder edit\n")
-    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",))
+    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",),
+                           fetch_url=str(project.remote))
     result = asyncio.run(ladder.handle(*_ladder_args(project.worktree.path)))
     assert result.reason == "protected path" and not result.resumed
     assert ran(project) == ""
     # Git in the worktree is pinned to its verified git dirs; reading the
     # protected list from the operator's checkout at the base is not in a
-    # worktree, but is just as credential-free.
-    assert_clean_env([call for call in spy if "-C" not in call["argv"]])
-    assert_clean_env([call for call in spy if "-C" in call["argv"]], pinned=False)
+    # worktree, but is just as credential-free.  The one call that keeps the
+    # operator's credentials is the fetch of the base branch from Harbor's own
+    # URL, and it runs only in Harbor's private scratch repository.
+    fetches = [call for call in spy if "fetch" in call["argv"]]
+    assert fetches and all("harbor-unblock-base-" in call["argv"][call["argv"].index("-C") + 1] for call in fetches)
+    assert all(call["argv"][call["argv"].index("--end-of-options") + 1] == "harbor" for call in fetches)
+    rest = [call for call in spy if call not in fetches]
+    assert_clean_env([call for call in rest if "-C" not in call["argv"]])
+    assert_clean_env([call for call in rest if "-C" in call["argv"]], pinned=False)
 
 
 @pytest.mark.parametrize("tamper", ["commondir", "other_ticket", "config_worktree", "symlink"])
@@ -205,7 +213,8 @@ def test_unblock_ladder_refuses_tampered_worktree_pointers(project, tamper) -> N
     else:
         (wt / ".git").unlink()
         (wt / ".git").symlink_to(admin)
-    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",))
+    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("README.md",),
+                           fetch_url=str(project.remote))
     with pytest.raises(UnsafeGitDirectory):
         asyncio.run(ladder.handle(*_ladder_args(wt)))
     assert ran(project) == ""
@@ -415,7 +424,8 @@ def test_verify_and_remove_never_enter_a_planted_submodule(project) -> None:
 
 def test_unblock_ladder_sees_a_submodule_at_a_protected_path_without_entering_it(project) -> None:
     plant_submodule(project, committed=True)
-    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("sub",))
+    ladder = UnblockLadder(project.db, first_mate=_forbidden, repo_path=project.checkout, protected_paths=("sub",),
+                           fetch_url=str(project.remote))
     result = asyncio.run(ladder.handle(*_ladder_args(project.worktree.path)))
     assert result.reason == "protected path" and not result.resumed
     assert ran(project) == ""
@@ -475,7 +485,8 @@ def test_unblock_ladder_fails_closed_when_the_builder_breaks_its_git_file(projec
     async def resume(run_id, prompt):
         return True
 
-    ladder = UnblockLadder(project.db, first_mate=mate, resumer=resume, repo_path=project.checkout, protected_paths=("PROTECTED.md",))
+    ladder = UnblockLadder(project.db, first_mate=mate, resumer=resume, repo_path=project.checkout, protected_paths=("PROTECTED.md",),
+                           fetch_url=str(project.remote))
     try:
         with pytest.raises(UnsafeGitDirectory):
             asyncio.run(ladder.handle(*_ladder_args(wt)))

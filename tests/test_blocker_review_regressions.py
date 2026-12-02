@@ -185,7 +185,8 @@ def test_blocker_path_audit_uses_the_recorded_base_not_local_refs(tmp_path, base
     async def mate(*args, **kwargs):
         calls.append(args)
         raise AssertionError('protected changes must not reach model resolution')
-    ladder = UnblockLadder(db, first_mate=mate, repo_path=repo, protected_paths=('secret-policy.py',))
+    ladder = UnblockLadder(db, first_mate=mate, repo_path=repo, protected_paths=('secret-policy.py',),
+                           fetch_url=str(tmp_path / 'remote.git'))
     result = asyncio.run(ladder.handle({'identifier':'MOCK-BASE','description':'Preapproved wording.'}, {'id':'retained','worktree':str(worktree)},
                                        {'blocker':{'kind':'product_decision','question':'Which wording?','options':['A','B']}}))
     assert not result.resumed and result.rung == 2 and result.reason == 'protected path'
@@ -201,7 +202,7 @@ def test_recorded_base_allows_cited_wording_resume(tmp_path):
     async def resume(run_id, prompt):
         resumes.append((run_id, prompt))
         return True
-    ladder=UnblockLadder(db,first_mate=mate,resumer=resume,repo_path=repo,policy=BlockerPolicy())
+    ladder=UnblockLadder(db,first_mate=mate,resumer=resume,repo_path=repo,policy=BlockerPolicy(),fetch_url=str(tmp_path / 'remote.git'))
     result=asyncio.run(ladder.handle({'identifier':'MOCK-BASE','description':'Use A or B; both preapproved. Risk: medium.'},
         {'id':'retained','worktree':str(worktree)}, {'next_action':'Apply wording and preserve medium risk.',
         'blocker':{'kind':'product_decision','question':'Which wording?','options':['A','B']}}))
