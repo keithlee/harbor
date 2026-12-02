@@ -62,7 +62,7 @@ On an attached open PR, a GitHub repository owner's `lgtm` or `lgtm merge`
 comment (the whole visible comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
 comment. HTML comments such as the `<!-- linear:isThreadRoot -->` marker that
 Linear's GitHub sync appends are ignored; any other text, including a quote,
-makes it an ordinary comment. The builder posts through your own `gh` login,
+makes it an ordinary comment. The builder posts with the project's GitHub token, usually your own account,
 so the comment counts only if it was posted while no builder run of the ticket
 was active; a `lgtm` during a run reaches the builder as a request but is not
 an approval. The approval applies only while that head is unchanged, the PR is

@@ -55,7 +55,8 @@ the implementor.
    `linear_feedback` it returns, then move the ticket to review.
 6. Merge only when `harbor workflow check PROJECT --ticket IDENTIFIER --event pre_merge` reports ready
    and either `delivery.merge_mode = "workflow_checked"` or the check's `owner_approval` is set for its
-   head SHA; merge with `gh pr merge --match-head-commit` at that head SHA. Otherwise human mode never
+   head SHA; merge only with the GitHub transport's head-pinned merge at that head SHA (the REST helper's
+   `pr-merge N --sha SHA`, run with the exact helper command Harbor gives you). Otherwise human mode never
    merges. Only after an observed merge may you set terminal Linear completion.
 
 ## Merge authority (Harbor setting wins)

@@ -186,8 +186,8 @@ body:
   the comment;
 - it was posted (or last edited) while **no builder run of the ticket was
   active**: before the run's first start, or more than 60 seconds after it
-  last finished. The builder posts through the operator's own `gh` login,
-  which on a personal repository is the repository owner, so GitHub cannot
+  last finished. The builder posts with the project's GitHub token,
+  whose account on a personal repository is the repository owner, so GitHub cannot
   tell its `lgtm` from yours; only timing can. Harbor reads this from its run
   ledger (`runs.status`, `started_at`, `finished_at`) when it records the
   comment, and fails closed when the timing is unknown. A `lgtm` posted while
@@ -232,7 +232,7 @@ that:
   the default Claude builder (sandbox off, operator account) the builder can
   write that file;
 - arranges for a comment to land while no run is active, for example with a
-  delayed background `gh pr comment`.
+  delayed background `pr-comment` through the REST helper.
 
 Harbor has no setting today that closes these two gaps. If you need an
 approval the builder cannot forge, keep `merge_mode = "human"` and merge
@@ -301,10 +301,11 @@ auto-merge.
 ### GitHub transport (`[github]`)
 
 The builder needs GitHub to open, update, comment on, check and (when the
-workflow allows) merge its PR. Harbor never steers a builder to the GitHub CLI:
-inside Claude Code's macOS sandbox `gh` cannot complete a TLS handshake (it
-hangs or fails with `x509: OSStatus -26276`), while plain HTTPS to the API
-works. Harbor names the builder's transport and its exact command in the launch
+workflow allows) merge its PR. Harbor never steers a builder to the GitHub CLI,
+whether or not the Bash sandbox is on: `gh` uses the operator's login, not the
+project's token, and with `[builder] sandbox = true` it cannot complete a TLS
+handshake inside Claude Code's macOS sandbox (it hangs or fails with
+`x509: OSStatus -26276`), while plain HTTPS to the API works. Harbor names the builder's transport and its exact command in the launch
 prompt, including for First Mate and quota-fallback fresh sessions, and tells it
 never to use `gh`. With no token in the environment the builder is told to
 report a delivery-transport blocker, not to try `gh`.
@@ -421,7 +422,8 @@ from, and never its value.
 
 Harbor never uses the GitHub CLI's login (`gh auth token`). Your `gh` login is
 usually a broad OAuth token for every repository you can reach, not the
-project's token. Builders are also told never to fall back to `gh`: inside Claude
+project's token. Builders are also told never to fall back to `gh`, with the
+sandbox off (the default) or on. With `[builder] sandbox = true`, inside Claude
 Code's sandbox on macOS, `gh` cannot reach the keychain or complete TLS, so
 `gh pr view` and `gh pr list` hang until the run's time limit instead of failing.
 If the project's token is missing, the builder is told to report a
