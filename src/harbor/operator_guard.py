@@ -13,9 +13,11 @@ argv-style commands it can fully check before anything runs:
 * every word that could be a path, including the program and ``.``, is
   resolved with symlinks followed and must stay inside the ticket worktree or
   the operator's own temp directory, and must not overlap a protected path;
-* no merge authority: no ``gh pr merge``/``review``, no ``gh api`` writes,
-  only an allowlist of ``gh`` subcommands, no ``--admin``, and no ``git push``
-  that forces, deletes, mirrors or targets the base branch.
+* no GitHub CLI at all: Harbor never runs ``gh`` (#50; it would act with the
+  operator's own login, not the project's token), so builders reach GitHub
+  through the REST helper Harbor gives them;
+* no merge authority: no ``--admin``, and no ``git push`` that forces,
+  deletes, mirrors or targets the base branch.
 
 Anything else is refused with a reason, and the ladder asks a person.
 """
@@ -50,17 +52,8 @@ _INTERPRETER = re.compile(r"(python|pypy)[0-9.]*|node|nodejs|deno|bun|perl[0-9.]
                           r"tclsh[0-9.]*|wish[0-9.]*|R|Rscript|julia|swift|groovy|jshell|irb|pwsh")
 _INLINE_FLAGS = {"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "-x", "-m"}
 _FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
-GH_ALLOWED = {
-    "pr": {"create", "list", "view", "checks", "diff", "status", "comment", "edit", "checkout"},
-    "issue": {"list", "view", "status", "comment"},
-    "run": {"list", "view", "watch", "download"},
-    "repo": {"view"},
-    "workflow": {"list", "view"},
-    "auth": {"status"},
-    "release": {"list", "view"},
-    "search": {"prs", "issues", "code", "commits", "repos"},
-}
-_GH_WRITE_FIELDS = {"-f", "-F", "--field", "--raw-field", "--input"}
+# The GitHub CLI, by program name. Harbor never runs it (see the module docstring).
+_GITHUB_CLI = re.compile(r"gh(\.exe)?")
 _GIT_FORBIDDEN = {
     "clean": "git clean deletes untracked files across the worktree",
     "filter-branch": "git filter-branch rewrites history",
@@ -124,11 +117,6 @@ def _host_args(program: str, args: list[str]) -> list[str]:
             plain = [arg for arg in rest if not arg.startswith("-")]
             return plain[:-1]  # the host sources; the destination is on the device
         return rest
-    if program == "gh":
-        words = [arg for arg in args if not arg.startswith("-")]
-        if words[:1] == ["api"] and len(words) > 1:
-            skip = words[1]  # the API endpoint
-            return [arg for arg in args if arg != skip]
     return list(args)
 
 
@@ -196,36 +184,11 @@ def _program_refusal(argv: list[str], base_branch: str) -> str | None:
         return "find -exec/-delete runs or deletes beyond what Harbor can check"
     if "--admin" in args:
         return "--admin bypasses branch protection"
-    if program == "gh":
-        return _gh_refusal(args)
+    if _GITHUB_CLI.fullmatch(program):
+        return ("Harbor never runs the GitHub CLI; use the exact GitHub helper command Harbor gave you "
+                "(the project's token, not the operator's login)")
     if program == "git":
         return _git_refusal(args, base_branch)
-    return None
-
-
-def _gh_refusal(args: list[str]) -> str | None:
-    words = [arg for arg in args if not arg.startswith("-")]
-    if not words:
-        return "gh needs a subcommand"
-    group = words[0]
-    if group == "api":
-        method = None
-        for index, arg in enumerate(args):
-            if arg in {"-X", "--method"} and index + 1 < len(args):
-                method = args[index + 1].upper()
-            elif arg.startswith("--method="):
-                method = arg.split("=", 1)[1].upper()
-            elif arg.startswith("-X") and len(arg) > 2:
-                method = arg[2:].upper()
-        if method not in {None, "GET", "HEAD"} or any(arg.split("=", 1)[0] in _GH_WRITE_FIELDS for arg in args):
-            return "gh api writes are not delegated; only GET requests are"
-        if any("graphql" in arg for arg in words[1:]):
-            return "gh api graphql can mutate; use a read-only gh subcommand"
-        return None
-    allowed = GH_ALLOWED.get(group)
-    sub = words[1] if len(words) > 1 else ""
-    if allowed is None or sub not in allowed:
-        return f"gh {group} {sub}".strip() + " is not on Harbor's list of delegated gh commands (merges, reviews and other writes stay with the builder's workflow or a person)"
     return None
 
 
@@ -368,7 +331,7 @@ def command_refusal(
                         return f"only http(s) URLs are delegated: {value}"
                     candidates.append(value)
                     if value.startswith("@"):
-                        candidates.append(value[1:])  # curl/gh read @FILE
+                        candidates.append(value[1:])  # curl reads @FILE
             for word in candidates:
                 if word in _DEVICES:
                     continue
@@ -384,4 +347,4 @@ def command_refusal(
     return None
 
 
-__all__ = ["GH_ALLOWED", "INDIRECT", "SHELLS", "command_refusal", "protected_hit"]
+__all__ = ["INDIRECT", "SHELLS", "command_refusal", "protected_hit"]

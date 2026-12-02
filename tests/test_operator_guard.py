@@ -3,7 +3,8 @@
 Every refused command below is a bypass a fresh-context reviewer found in the
 first version of the guard (PR #60 review: B1-B5). Each one must be refused
 before anything runs; the allowed list keeps the commands builders actually
-need (gh reads and PR creation, adb, simctl, pushing the ticket branch).
+need (adb, simctl, pushing the ticket branch). Harbor never runs the GitHub CLI
+(#50), so every ``gh`` command is refused; builders use the REST helper.
 """
 
 from __future__ import annotations
@@ -84,14 +85,14 @@ def refusal(tree, command, cwd=None):
     ("git clean -fdx", "git clean"),
     # B5: merge authority stays with the builder's workflow and a person.
     ("gh pr merge 1 --admin --squash", "--admin"),
-    ("gh pr merge 1 --squash", "not on Harbor's list"),
-    ("gh pr review 1 --approve", "not on Harbor's list"),
-    ("gh api -X PUT repos/o/r/pulls/1/merge", "gh api writes"),
-    ("gh api --method=POST repos/o/r/issues", "gh api writes"),
-    ("gh api repos/o/r/issues -f title=x", "gh api writes"),
-    ("gh api graphql -F query=@q.graphql", "gh api writes"),
-    ("gh repo delete o/r --yes", "not on Harbor's list"),
-    ("gh secret set X", "not on Harbor's list"),
+    ("gh pr merge 1 --squash", "GitHub CLI"),
+    ("gh pr review 1 --approve", "GitHub CLI"),
+    ("gh api -X PUT repos/o/r/pulls/1/merge", "GitHub CLI"),
+    ("gh api --method=POST repos/o/r/issues", "GitHub CLI"),
+    ("gh api repos/o/r/issues -f title=x", "GitHub CLI"),
+    ("gh api graphql -F query=@q.graphql", "GitHub CLI"),
+    ("gh repo delete o/r --yes", "GitHub CLI"),
+    ("gh secret set X", "GitHub CLI"),
     ("git push origin main", "base branch main"),
     ("git push origin HEAD:main", "base branch main"),
     ("git push origin HEAD:refs/heads/main", "base branch main"),
@@ -113,12 +114,6 @@ def test_reviewer_bypass_probes_are_refused(tree, command, why):
 
 
 @pytest.mark.parametrize("command", [
-    "gh pr list --state open --json number --jq '.[].number'",
-    "gh pr create --title 'Fix [HAN-1]: crash' --body-file app/body.md",
-    "gh pr view 12 --json state",
-    "gh api repos/o/r/pulls",
-    "gh api /repos/o/r/pulls/1",
-    "gh auth status",
     "adb devices",
     "adb -s emulator-5554 exec-out screencap -p > app/shot.png",
     "adb -s emulator-5554 shell screencap -p /sdcard/shot.png",
@@ -157,3 +152,19 @@ def test_protected_patterns_match_files_directories_and_parents():
     assert protected_hit([".github/workflows/ci.yml"], ("github/workflows/**",))  # the ladder's normalisation
     assert protected_hit(["src/harbor/cli.py", "app"], PROTECTED) is None
     assert protected_hit(["."], ()) is None
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr list --state open --json number --jq '.[].number'",
+    "gh pr create --title 'Fix [HAN-1]: crash' --body-file app/body.md",
+    "gh pr view 12 --json state",
+    "gh api repos/o/r/pulls",
+    "gh auth status",
+    "git status && gh pr checks 12",
+    "/usr/local/bin/gh pr view 12",
+])
+def test_harbor_never_delegates_a_gh_command(tree, command):
+    # #50: Harbor never runs gh (it uses the operator's login, not the project's
+    # token) and never tells anyone to; the REST helper is the GitHub transport.
+    result = refusal(tree, command)
+    assert result is not None and "GitHub CLI" in result, (command, result)

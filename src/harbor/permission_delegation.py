@@ -1,9 +1,10 @@
 """Run a builder's permission-blocked commands through First Mate, outside the builder sandbox.
 
-A Claude builder runs inside an OS sandbox. Some commands cannot work there at
-all: ``gh`` fails TLS inside the macOS sandbox, ``adb`` and ``xcrun simctl``
-cannot reach their system services, and writes outside the worktree are
-denied. The builder reports such a command as a ``permission_blocker`` with the
+A sandboxed builder (Codex, or Claude with ``[builder] sandbox = true``)
+cannot run some commands at all: ``adb`` and ``xcrun simctl`` cannot reach
+their system services, and writes outside the worktree are denied. A Claude
+builder's permission mode (``dontAsk``, or the ``auto`` classifier) can also
+refuse a command. The builder reports such a command as a ``permission_blocker`` with the
 exact ``commands`` and ``cwd`` it needed. When the project opts in
 (``[decisions] delegate_permissions = true``), the unblock ladder hands those
 commands to a First Mate *operator* run here instead of paging a person:
@@ -11,15 +12,15 @@ commands to a First Mate *operator* run here instead of paging a person:
 * Claude Code in ``--permission-mode auto``, so its classifier is the safety
   gate for every command, with only the ``Bash`` tool and no sandbox;
 * cwd is the ticket worktree, and the environment is a minimal one (see
-  ``ENV_PASSTHROUGH``) plus the GitHub token variables gh and Harbor's REST
-  helper need; every token value passed is redacted from prompts, receipts,
+  ``ENV_PASSTHROUGH``) plus the project's GitHub token under the variable
+  Harbor's REST helper reads; every token value passed is redacted from prompts, receipts,
   resume text and comments;
 * captured exit codes and truncated output go into a ledger receipt and back
   to the retained builder session.
 
 Before anything runs, ``harbor.operator_guard`` checks the commands deny-by-
 default (plain argv-style commands inside the worktree, no shells or inline
-code, no protected paths, no merge authority). Repeats, the per-ticket cap and
+code, no protected paths, no GitHub CLI, no merge authority). Repeats, the per-ticket cap and
 any refusal fall through to the ordinary human escalation.
 """
 
@@ -394,9 +395,9 @@ def operator_prompt(ticket: str, commands: Sequence[str], cwd: Path, worktree: P
         f"{worktree}" + (f"; its private temp directory is {temp_dir}" if temp_dir else "") + ".\n"
         "Why you are asked: the project's owner turned this on explicitly (`delegate_permissions = true` in the "
         "project's Harbor workflow), so that commands the builder's sandbox cannot run at all (for example "
-        "network hosts outside its allowlist, gh, adb or the iOS Simulator) are run by First Mate instead of "
+        "network hosts outside its allowlist, adb or the iOS Simulator) are run by First Mate instead of "
         "waiting for a person. Harbor has already checked these commands against its deny-by-default rules: plain "
-        "commands only, every path inside the worktree, no shells or inline code, no protected paths, no merges, "
+        "commands only, every path inside the worktree, no shells or inline code, no protected paths, no GitHub CLI, no merges, "
         "reviews or pushes to the base branch. You are the final check.\n"
         "Rules:\n"
         "- Run only these commands. Do not edit files yourself, install anything, or run any other command.\n"
@@ -524,23 +525,20 @@ def operator_for(
 
 
 def github_operator_env(child_env: Mapping[str, str], environ: Mapping[str, str]) -> dict[str, str]:
-    """The builder's GitHub settings, plus gh's own token variable from the configured one.
+    """The builder's GitHub settings, plus the project's token under the variable it names.
 
-    Values move only through the environment. ``gh`` reads ``GH_TOKEN`` (or
-    ``GH_ENTERPRISE_TOKEN`` for an Enterprise host), not a custom variable name,
-    so the configured variable's value is copied there when gh would not
-    already find a token.
+    Values move only through the environment. Like every GitHub-facing part
+    of Harbor (harbor.github_token), the operator gets one token per project:
+    the variable ``HARBOR_GITHUB_TOKEN_ENV`` names, which the REST helper
+    reads. Nothing is copied to the GitHub CLI's own variables, because Harbor
+    never runs it.
     """
 
     env = {str(k): str(v) for k, v in child_env.items()}
     name = env.get("HARBOR_GITHUB_TOKEN_ENV", "")
     token = environ.get(name, "") if name else ""
     if token:
-        env[name] = token  # Harbor's REST helper reads the configured variable by name
-        enterprise = env.get("HARBOR_GITHUB_API_URL", "https://api.github.com").rstrip("/") != "https://api.github.com"
-        target = "GH_ENTERPRISE_TOKEN" if enterprise else "GH_TOKEN"
-        # gh's own variable from the start environment wins; it is passed through as is.
-        env[target] = environ.get(target) or token
+        env[name] = token
     return env
 
 

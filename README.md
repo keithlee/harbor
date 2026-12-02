@@ -62,7 +62,7 @@ On an attached open PR, a GitHub repository owner's `lgtm` or `lgtm merge`
 comment (the whole visible comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
 comment. HTML comments such as the `<!-- linear:isThreadRoot -->` marker that
 Linear's GitHub sync appends are ignored; any other text, including a quote,
-makes it an ordinary comment. The builder posts through your own `gh` login,
+makes it an ordinary comment. The builder posts with the project's GitHub token, usually your own account,
 so the comment counts only if it was posted while no builder run of the ticket
 was active; a `lgtm` during a run reaches the builder as a request but is not
 an approval. The approval applies only while that head is unchanged, the PR is
@@ -111,8 +111,28 @@ environment and must never be written into either Markdown file.
 ```bash
 export HARBOR_PROJECTS_FILE="$HOME/.harbor/projects.md"
 export LINEAR_API_KEY="<linear-api-key>"
-export GH_TOKEN="<github-token>" # only when GitHub facts are configured
+export SAMPLE_GITHUB_TOKEN="<fine-grained-github-token>" # per project; see below
 ```
+
+**One GitHub token per project.** Give each project that sets a
+`github_repository` its own fine-grained GitHub token, limited to that repository,
+with **Contents** and **Pull requests** read and write, and **Checks** and
+**Commit statuses** read. Put the token in an environment variable. Name that
+variable, never the token itself, with `github_token_env`, either as a column in
+the project's registry row or in `.harbor/pipeline.md`:
+
+```markdown
+github_token_env: SAMPLE_GITHUB_TOKEN
+```
+
+Harbor's GitHub poller, the builder, the builder's child agents (planner,
+implementor, reviewer), the builder's REST helper, `harbor workflow check` and
+the blocker check that resumes a builder all use this one token. With `github_token_env` set, only that
+variable is read. Without it, Harbor reads `GITHUB_TOKEN`, then `GH_TOKEN`.
+Harbor never uses your `gh` login. `harbor doctor` fails, and `harbor start`
+refuses to start builders, for a GitHub project with no token, and both name the
+variable to set. A project without a `github_repository` (for example Linear
+only) needs no GitHub token.
 
 Each named project has separate repository, pipeline, Linear scope, GitHub
 facts, worktree root, and SQLite custody. `linear_projects` widens one named
@@ -139,7 +159,8 @@ while an agent works.
 
 Linear and GitHub API credentials are external-service credentials, not model
 calls. Linear uses `LINEAR_API_KEY` or `HARBOR_LINEAR_API_KEY`; the GitHub
-poller uses `GITHUB_TOKEN` or `GH_TOKEN` when GitHub facts are configured. The
+poller uses the project's token (the variable named by `github_token_env`, or
+`GITHUB_TOKEN`/`GH_TOKEN`) when GitHub facts are configured. The
 builder uses the same token for its own GitHub work through Harbor's REST
 helper (default) or an opt-in GitHub MCP server; see
 [GitHub transport](docs/configurable-workflows.md#github-transport-github).
@@ -437,7 +458,8 @@ in the ticket worktree outside the builder sandbox, using Claude Code in `auto`
 permission mode. Harbor records a receipt and resumes the same builder session
 with the output. Harbor checks the commands deny-by-default first: only plain
 commands inside the worktree, with no shells, inline code, variables or globs,
-no protected paths, and no merges, reviews or pushes to the base branch.
+no protected paths, no GitHub CLI, and no merges, reviews or pushes to the
+base branch.
 Anything else, repeats, more than 3 runs per ticket, and First Mate refusals go
 to a person.
 See `docs/configurable-workflows.md` ("Permission blockers").

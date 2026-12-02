@@ -339,8 +339,8 @@ def test_no_token_value_in_prompt_receipt_resume_or_comment(db, worktree, monkey
     call = fake.calls[0]
     # The configured token reaches the operator only through its environment, and
     # Harbor's other variables (GITHUB_TOKEN here) are not passed at all.
-    assert call["env"]["GH_TOKEN"] == TOKEN + "x" and call["env"]["SAMPLE_GH_TOKEN"] == TOKEN + "x"
-    assert "GITHUB_TOKEN" not in call["env"]
+    assert call["env"]["SAMPLE_GH_TOKEN"] == TOKEN + "x"
+    assert "GITHUB_TOKEN" not in call["env"] and "GH_TOKEN" not in call["env"]
     assert TOKEN not in call["prompt"] and TOKEN not in " ".join(call["argv"])
     rows = [json.dumps(dict(row)) for row in db.connection.execute("SELECT * FROM permission_delegations")]
     rows += [json.dumps(dict(row)) for row in db.escalations()]
@@ -367,7 +367,9 @@ def test_operator_gets_a_minimal_environment_and_printenv_leaks_nothing(db, work
     # As for builders, git cannot walk up out of the worktree.
     assert env["GIT_CEILING_DIRECTORIES"] == str(worktree.resolve().parent)
     text = resumed[0][1] + json.dumps([dict(r) for r in db.connection.execute("SELECT * FROM permission_delegations")])
-    assert "GH_TOKEN=[redacted]" in text and TOKEN not in text
+    # The token's line is printed with its value redacted (the variable's name is
+    # redacted too, because HARBOR_GITHUB_TOKEN_ENV holds it and looks credential-like).
+    assert "[redacted]=[redacted]" in text and TOKEN not in text
     for value in ("aws-secret-value-123456", "hunter2", "lin_api_examplevalue123", "visible-if-leaked"):
         assert value not in text
 
@@ -381,17 +383,17 @@ def test_a_command_containing_a_credential_never_runs(db, worktree, monkeypatch)
     assert TOKEN not in result.reason
 
 
-def test_github_operator_env_copies_the_configured_token_for_gh():
+def test_github_operator_env_passes_only_the_projects_configured_token():
+    # #50: one token per project, read from the variable github_token_env names.
+    # The operator never gets gh's own variables, so no broader token reaches it.
     env = github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_TOKEN", "HARBOR_GITHUB_API_URL": "https://api.github.com"},
-                              {"SAMPLE_TOKEN": "value-1234567"})
-    assert env["GH_TOKEN"] == "value-1234567"
+                              {"SAMPLE_TOKEN": "value-1234567", "GH_TOKEN": "b-12345678"})
+    assert env["SAMPLE_TOKEN"] == "value-1234567"
+    assert "GH_TOKEN" not in env and "GH_ENTERPRISE_TOKEN" not in env
     enterprise = github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_TOKEN",
                                       "HARBOR_GITHUB_API_URL": "https://ghe.example.com/api/v3"},
-                                     {"SAMPLE_TOKEN": "value-1234567"})
-    assert enterprise["GH_ENTERPRISE_TOKEN"] == "value-1234567" and "GH_TOKEN" not in enterprise
-    # gh's own variable from the start environment wins, and is passed through.
-    assert github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_TOKEN"},
-                               {"SAMPLE_TOKEN": "a-12345678", "GH_TOKEN": "b-12345678"})["GH_TOKEN"] == "b-12345678"
+                                     {"SAMPLE_TOKEN": "value-1234567", "GH_ENTERPRISE_TOKEN": "c-12345678"})
+    assert "GH_ENTERPRISE_TOKEN" not in enterprise and enterprise["SAMPLE_TOKEN"] == "value-1234567"
 
 
 # --- configuration -------------------------------------------------------------------------

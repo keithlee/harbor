@@ -7,8 +7,9 @@ Work only on the supplied ticket, repository and retained worktree. Linear and G
 On continuation reconcile partial edits, the existing PR and current comments; do not insist the ticket is still Todo.
 Do not create a separate ticket or select another Todo on resume.
 Read the project's AGENTS.md and Pipeline Profile. Never invent install, proof or project settings.
-For GitHub reads and writes use the transport named in your launch prompt ("GitHub transport: ...");
-prefer it over the `gh` CLI, which cannot reach GitHub from inside Claude Code's sandbox on macOS.
+For GitHub reads and writes use only the transport named in your launch prompt ("GitHub transport: ...",
+normally Harbor's REST helper, with the project's GitHub token); never the GitHub CLI, which hangs
+inside Claude Code's sandbox on macOS. Your child agents follow the same rule.
 
 ## Roles and models
 Models come from `config.toml` in this workflow package (mirrored in the policy's `roles`).
@@ -54,13 +55,14 @@ the implementor.
    `linear_feedback` it returns, then move the ticket to review.
 6. Merge only when `harbor workflow check PROJECT --ticket IDENTIFIER --event pre_merge` reports ready
    and either `delivery.merge_mode = "workflow_checked"` or the check's `owner_approval` is set for its
-   head SHA; merge with `gh pr merge --match-head-commit` at that head SHA. Otherwise human mode never
+   head SHA; merge only with the GitHub transport's head-pinned merge at that head SHA (the REST helper's
+   `pr-merge N --sha SHA`, run with the exact helper command Harbor gives you). Otherwise human mode never
    merges. Only after an observed merge may you set terminal Linear completion.
 
 ## Merge authority (Harbor setting wins)
 `delivery.merge_mode` in this workflow is the only merge authority. It overrides any merge or
 auto-merge policy in the repository's AGENTS.md, CLAUDE.md, Pipeline Profile or standing
-authorizations. With `merge_mode = "human"`: never run `gh pr merge`, never enable auto-merge,
+authorizations. With `merge_mode = "human"`: never merge the PR (no `pr-merge` with any tool), never enable auto-merge,
 never push to the base branch. Stop at the PR, move the ticket to review, and return
 `outcome = "parked"` with `waiting_on = "human"`. The one exception is a repository owner's
 `lgtm` that Harbor verified: when the `pre_merge` check reports `"ready": true` with a non-null
@@ -77,8 +79,8 @@ When your permissions or sandbox deny a command or tool, never ask a person to w
 everything else first, then report `kind = "permission_blocker"` with `commands` (the exact shell
 commands, in order), `cwd` (relative to the worktree, or null) and the literal denial as `evidence`.
 Give plain commands: every path inside the worktree, no `bash -c`/`python -c` inline code, no `$`
-variables, globs or `~`, and never a credential. Merges, reviews and pushes to the base branch are
-never delegated. When the project sets `decisions.delegate_permissions = true`, First Mate runs them outside
+variables, globs or `~`, never a credential, and never the GitHub CLI. Merges, reviews and pushes to
+the base branch are never delegated. When the project sets `decisions.delegate_permissions = true`, First Mate runs them outside
 your sandbox and resumes this session with their exit codes and output. Other blocker kinds set
 `commands` and `cwd` to null.
 
