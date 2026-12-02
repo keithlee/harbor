@@ -480,6 +480,85 @@ Projects where product decisions carry cost or data risk should opt out; see
 `docs/configurable-workflows.md`. Empty `decision_authors` accepts visible
 ticket participants; configure Linear user IDs to restrict comment authority.
 
+#### Protected paths
+
+A blocker whose builder touched a protected path is never auto-resolved: it
+goes straight to the operator. The protected list is the configured
+`protected_paths` plus the `protected_paths` of `AGENTS.md`, read from the
+operator's checkout at the commit Harbor created the worktree from, never from
+the builder's worktree, so a builder cannot edit away its own protections.
+
+Harbor reads what changed itself, with hardened git in the worktree it
+recorded creating for the ticket (never a path named in the builder's
+output), against that recorded base commit (local refs such as
+`origin/main` are builder-writable and are not trusted).
+
+Every network read uses Harbor's own git URL for the project's GitHub
+repository (the configured repository on the configured GitHub host), never
+the remote URL in the repository's `.git/config`, which a builder can
+rewrite. `WorktreeManager` fetches the base branch from that URL. The gate
+then fetches the base branch's commit history from it into a private, empty
+repository, and fails closed unless the recorded base is that branch's tip
+or an ancestor of it. A base planted through a rewritten remote URL is
+therefore refused. Without that URL (no GitHub repository configured) the
+gate fails closed.
+
+The worktree's `HEAD` is the builder's to move, so Harbor also diffs the base
+against the head of every PR linked to the ticket, as GitHub reports it. The
+object store is shared with the builder, so that diff never reads a local
+object: Harbor fetches the base and the head (commits and trees only) from
+its own URL into a private, empty repository and diffs them there.
+
+Against the base tree, Harbor compares four things in the worktree:
+
+- the work tree's files, which Harbor hashes itself (content, file type,
+  executable bit and symlink target), so no index stat cache, clean filter or
+  text conversion decides what changed and no filter command runs;
+- the index's entries, by path, mode and object id, so a change that is staged
+  and then undone in the work tree still counts, and a case-only rename names
+  both spellings;
+- the commit at `HEAD`;
+- untracked files, including those a `.gitignore` hides under a protected
+  pattern and the files inside a nested repository, which git lists only as
+  its directory. A directory git or Harbor cannot read fails closed.
+
+Renames name both paths, and non-ASCII names are read exactly as stored.
+A path named like the directory of a `dir/**` pattern (a file, symlink or
+submodule called `dir`) is protected. On a case-insensitive file system, or
+with `core.ignorecase`, paths match protected patterns case-insensitively. An
+index entry flagged `assume-unchanged` or `skip-worktree` counts as a
+protected change, and cleanup keeps a worktree that has one. A submodule's
+checkout is only checked for presence: a moved submodule counts once it is
+staged, committed or pushed.
+
+Every base object Harbor reads (the commit, its trees and `AGENTS.md`) is
+checked against its id, so a planted object fails closed. A symlinked
+`AGENTS.md` is followed to a file of the same base tree, and fails closed if
+it points anywhere else. Harbor's git never lazy-fetches a missing object
+(`GIT_NO_LAZY_FETCH=1`) and refuses a repository configured as a partial
+clone or with a promisor remote. Every fetch runs git's own `upload-pack` and
+the operator's global ssh command, never the repository config's. A fetch is
+refused if the repository config sets `core.gitProxy` or `remote.<name>.vcs`,
+or an `insteadOf` rewrite of the fetched URL; git cannot override those from
+the command line.
+
+The builder's own path claims (`path`, `file`, `paths`, `files`,
+`touched_paths`, `touchedFiles`) only add to this: each key counts, so none can
+stand in for what Harbor observed.
+
+This is a point-in-time check of the ticket's worktree and its linked PRs.
+The heads of the PRs linked to the ticket (in Linear or Harbor's PR ledger)
+are bound by it. A stash, a commit on another local branch, a pushed branch
+with no PR, or a PR that is not linked to the ticket is not covered.
+
+The ladder fails closed, reporting to the operator, when it cannot observe the
+changes: no recorded worktree, a missing worktree, a run naming any other
+directory (the operator's checkout, another ticket's worktree), a worktree
+whose git metadata is not the project's, no recorded base commit (for
+example, a worktree created before Harbor recorded worktree custody), or a
+linked PR whose head GitHub cannot report or Harbor's URL cannot supply, or a
+recorded base that is not on the GitHub repository's base branch.
+
 Unexpected builder exits and failed First Mate invocations receive bounded
 retries. Harbor preserves the builder's native session, exact worktree and
 remaining execution budget. Explicit termination, cancellation, pause, hold,

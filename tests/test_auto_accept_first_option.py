@@ -80,6 +80,38 @@ def git_worktree(path: Path) -> Path:
     return path
 
 
+def recorded_worktree(tmp_path: Path, db, ticket: str, *, seed=None) -> tuple[Path, Path, Path]:
+    """``(checkout, worktree, remote)``: a Harbor-created worktree for ``ticket`` with its base recorded in ``db``.
+
+    The protected-path gate inspects only a worktree Harbor recorded creating
+    and verifies its base against the remote, so auto-accept, which needs
+    that observation, gets the same setup ``harbor start`` makes.  ``seed``
+    adds files to the base commit.
+    """
+
+    import subprocess
+
+    from harbor.worktree import WorktreeManager
+
+    def git(cwd, *args):
+        subprocess.run(["git", "-C", str(cwd), "-c", "user.name=Test", "-c", "user.email=test@example.test", *args],
+                       check=True, capture_output=True)
+
+    remote, checkout = tmp_path / "remote.git", tmp_path / "checkout"
+    if not remote.exists():
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        git(remote, "config", "uploadpack.allowFilter", "true")
+        subprocess.run(["git", "clone", "-q", str(remote), str(checkout)], check=True, capture_output=True)
+        if seed is not None:
+            seed(checkout)
+        git(checkout, "add", "-A")
+        git(checkout, "commit", "-q", "--allow-empty", "-m", "initial")
+        git(checkout, "push", "-q", "origin", "HEAD:main")
+    manager = WorktreeManager(checkout, root=tmp_path / "wt", install_command="none", custody=db.connection,
+                              fetch_url=str(remote))
+    return checkout, manager.create(ticket).path, remote
+
+
 class Harness:
     def __init__(self, tmp_path: Path, **ladder):
         self.db = HarborDB(tmp_path / "harbor.db")
@@ -100,7 +132,9 @@ class Harness:
         # Auto-accept needs Harbor's own observation of the changed paths, so
         # the ladder gets a real (clean) git worktree unless a test overrides it.
         if "repo_path" not in ladder:
-            ladder["repo_path"] = git_worktree(tmp_path / "repo")
+            checkout, self.worktree, remote = recorded_worktree(tmp_path, self.db, "SAMPLE-7")
+            ladder["repo_path"] = checkout
+            ladder.setdefault("fetch_url", str(remote))
         self.ladder = UnblockLadder(self.db, linear=self.linear, resumer=resume, notifier=notify,
                                     remediation_executor=lambda command: False, **ladder)
 

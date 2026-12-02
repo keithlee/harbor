@@ -14,7 +14,7 @@ from harbor.db import HarborDB
 from harbor.runner.codex import CodexRunner
 from harbor.unblock import UnblockLadder, touches_protected_paths
 from harbor.wake import Wake
-from test_auto_accept_first_option import git_worktree
+from test_auto_accept_first_option import recorded_worktree
 from test_first_mate_recovery import ledger, monitor_observed, supervisor_for
 
 QUESTION = "The empty state has no copy yet. Which wording should it use?"
@@ -41,18 +41,19 @@ def _factory(db, tmp_path, scenario):
     return factory
 
 
-def _build(tmp_path):
+def _build(tmp_path, seed=None):
     db = ledger(tmp_path, final=FINAL)
-    # The run's worktree, so Harbor can observe changed paths.  It is its own
-    # repository here, which ``run_worktree_git`` accepts as the project repo.
-    worktree = git_worktree(tmp_path / "wt" / "HAN-86")
+    # The run's worktree, created and recorded by Harbor, so it can observe
+    # changed paths.  ``ledger`` made the run's directory; Harbor creates it.
+    (tmp_path / "wt" / "HAN-86").rmdir()
+    checkout, worktree, remote = recorded_worktree(tmp_path, db, "HAN-86", seed=seed)
     supervisor, mate, linear = supervisor_for(tmp_path, db, {"action": "escalate", "reason": "product decision"})
 
     async def notify(reason):
         pass
 
     ladder = UnblockLadder(db, linear=linear, resumer=supervisor.resume_session, notifier=notify,
-                           remediation_executor=lambda command: False, repo_path=worktree)
+                           remediation_executor=lambda command: False, repo_path=checkout, fetch_url=str(remote))
     ladder.workflow = supervisor.dispatcher.workflow
     ladder.workflow_project = "Sample"  # as ``harbor start`` sets it; hook receipts need it
     supervisor.unblock_ladder = ladder
@@ -287,14 +288,7 @@ def test_first_mate_does_not_auto_accept_a_blocker_that_later_reports_protected_
 
 
 def _git_worktree_with_untracked_protected_file(path):
-    import subprocess
-
-    def git(*args):
-        subprocess.run(["git", "-C", str(path), "-c", "user.name=Test", "-c", "user.email=test@example.test", *args],
-                       check=True, capture_output=True)
-
-    git("init", "-q", "-b", "main")
-    git("commit", "-q", "--allow-empty", "-m", "initial")
+    # ``path`` is the Harbor-created worktree ``_build`` made.
     (path / "infra").mkdir(exist_ok=True)
     (path / "infra" / "deploy.yml").write_text("replicas: 3\n")  # untracked, observed by the ladder
 
@@ -437,14 +431,15 @@ def _quoted_untracked(worktree):
 
 
 def _committed_rename_out_of_infra(worktree):
-    (worktree / "infra").mkdir(exist_ok=True)
-    (worktree / "infra" / "deploy.yml").write_text("replicas: 3\n")
-    _git(worktree, "add", "infra/deploy.yml")
-    _git(worktree, "commit", "-q", "-m", "base deploy file")  # on main, the base branch
-    _git(worktree, "checkout", "-q", "-b", "ticket")
+    # infra/deploy.yml is in the recorded base (see ``_seed_deploy``).
     (worktree / "docs").mkdir(exist_ok=True)
     _git(worktree, "mv", "infra/deploy.yml", "docs/deploy.yml")
     _git(worktree, "commit", "-q", "-m", "move it out of infra")
+
+
+def _seed_deploy(checkout):
+    (checkout / "infra").mkdir(exist_ok=True)
+    (checkout / "infra" / "deploy.yml").write_text("replicas: 3\n")
 
 
 @pytest.mark.parametrize("arrange", [_non_ascii_untracked, _quoted_untracked, _committed_rename_out_of_infra],
@@ -454,7 +449,8 @@ def test_observed_protected_paths_are_read_exactly(tmp_path, arrange):
     quoted names and the old side of a rename are protected paths too, on
     the ladder and on First Mate's following pass."""
 
-    db, supervisor, mate, linear, ladder, notices = _build(tmp_path)
+    db, supervisor, mate, linear, ladder, notices = _build(
+        tmp_path, seed=_seed_deploy if arrange is _committed_rename_out_of_infra else None)
     ladder.protected_paths = ("infra/**",)
     arrange(tmp_path / "wt" / "HAN-86")
     invoked = []
@@ -476,16 +472,6 @@ def test_observed_protected_paths_are_read_exactly(tmp_path, arrange):
         assert not any("auto-accepted option 1" in body for _, body in linear.comments)
     finally:
         db.close()
-
-
-def test_observed_changed_paths_use_nul_separated_unquoted_names(tmp_path):
-    from harbor.unblock import _observed_changed_paths
-
-    repo = git_worktree(tmp_path / "repo")
-    _non_ascii_untracked(repo)
-    _quoted_untracked(repo)
-    paths = set(_observed_changed_paths(repo, "main"))
-    assert {"infra/déploy.yml", 'infra/a"b.yml'} <= paths
 
 
 def test_auto_accept_fails_closed_without_an_observable_git_worktree(tmp_path):

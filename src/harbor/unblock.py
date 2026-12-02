@@ -10,13 +10,18 @@ there is no replacement-session fallback.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import fnmatch
+import hashlib
 import inspect
 import json
 import os
+import posixpath
 import re
+import stat
 import subprocess
+import tempfile
 
 from harbor.clients.linear import LinearClientError
 from harbor.recovery import BlockerPolicy
@@ -31,7 +36,9 @@ from harbor import decision_risk
 from harbor.db import apply_phase7_migration
 from harbor.facts.remediation import RemediationResult, execute_remediation
 from harbor.resources import runtime_asset
-from harbor.safe_git import IGNORE_SUBMODULES, main_git_dir, run_worktree_git
+from harbor.safe_git import (
+    hidden_index_entries, main_git_dir, nul_paths, run_git, run_git_batch, run_worktree_git, worktree_git_dirs,
+)
 from harbor.wake import apply_phase3_migration
 
 
@@ -182,8 +189,17 @@ def _paths(value: Any) -> list[str]:
         return [str(value).strip()] if str(value).strip() else []
 
 
+def _normalise_path(item: str) -> str:
+    """Forward slashes, without a leading ``./`` or ``/``.  A leading dot is part of the name (``.github``)."""
+
+    path = item.replace("\\", "/")
+    while path.startswith("./") or path.startswith("/"):
+        path = path[1:] if path.startswith("/") else path[2:]
+    return path
+
+
 def _normalise_paths(value: Any) -> tuple[str, ...]:
-    return tuple(item.replace("\\", "/").lstrip("./") for item in _paths(value))
+    return tuple(path for path in (_normalise_path(item) for item in _paths(value)) if path)
 
 
 class BlockerContextUnavailable(LinearClientError):
@@ -435,40 +451,528 @@ def _repo_precedent(root: Path, question: str, excluded: set[Path]) -> Authority
     return None
 
 
+def _parse_protected_paths(text: str) -> tuple[str, ...]:
+    """The ``protected_paths`` list of an AGENTS.md pipeline profile."""
+
+    values: list[str] = []
+    active = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if re.match(r"^protected[_ -]?paths\s*:", line, re.IGNORECASE):
+            active = True
+            inline = line.split(":", 1)[1].strip().strip("[]")
+            values.extend(part.strip(" '\"") for part in inline.split(",") if part.strip())
+            continue
+        if active:
+            item = re.match(r"^-\s*[`'\"]?([^`'\"]+?)[`'\"]?\s*$", line)
+            if item:
+                values.append(item.group(1).strip())
+            elif line and not line.startswith("#"):
+                active = False
+    return tuple(_paths(values))
+
+
 def _protected_from_agents(root: Path) -> tuple[str, ...]:
     for _, path, kind in _candidate_paths(root):
         if kind != "agents":
             continue
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return _normalise_paths(_parse_protected_paths(path.read_text(encoding="utf-8", errors="replace")))
         except OSError:
             return ()
-        values: list[str] = []
-        active = False
-        for raw in lines:
-            line = raw.strip()
-            if re.match(r"^protected[_ -]?paths\s*:", line, re.IGNORECASE):
-                active = True
-                inline = line.split(":", 1)[1].strip().strip("[]")
-                values.extend(part.strip(" '\"") for part in inline.split(",") if part.strip())
-                continue
-            if active:
-                item = re.match(r"^-\s*[`'\"]?([^`'\"]+?)[`'\"]?\s*$", line)
-                if item:
-                    values.append(item.group(1).strip())
-                elif line and not line.startswith("#"):
-                    active = False
-        return _normalise_paths(values)
     return ()
 
 
+class ChangedPathsUnobservable(ValueError):
+    """Harbor could not observe what a builder changed, so the protected-path gate fails closed.
+
+    Raised before any triage decision; the supervisor reports it to the
+    operator and the blocker is never auto-resolved.
+    """
+
+
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
+def recorded_base_sha(db: Any, repo_path: str | Path, worktree: str | Path, ticket: str) -> str | None:
+    """The commit Harbor created ``worktree`` from, as ``WorktreeManager.create`` recorded it.
+
+    Local refs such as ``refs/remotes/origin/main`` live in the shared ref
+    store, which a builder can write, so they cannot say where its branch
+    started.  The ``worktree_setup`` row is Harbor's own record, keyed by the
+    exact repository, path and ticket, so a builder cannot point the ladder at
+    another ticket's worktree or at the operator's checkout either.
+    """
+
+    connection = getattr(db, "connection", db)
+    execute = getattr(connection, "execute", None)
+    if not callable(execute) or not ticket:
+        return None
+    try:
+        row = execute(
+            "SELECT head FROM worktree_setup WHERE repo=? AND path=? AND ticket=?",
+            (str(Path(repo_path).expanduser().resolve()), str(Path(worktree).expanduser().resolve()), ticket),
+        ).fetchone()
+    except Exception:  # no custody table: nothing was recorded
+        return None
+    head = str(row[0]).strip() if row and row[0] else ""
+    return head if _FULL_SHA.fullmatch(head) else None
+
+
+def recorded_worktree(db: Any, repo_path: str | Path, ticket: str) -> Path | None:
+    """The worktree ``WorktreeManager.create`` made for ``ticket`` in ``repo_path``, from Harbor's custody."""
+
+    connection = getattr(db, "connection", db)
+    execute = getattr(connection, "execute", None)
+    if not callable(execute) or not ticket:
+        return None
+    try:
+        rows = execute(
+            "SELECT path FROM worktree_setup WHERE repo=? AND ticket=?",
+            (str(Path(repo_path).expanduser().resolve()), ticket),
+        ).fetchall()
+    except Exception:  # no custody table: nothing was recorded
+        return None
+    paths = {str(row[0]) for row in rows if row and row[0]}
+    if len(paths) != 1:
+        # None recorded, or (across projects sharing a checkout) ambiguous.
+        return None
+    return Path(paths.pop())
+
+
+def _ticket_pr_links(ticket: Mapping[str, Any]) -> list[str]:
+    from harbor.poll.github_poller import _ticket_attachments
+
+    links: list[str] = []
+    for attachment in _ticket_attachments(ticket):
+        url = (attachment.get("url") or attachment.get("href")) if isinstance(attachment, Mapping) else attachment
+        if isinstance(url, str) and url.strip():
+            links.append(url.strip())
+    return links
+
+
+def _private_repository(scratch: str, fetch_url: str, *, timeout: float | None) -> Path:
+    """An empty bare repository in ``scratch`` whose only remote, ``harbor``, is Harbor's own ``fetch_url``.
+
+    Its config is Harbor's, not the shared one a builder can write, so no
+    builder setting (``insteadOf``, ``uploadpack``, ``promisor``) applies.
+    """
+
+    private = Path(scratch) / "repo.git"
+    created = run_git(scratch, "init", "--quiet", "--bare", str(private), timeout=timeout)
+    if created.returncode != 0:
+        raise ChangedPathsUnobservable(f"cannot create a private repository: {created.stderr.strip()}")
+    # A named remote: a partial fetch records its promisor remote by name.
+    named = run_git(private, "config", "remote.harbor.url", fetch_url, timeout=timeout)
+    if named.returncode != 0:
+        raise ChangedPathsUnobservable(f"cannot configure the private repository: {named.stderr.strip()}")
+    return private
+
+
+def _require_fetch_url(fetch_url: str | None) -> str:
+    if not fetch_url:
+        # Never the repository config's remote URL: a builder can rewrite it.
+        raise ChangedPathsUnobservable(
+            "Harbor has no git URL for the project's GitHub repository, so it cannot verify the base commit"
+            " or read pull request heads"
+        )
+    return fetch_url
+
+
+def verify_base_on_branch(base_sha: str, *, fetch_url: str | None, base_branch: str = "main",
+                          timeout: float = 120) -> None:
+    """Fail closed unless ``base_sha`` is on the GitHub repository's ``base_branch``.
+
+    The recorded base is the commit ``WorktreeManager.create`` checked out
+    after a fetch in the operator's repository, whose remote URL a builder
+    can rewrite: ticket A's builder could point it at a repository whose
+    ``main`` carries a protected change, so ticket B's base would carry it
+    too.  The branch's commit history (commits only, ``--filter=tree:0``) is
+    fetched from Harbor's own URL into a private repository, and the base
+    must be its tip or an ancestor of it.
+    """
+
+    url = _require_fetch_url(fetch_url)
+    if not _FULL_SHA.fullmatch(base_sha or ""):
+        raise ChangedPathsUnobservable(f"not a full commit SHA: {base_sha!r}")
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", base_branch or "") or ".." in base_branch:
+        raise ChangedPathsUnobservable(f"not a usable base branch name: {base_branch!r}")
+    with tempfile.TemporaryDirectory(prefix="harbor-unblock-base-") as scratch:
+        private = _private_repository(scratch, url, timeout=timeout)
+        fetched = run_git(private, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--filter=tree:0",
+                          "--end-of-options", "harbor", f"+refs/heads/{base_branch}:refs/harbor/branch",
+                          timeout=timeout)
+        if fetched.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot fetch {base_branch} from the project's GitHub repository: {(fetched.stderr or '').strip()[-300:]}"
+            )
+        on_branch = run_git(private, "merge-base", "--is-ancestor", base_sha, "refs/harbor/branch", timeout=timeout)
+        if on_branch.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"the recorded base {base_sha} is not on {base_branch} of the project's GitHub repository"
+                " (was the repository's remote URL changed?)"
+            )
+
+
+def pushed_changed_paths(base_sha: str, head_sha: str, *, fetch_url: str | None, timeout: float = 120) -> list[str]:
+    """Paths that differ between Harbor's recorded base and a pull request head GitHub reported.
+
+    The operator's object store is shared with every builder worktree, so a
+    builder can plant its own object under the head's SHA (git does not check
+    an object's hash when it reads it for a diff), and its remote URL is in
+    the shared config.  Both commits are therefore fetched from Harbor's own
+    URL for the project's GitHub repository into a private, empty repository,
+    where ``index-pack`` verifies every object it receives, and diffed there.
+    Only commits and trees are fetched (``--depth=1 --filter=blob:none``): a
+    name-only diff without rename detection reads no blob.  Fails closed
+    when there is no URL, or either commit or the diff cannot be read.
+    """
+
+    url = _require_fetch_url(fetch_url)
+    for sha in (base_sha, head_sha):
+        if not _FULL_SHA.fullmatch(sha or ""):
+            raise ChangedPathsUnobservable(f"not a full commit SHA: {sha!r}")
+    with tempfile.TemporaryDirectory(prefix="harbor-unblock-head-") as scratch:
+        private = _private_repository(scratch, url, timeout=timeout)
+        fetched = run_git(private, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1",
+                          "--filter=blob:none", "--end-of-options", "harbor",
+                          f"{base_sha}:refs/harbor/base", f"{head_sha}:refs/harbor/head", timeout=timeout)
+        if fetched.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot fetch pull request head {head_sha} and base {base_sha} from the project's GitHub repository: "
+                f"{(fetched.stderr or '').strip()[-300:]}"
+            )
+        diffed = run_git(private, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                         base_sha, head_sha, "--", timeout=timeout)
+        if diffed.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot diff pull request head {head_sha} against base {base_sha}: {diffed.stderr.strip()}"
+            )
+        return nul_paths(diffed.stdout)
+
+
+class _VerifiedObjects:
+    """Objects of the operator's repository, each checked against its own id before use.
+
+    The object store is shared with every builder worktree, and git does not
+    check a blob's (or commit's) hash when it reads one, so a builder can
+    plant its own content under an id Harbor trusts.  Every object read here
+    is hashed again (SHA-1 or SHA-256, by the length of the recorded base
+    id, never by repository config) and a mismatch fails closed.
+    """
+
+    def __init__(self, repo_path: str | Path, base_sha: str, *, timeout: float | None) -> None:
+        if not _FULL_SHA.fullmatch(base_sha or ""):
+            raise ChangedPathsUnobservable("no recorded base commit for this worktree")
+        self.repo_path, self.base_sha, self.timeout = repo_path, base_sha, timeout
+        self.algorithm = "sha1" if len(base_sha) == 40 else "sha256"
+        self.width = 20 if self.algorithm == "sha1" else 32
+
+    def read(self, oids: Sequence[str], kind: str) -> dict[str, bytes]:
+        oids = list(dict.fromkeys(oids))
+        if not oids:
+            return {}
+        result = run_git_batch(self.repo_path, "cat-file", "--batch", input="".join(f"{oid}\n" for oid in oids).encode(),
+                               timeout=self.timeout)
+        if result.returncode != 0:
+            raise ChangedPathsUnobservable(
+                f"cannot read objects at base {self.base_sha}: {result.stderr.decode(errors='replace').strip()}"
+            )
+        out, pos, objects = result.stdout, 0, {}
+        for oid in oids:
+            newline = out.find(b"\n", pos)
+            header = out[pos:newline].decode(errors="replace").split() if newline >= 0 else []
+            if len(header) != 3 or header[0] != oid or not header[2].isdigit():
+                raise ChangedPathsUnobservable(f"cannot read object {oid} at base {self.base_sha}")
+            size = int(header[2])
+            body = out[newline + 1:newline + 1 + size]
+            pos = newline + 1 + size + 1
+            digest = hashlib.new(self.algorithm, b"%s %d\0" % (header[1].encode(), len(body)) + body).hexdigest()
+            if len(body) != size or digest != oid:
+                raise ChangedPathsUnobservable(f"object {oid} at base {self.base_sha} does not match its hash")
+            if header[1] != kind:
+                raise ChangedPathsUnobservable(f"object {oid} at base {self.base_sha} is a {header[1]}, not a {kind}")
+            objects[oid] = body
+        return objects
+
+    def tree(self, *, recursive: bool = True) -> dict[str, tuple[str, str]]:
+        """``{path: (mode, oid)}`` for every non-tree entry of the base commit's tree."""
+
+        commit = self.read([self.base_sha], "commit")[self.base_sha]
+        first = commit.split(b"\n", 1)[0].decode(errors="replace")
+        root = first[5:] if first.startswith("tree ") else ""
+        if not _FULL_SHA.fullmatch(root) or len(root) != len(self.base_sha):
+            raise ChangedPathsUnobservable(f"base commit {self.base_sha} names no tree")
+        entries: dict[str, tuple[str, str]] = {}
+        level = [("", root)]
+        while level:
+            bodies = self.read([oid for _, oid in level], "tree")
+            deeper = []
+            for prefix, oid in level:
+                body, pos = bodies[oid], 0
+                while pos < len(body):
+                    space = body.index(b" ", pos)
+                    nul = body.index(b"\0", space)
+                    mode = body[pos:space].decode(errors="replace")
+                    name = body[space + 1:nul].decode("utf-8", "surrogateescape")
+                    child = body[nul + 1:nul + 1 + self.width].hex()
+                    pos = nul + 1 + self.width
+                    if name in {"", ".", "..", ".git"} or "/" in name or len(child) != 2 * self.width:
+                        raise ChangedPathsUnobservable(f"base tree {oid} has an entry git would not check out: {name!r}")
+                    if mode == "40000":
+                        if recursive:
+                            deeper.append((f"{prefix}{name}/", child))
+                    else:
+                        entries[f"{prefix}{name}"] = (mode, child)
+            level = deeper
+        return entries
+
+
+_FILE_MODES = {"100644", "100755"}
+
+
+def protected_paths_at_base(repo_path: str | Path, base_sha: str, *, timeout: float | None = 10) -> tuple[str, ...]:
+    """The AGENTS.md ``protected_paths`` of the operator's repository at ``base_sha``.
+
+    Read from the commit, in the operator's checkout, never from the builder's
+    worktree: a builder that edits or deletes its AGENTS.md must not be able
+    to drop its own protections.  Every object on the way (commit, trees,
+    blob) is checked against its id, so a planted object fails closed rather
+    than drop protections.  An AGENTS.md that is a symlink is followed to a
+    file of the same base tree; one that leads anywhere else fails closed.
+    """
+
+    objects = _VerifiedObjects(repo_path, base_sha, timeout=timeout)
+    top = objects.tree(recursive=False)
+    name = "AGENTS.md" if "AGENTS.md" in top else "agents.md" if "agents.md" in top else None
+    if name is None:
+        return ()
+    mode, oid = top[name]
+    if mode == "120000":
+        target = objects.read([oid], "blob")[oid].decode("utf-8", "surrogateescape")
+        resolved = posixpath.normpath(target)
+        entry = None
+        if target and not target.startswith("/") and resolved not in {".", ".."} and not resolved.startswith("../"):
+            entry = (top if "/" not in resolved else objects.tree()).get(resolved)
+        if entry is None or entry[0] not in _FILE_MODES:
+            raise ChangedPathsUnobservable(
+                f"{name} at base {base_sha} is a symlink to {target!r}, which is not a file of the base tree"
+            )
+        mode, oid = entry
+    elif mode not in _FILE_MODES:
+        raise ChangedPathsUnobservable(f"{name} at base {base_sha} is not a file (mode {mode})")
+    return _parse_protected_paths(objects.read([oid], "blob")[oid].decode("utf-8", "replace"))
+
+
+def refuse_partial_clone(repo_path: str | Path, *, timeout: float | None = 10) -> None:
+    """Fail closed when the operator's repository is configured as a partial clone.
+
+    Harbor never makes the operator's repository partial.  The setting lives
+    in the config the builder can write, and with it any read of a missing
+    object would fetch from a promisor remote whose commands are the
+    builder's.  ``GIT_NO_LAZY_FETCH`` stops that fetch; this refuses the
+    repository outright.
+    """
+
+    configured = run_git(repo_path, "config", "--get", "extensions.partialClone", timeout=timeout)
+    if configured.returncode == 0:
+        raise ChangedPathsUnobservable(
+            f"{repo_path} is configured as a partial clone (extensions.partialClone={configured.stdout.strip()}),"
+            " which Harbor never sets up"
+        )
+    if configured.returncode != 1:
+        raise ChangedPathsUnobservable(f"cannot read the configuration of {repo_path}: {configured.stderr.strip()}")
+    # A promisor remote alone (without the extension) is a lazy-fetch source too.
+    promisors = run_git(repo_path, "config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$", timeout=timeout)
+    if promisors.returncode not in (0, 1):
+        raise ChangedPathsUnobservable(f"cannot read the configuration of {repo_path}: {promisors.stderr.strip()}")
+    marked = [line.split(" ", 1)[0] for line in promisors.stdout.splitlines() if line.endswith(" true")]
+    if marked:
+        raise ChangedPathsUnobservable(
+            f"{repo_path} marks a promisor remote ({', '.join(marked)}), which Harbor never sets up"
+        )
+
+
+def _ignores_case(worktree: Path, repo_path: str | Path) -> bool:
+    """Whether ``worktree`` names files case-insensitively: its file system does, or ``core.ignorecase`` says so."""
+
+    if os.path.lexists(worktree / ".GIT") and os.path.lexists(worktree / ".git"):
+        return True  # the ``.git`` file answers to another case: a case-insensitive file system
+    configured = run_worktree_git(worktree, repo_path, "config", "--type=bool", "--get", "core.ignorecase", timeout=10)
+    return configured.returncode == 0 and configured.stdout.strip() == "true"
+
+
+def _files_under(work: Path, directory: str) -> list[str]:
+    """Every file and symlink below ``directory`` of the work tree, found by ``lstat``, never following a link."""
+
+    found: list[str] = []
+
+    def failed(exc: OSError) -> None:
+        raise ChangedPathsUnobservable(f"cannot list {directory} in the worktree: {exc}")
+
+    for root, dirs, files in os.walk(work / directory, onerror=failed, followlinks=False):
+        relative = Path(root).relative_to(work).as_posix()
+        for name in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
+            found.append(f"{relative}/{name}")
+    return found
+
+
+def _differs(work: Path, path: str, mode: str, oid: str, algorithm: str) -> bool:
+    """Whether the work tree's ``path`` is not the base entry ``(mode, oid)``, hashed by Harbor, not git.
+
+    No clean filter, text conversion or other attribute applies: those are
+    the builder's to configure, and git would run them on the host.
+    """
+
+    full = work / path
+    try:
+        info = os.lstat(full)
+        if Path(os.path.realpath(full.parent)) != full.parent:
+            return True  # a symlinked directory on the way: this is some other file
+        if mode == "160000":
+            return not stat.S_ISDIR(info.st_mode)  # a submodule's checkout is not read
+        if mode == "120000":
+            if not stat.S_ISLNK(info.st_mode):
+                return True
+            content = os.fsencode(os.readlink(full))
+            digest = hashlib.new(algorithm, b"blob %d\0" % len(content) + content)
+        elif mode in _FILE_MODES:
+            if not stat.S_ISREG(info.st_mode) or bool(info.st_mode & stat.S_IXUSR) != (mode == "100755"):
+                return True
+            digest = hashlib.new(algorithm, b"blob %d\0" % info.st_size)
+            read = 0
+            with open(full, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+                    read += len(chunk)
+            if read != info.st_size:
+                return True
+        else:
+            return True
+    except OSError:
+        return True
+    return digest.hexdigest() != oid
+
+
+def _protected_pathspecs(patterns: Iterable[str]) -> list[str]:
+    """Git pathspecs covering at least every path ``touches_protected_paths`` matches for ``patterns``.
+
+    Git's default pathspec matching is ``fnmatch`` without ``FNM_PATHNAME``
+    (``*`` crosses ``/``), as is Python's, and a plain directory pathspec
+    matches everything under it.  The set only has to be a superset: each
+    listed path is matched again in Python.
+    """
+
+    specs: list[str] = []
+    for pattern in _normalise_paths(list(patterns)):
+        directory = pattern.rstrip("/")
+        for spec in (pattern, f"*/{pattern}", directory, f"{directory}/*", f"*/{directory}", f"*/{directory}/*"):
+            if spec and f":(top){spec}" not in specs:
+                specs.append(f":(top){spec}")
+    return specs
+
+
+@dataclass(frozen=True)
+class ObservedChanges:
+    """What a builder changed in its worktree, read by Harbor's own hardened git."""
+
+    paths: tuple[str, ...]
+    # Index entries git was told not to compare (assume-unchanged or
+    # skip-worktree).  Their content is unknown, so they count as protected.
+    hidden: tuple[str, ...] = ()
+
+
+def observed_changed_paths(
+    worktree: str | Path,
+    repo_path: str | Path,
+    base_sha: str,
+    protected: Iterable[str] = (),
+    *,
+    timeout: float = 60,
+) -> ObservedChanges:
+    """Every path the builder changed in ``worktree`` since Harbor created it from ``base_sha``.
+
+    Four comparisons against the verified base tree: the work tree's files
+    (hashed by Harbor), the index's entries (path, mode and object id), the
+    commit ``HEAD`` (a tree-to-tree diff), and untracked files, including
+    the files inside a nested repository.  It is a point-in-time check of
+    this worktree: a stash or a commit on another local branch is not seen.
+
+    All git output is NUL-separated (``-z``), so a path git would C-quote
+    (``"secrets/na\\303\\257ve.txt"``) is read as stored.  Renames are listed
+    as a deletion and an addition (``--no-renames``), so moving a protected
+    file away still names it.  Untracked files count whether or not a
+    ``.gitignore`` hides them, because the builder can edit ``.gitignore``:
+    ignored ones are listed only under the ``protected`` patterns, so a large
+    ignored tree such as ``node_modules`` is not enumerated in full.  The
+    base is Harbor's recorded commit, never a ref the builder can move.
+    """
+
+    refuse_partial_clone(repo_path, timeout=timeout)
+    objects = _VerifiedObjects(repo_path, base_sha, timeout=timeout)
+    base = objects.tree()
+    work = worktree_git_dirs(worktree, repo_path)[0]
+    # The worktree's own index is the builder's file (a forged entry's stat
+    # data makes git call an edit clean), and git compares content only
+    # after running the clean filter that the builder's attributes and config
+    # name.  So Harbor hashes every base path itself.
+    paths = [path for path, (mode, oid) in base.items() if _differs(work, path, mode, oid, objects.algorithm)]
+
+    with tempfile.TemporaryDirectory(prefix="harbor-unblock-index-") as scratch:
+        # Untracked files are listed against an index of the verified base
+        # tree, built in Harbor's scratch directory.  Listing reads no content.
+        index = Path(scratch) / "index"
+
+        def git(*args: str, fresh: bool = True, input: str | None = None) -> list[str]:
+            result = run_worktree_git(worktree, repo_path, *args, timeout=timeout,
+                                      index_file=index if fresh else None, input=input)
+            if result.returncode != 0:
+                raise ChangedPathsUnobservable(f"git {args[0]} failed while reading changed paths: {result.stderr.strip()}")
+            if result.stderr.strip():
+                # ``ls-files`` warns "could not open directory" and still
+                # exits 0: an unreadable directory may hide anything.
+                raise ChangedPathsUnobservable(f"git {args[0]} could not read everything: {result.stderr.strip()[-300:]}")
+            return nul_paths(result.stdout)
+
+        try:
+            listing = "".join(f"{mode} {oid}\t{path}\0" for path, (mode, oid) in base.items())
+            listing.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ChangedPathsUnobservable(f"a base path is not UTF-8: {exc}") from exc
+        # The worktree's index is what the next commit records, so a change
+        # staged and then undone in the work tree still counts.  Entries are
+        # compared by path, mode and object id only (no stat data), and an
+        # index path that differs from a base path only by case names both.
+        staged: dict[str, tuple[str, str]] = {}
+        for record in git("ls-files", "-s", "-z", fresh=False):
+            meta, _, path = record.partition("\t")
+            fields = meta.split()
+            if len(fields) != 3 or not path:
+                raise ChangedPathsUnobservable(f"cannot read the worktree's index entry {record!r}")
+            if fields[2] != "0":
+                paths.append(path)  # an unresolved conflict
+            staged[path] = (fields[0], fields[1])
+        paths += [path for path, entry in staged.items() if base.get(path) != entry]
+        paths += [path for path in base if path not in staged]
+        git("update-index", "-z", "--index-info", input=listing)
+        paths += git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                     base_sha, "HEAD", "--", fresh=False)
+        untracked = git("ls-files", "-z", "--others", "--exclude-standard")
+        specs = _protected_pathspecs(protected)
+        if specs:
+            untracked += git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *specs)
+        for path in untracked:
+            paths.append(path)
+            if path.endswith("/"):
+                # Git lists a nested repository as its directory alone and
+                # never looks inside, so Harbor lists its files itself.
+                paths += _files_under(work, path)
+    try:
+        hidden = hidden_index_entries(worktree, repo_path, timeout=timeout)
+    except subprocess.CalledProcessError as exc:
+        raise ChangedPathsUnobservable(f"git ls-files -v failed while reading changed paths: {(exc.stderr or '').strip()}") from exc
+    return ObservedChanges(tuple(dict.fromkeys(paths + hidden)), tuple(hidden))
 PATH_FIELDS = ("path", "file", "paths", "files", "touched_paths", "touchedFiles")
-
-
-def _nul_paths(output: str) -> list[str]:
-    # A non-UTF-8 byte becomes U+FFFD: the directory part still matches a
-    # protected pattern, and the text stays encodable for prompts and JSON.
-    return [item for item in output.split("\0") if item]
 
 
 def _audit_escalated(db: Any, audit_id: int | None, reason: str) -> None:
@@ -495,48 +999,19 @@ def _has_blocker_hooks(workflow: Any) -> bool:
     return any(hook.get("event") == "blocker" and hook.get("mode") != "off" for hook in hooks.values())
 
 
-def _observed_changed_paths(worktree: Path, base_branch: str, *, repo: str | Path | None = None) -> list[str]:
-    """Every changed, staged, untracked and branch path in ``worktree``, exactly.
-
-    Git runs through :func:`harbor.safe_git.run_worktree_git` (hardened, no
-    credentials, pinned to ``repo``'s verified git directories; ``repo``
-    defaults to ``worktree`` itself).  ``-z`` output is read as NUL-separated
-    names, which git prints verbatim (no quoting of non-ASCII or special
-    characters, whatever ``core.quotePath`` says), and ``--no-renames`` lists both sides of a rename, so a
-    protected file moved elsewhere still counts.  Raises when git cannot
-    report them; the caller then never auto-accepts.
-    """
-
-    repo = worktree if repo is None else repo
-
-    def git(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
-        return run_worktree_git(worktree, repo, *args, timeout=5, check=check, errors="replace")
-
-    paths = _nul_paths(git("diff", IGNORE_SUBMODULES, "--name-only", "-z", "--no-renames", "HEAD", check=True).stdout)
-    paths += _nul_paths(git("ls-files", "-z", "--others", "--exclude-standard", check=True).stdout)
-    # Linked worktrees are created from the configured remote branch;
-    # a matching local branch need not exist and may be stale.
-    base_sha = None
-    for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
-        resolved = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
-        if resolved.returncode == 0:
-            base_sha = resolved.stdout.strip()
-            break
-    if base_sha is None:
-        raise ValueError("cannot inspect changed paths against configured base branch")
-    branch_diff = git("diff", IGNORE_SUBMODULES, "--name-only", "-z", "--no-renames", f"{base_sha}...HEAD")
-    if branch_diff.returncode != 0:
-        raise ValueError("cannot inspect changed paths against configured base branch")
-    return paths + _nul_paths(branch_diff.stdout)
-
-
 def touches_protected_paths(
     blocker: Mapping[str, Any],
     *,
     protected_paths: Iterable[str] = (),
     repo_path: str | Path | None = None,
+    ignore_case: bool = False,
 ) -> bool:
-    """Fail closed when observed paths overlap the configured protected set."""
+    """Fail closed when observed paths overlap the configured protected set.
+
+    ``ignore_case``: on a case-insensitive file system (or with
+    ``core.ignorecase``) ``Deploy/prod.yml`` is the file ``deploy/**``
+    protects, so names are compared case-folded.
+    """
 
     # The union of every path-bearing field: no key (an empty reported
     # ``paths``, say) may shadow the observed paths in ``touched_paths``.
@@ -548,8 +1023,17 @@ def touches_protected_paths(
         configured += _protected_from_agents(Path(repo_path))
     if not touched or not configured:
         return False
+    if ignore_case:
+        touched = tuple(path.casefold() for path in touched)
+        configured = tuple(pattern.casefold() for pattern in configured)
     for path in touched:
         for pattern in configured:
+            # The directory a ``dir/**`` or ``dir/*`` pattern protects is
+            # itself protected: a file, symlink or submodule named ``dir``
+            # replaces everything under it.
+            root = re.sub(r"(/\*{1,2})+$", "", pattern)
+            if root != pattern and root and (path == root or path.endswith(f"/{root}")):
+                return True
             if path == pattern or fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(path, f"*/{pattern}"):
                 return True
             # A directory pattern must protect everything under it.  Plain
@@ -1077,6 +1561,10 @@ class UnblockLadder:
         policy: BlockerPolicy | None = None,
         base_branch: str = "main",
         linear_projects: Iterable[str] = (),
+        github: Any | None = None,
+        github_repository: str | None = None,
+        github_web_host: str | None = None,
+        fetch_url: str | None = None,
         auto_accept: AutoAcceptPolicy | None = None,
         github_profile: Any | None = None,
     ) -> None:
@@ -1107,6 +1595,15 @@ class UnblockLadder:
         self.human_review_state_id = human_review_state_id
         self.base_branch = base_branch
         self.linear_projects = tuple(linear_projects)
+        # Read-only GitHub access (``pull_requests(owner, repo, numbers)``) for
+        # the heads of the ticket's PRs; see ``_pull_request_heads``.
+        from harbor.poll.github_poller import DEFAULT_WEB_HOST
+        self.github = github
+        self.github_repository = github_repository if github_repository and github_repository.count("/") == 1 else None
+        self.github_web_host = github_web_host or DEFAULT_WEB_HOST
+        # Harbor's own git URL for the project's GitHub repository, never the
+        # shared config's remote URL (see ``verify_base_on_branch``).
+        self.fetch_url = fetch_url
         self.policy = policy or BlockerPolicy(decision_mode="cite_only", unblock_attempts=rung_one_cap)
         self.rung_one_cap = self.policy.unblock_attempts
 
@@ -1333,6 +1830,146 @@ class UnblockLadder:
         progress["triage"] = True
         return escalation
 
+    def _git_project(self) -> bool:
+        return self.repo_path is not None and main_git_dir(self.repo_path) is not None
+
+    def _run_worktree(self, ticket_id: str, run: Mapping[str, Any]) -> Path | None:
+        """The worktree to inspect: Harbor's custody record for the ticket, never a path the builder named.
+
+        In a git project the ``worktree_setup`` row ``WorktreeManager.create``
+        wrote is authoritative.  A run that names a different directory is
+        refused rather than followed.  Without a custody row the run's own
+        value is returned, and the gate then fails closed for want of a
+        recorded base commit.
+        """
+
+        reported_value = _value(run, "worktree", "cwd", default=None)
+        reported = Path(str(reported_value)) if reported_value else None
+        if not self._git_project():
+            return reported
+        recorded = recorded_worktree(self.db, self.repo_path, ticket_id)
+        if recorded is None:
+            return reported
+        if reported is not None and reported.expanduser().resolve() != recorded:
+            raise ChangedPathsUnobservable(
+                f"the blocked run names {reported} as its worktree, but Harbor created {recorded} for {ticket_id}"
+            )
+        return recorded
+
+    async def _protected_gate(
+        self, ticket: Mapping[str, Any], ticket_id: str, run_repo: Path | None, blocker_value: dict[str, Any],
+    ) -> tuple[tuple[str, ...], bool]:
+        """Return ``(protected patterns, whether the builder touched one)``, from observed changes.
+
+        When the project repository is a git checkout (always, for a
+        registered project) every blocked run has a Harbor-created worktree,
+        and that worktree is the only thing inspected: a run whose worktree is
+        unrecorded, missing, the operator's own checkout, unverifiable or
+        without a recorded base commit raises (``ChangedPathsUnobservable`` or
+        ``UnsafeGitDirectory``), so the blocker is reported to the operator and
+        never auto-resolved.  The worktree's ``HEAD`` is the builder's to
+        move, so the head of each of the ticket's pull requests, read from
+        GitHub, is diffed against the base as well.  The protected list is the
+        configured one plus the AGENTS.md profile of the operator's checkout
+        at that base, never the builder's copy.  The builder's own path claims
+        only add to what is observed.
+        """
+
+        configured = tuple(self.protected_paths)
+        repo = self.repo_path
+        if repo is not None and self._git_project():
+            if run_repo is None:
+                raise ChangedPathsUnobservable("the blocked run has no recorded worktree, so its changes cannot be checked")
+            if not run_repo.is_dir():
+                raise ChangedPathsUnobservable(f"the blocked run's worktree is missing: {run_repo}")
+            if run_repo.resolve() == repo.expanduser().resolve():
+                raise ChangedPathsUnobservable("the blocked run names the operator's checkout as its worktree")
+            # Prove the worktree's git metadata is this repository's before
+            # anything else, without running git.
+            worktree_git_dirs(run_repo, repo)
+            refuse_partial_clone(repo)
+            base_sha = recorded_base_sha(self.db, repo, run_repo, ticket_id)
+            if base_sha is None:
+                raise ChangedPathsUnobservable(
+                    f"Harbor has no recorded base commit for {ticket_id}'s worktree {run_repo}, so its changes cannot be checked"
+                )
+            # The base came from a fetch through the shared config's remote
+            # URL, which the builder can rewrite: it must be on the GitHub
+            # repository's base branch, read from Harbor's own URL.
+            await asyncio.to_thread(verify_base_on_branch, base_sha, fetch_url=self.fetch_url,
+                                    base_branch=self.base_branch)
+            patterns = tuple(_paths(list(configured) + list(protected_paths_at_base(repo, base_sha))))
+            # Git and hashing run off the event loop.
+            observed = await asyncio.to_thread(observed_changed_paths, run_repo, repo, base_sha, patterns)
+            pushed: list[str] = []
+            for head_sha in await self._pull_request_heads(ticket, ticket_id):
+                pushed += await asyncio.to_thread(pushed_changed_paths, base_sha, head_sha, fetch_url=self.fetch_url)
+            blocker_value["touched_paths"] = list(dict.fromkeys(
+                list(observed.paths) + pushed + _paths(blocker_value.get("touched_paths"))
+            ))
+            return patterns, bool(observed.hidden) or touches_protected_paths(
+                blocker_value, protected_paths=patterns, ignore_case=_ignores_case(run_repo, repo),
+            )
+        if run_repo is not None and run_repo.is_dir() and os.path.lexists(run_repo / ".git"):
+            # Git metadata Harbor cannot verify against a project repository.
+            if repo is None:
+                raise ChangedPathsUnobservable("cannot inspect changed paths without the project repository")
+            worktree_git_dirs(run_repo, repo)
+        patterns = tuple(_paths(list(configured) + list(_protected_from_agents(repo) if repo is not None else ())))
+        return patterns, touches_protected_paths(blocker_value, protected_paths=patterns)
+
+    async def _pull_request_heads(self, ticket: Mapping[str, Any], ticket_id: str) -> list[str]:
+        """The current head SHA, from GitHub, of every pull request of this project linked to the ticket.
+
+        PRs come from the ticket's Linear attachments and from Harbor's own
+        ``prs`` ledger.  Fails closed when the ticket has a PR but GitHub is
+        not configured, cannot be read, or reports no usable head.
+        """
+
+        from harbor.poll.github_poller import _head_sha, attached_pull_requests, pull_number
+
+        urls: list[Any] = list(_ticket_pr_links(ticket))
+        connection = getattr(self.db, "connection", self.db) if self.db is not None else None
+        if connection is not None and callable(getattr(connection, "execute", None)) and ticket_id:
+            try:
+                urls += [row[0] for row in connection.execute("SELECT url FROM prs WHERE ticket=?", (ticket_id,)).fetchall()]
+            except Exception:
+                pass  # no PR ledger yet: nothing recorded
+        links = [url for url in urls if isinstance(url, str) and pull_number(url, web_host=self.github_web_host)]
+        if not links:
+            return []
+        repository = self.github_repository
+        if not repository or self.github is None:
+            # Without a configured repository a link cannot be told apart from
+            # another repository's, and without a client no head can be read.
+            raise ChangedPathsUnobservable(
+                f"{ticket_id} has a pull request, but Harbor has no GitHub client to read its head commit"
+            )
+        numbers = tuple(number for number, _ in attached_pull_requests(
+            {"identifier": ticket_id, "pr_urls": links}, repository=repository, web_host=self.github_web_host,
+        ))
+        if not numbers:
+            return []
+        owner, name = repository.split("/", 1)
+        method = getattr(self.github, "pull_requests", None) or getattr(self.github, "fetch_pull_requests", None)
+        if not callable(method):
+            raise ChangedPathsUnobservable("the configured GitHub client cannot read pull requests")
+        try:
+            response = method(owner, name, numbers)
+            response = await response if inspect.isawaitable(response) else response
+        except Exception as exc:
+            raise ChangedPathsUnobservable(f"cannot read {ticket_id}'s pull requests from GitHub: {exc}") from exc
+        nodes: Any = response.get("data", response) if isinstance(response, Mapping) else {}
+        nodes = nodes.get("repository", nodes) if isinstance(nodes, Mapping) else {}
+        heads: list[str] = []
+        for number in numbers:
+            node = nodes.get(f"pr_{number}") if isinstance(nodes, Mapping) else None
+            head = _head_sha(node) if isinstance(node, Mapping) else None
+            if not head or not _FULL_SHA.fullmatch(head):
+                raise ChangedPathsUnobservable(f"GitHub reported no head commit for {ticket_id}'s pull request #{number}")
+            heads.append(head)
+        return list(dict.fromkeys(heads))
+
     async def _handle(
         self,
         ticket: Mapping[str, Any],
@@ -1382,33 +2019,14 @@ class UnblockLadder:
         kind = _kind(blocker_value)
         question = _question(blocker_value) or _text(_value(final, "summary", "next_action", default="")).strip()
         question = question or f"How should Harbor unblock {ticket_id or 'this ticket'}?"
-        run_repo_value = _value(run, "worktree", "cwd", default=None)
-        run_repo = Path(str(run_repo_value)) if run_repo_value else None
+        run_repo = self._run_worktree(ticket_id, run)
+        run_repo_value = str(run_repo) if run_repo is not None else None
         authority_repo = run_repo if run_repo is not None and run_repo.is_dir() else self.repo_path
-
-        # Whether Harbor itself observed the worktree's changed paths.  Without
-        # that observation protection is unknown, and auto-accept fails closed.
-        observed_paths = False
-        # When the project repository is a git checkout (always, for a
-        # registered project), the run's own worktree is always inspected: a
-        # builder that deletes or breaks its ``.git`` must not skip the
-        # observed-diff check and leave the protected-path gate to its own
-        # path claims.  ``run_worktree_git`` raises ``UnsafeGitDirectory`` for a
-        # missing or foreign ``.git``, so the blocker is reported to the
-        # operator and never auto-resolved.
-        must_inspect = authority_repo is not None and authority_repo == run_repo and main_git_dir(self.repo_path) is not None
-        if authority_repo is not None and (must_inspect or os.path.lexists(authority_repo / ".git")):
-            # Use observed changes, not only the builder's path claims.
-            # This git runs on the host with Harbor's environment, in a
-            # directory the builder controls: ``run_worktree_git`` refuses a
-            # worktree whose metadata is not the project repository's, and runs
-            # with no hooks, fsmonitor or credentials.
-            if self.repo_path is None:
-                raise ValueError("cannot inspect changed paths without the project repository")
-            paths = _observed_changed_paths(authority_repo, self.base_branch, repo=self.repo_path)
-            blocker_value["touched_paths"] = sorted(set(paths + _paths(blocker_value.get("touched_paths"))))
-            observed_paths = True
-        protected = touches_protected_paths(blocker_value, protected_paths=self.protected_paths, repo_path=authority_repo)
+        protected_patterns, protected = await self._protected_gate(ticket, ticket_id, run_repo, blocker_value)
+        # Whether Harbor itself observed the worktree's changed paths.  In a
+        # git project the gate either observed them or raised; without git,
+        # protection is unknown and auto-accept fails closed.
+        observed_paths = self._git_project()
         adapter = (
             deterministic_capability_adapter(blocker_value, authority_repo)
             if not protected and self._prior_rung_zero(ticket_id, kind) < self.policy.unblock_attempts
@@ -1489,7 +2107,12 @@ class UnblockLadder:
             )
 
         triage_result: TriageResult
-        if self._prior_rung_one(ticket_id, kind) >= self.rung_one_cap:
+        if protected:
+            # An absolute bar, decided here from observed changes: triage's own
+            # check sees only path patterns, not a hidden index entry.
+            searched = tuple(s.citation for s in authority_sources(ticket, blocker_value, repo_path=authority_repo, db=self.db))
+            triage_result = TriageResult("escalate", searched=searched, reason="protected path")
+        elif self._prior_rung_one(ticket_id, kind) >= self.rung_one_cap:
             triage_result = TriageResult("escalate", reason="same-kind rung-1 cap reached")
         else:
             triage_result = await triage(
@@ -1498,7 +2121,7 @@ class UnblockLadder:
                 db=self.db,
                 first_mate=self.first_mate,
                 repo_path=authority_repo,
-                protected_paths=self.protected_paths,
+                protected_paths=protected_patterns,
                 policy=self.policy,
                 context={
                     "ticket": ticket_id,
@@ -1601,7 +2224,9 @@ class UnblockLadder:
         # (A builder-reported ``protected_paths`` key is rejected by the
         # run-result validator, so only the project's patterns and AGENTS.md
         # apply here.)
-        protected_patterns = list(self.protected_paths)
+        # The gate's patterns: the configured ones plus AGENTS.md at the
+        # recorded base, never the builder's copy alone.
+        protected_patterns = list(protected_patterns)
         protected_now = protected or triage_result.reason == "protected path" or touches_protected_paths(
             blocker_value, protected_paths=protected_patterns, repo_path=authority_repo,
         ) or _mentions_protected_path(blocker_value, protected_patterns, authority_repo)

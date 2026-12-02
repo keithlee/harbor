@@ -134,7 +134,10 @@ def git_env(*, network: bool = False, environ: Mapping[str, str] | None = None) 
             env[key] = value
     if "PATH" in env:
         env["PATH"] = safe_path(env["PATH"])
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    # ``GIT_NO_LAZY_FETCH``: a partial clone fetches a missing object from its
+    # promisor remote, running that remote's ``uploadpack`` from a config the
+    # builder can write.  Harbor never needs a lazy fetch.
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     if network:
         # The system config is root-owned and is where macOS sets
         # ``credential.helper=osxkeychain``; a fetch still needs it.
@@ -217,6 +220,54 @@ def worktree_git_dirs(worktree: str | Path, repo: str | Path) -> tuple[Path, Pat
     return work, admin, common
 
 
+def _remote_program_overrides(*, environ: Mapping[str, str] | None = None) -> list[str]:
+    """Pin the ssh command a ``fetch`` runs, whatever the repository config says.
+
+    The repository config is shared with builder worktrees, so a builder
+    that set ``core.sshCommand`` there would have Harbor run its command on
+    the host.  The operator's own global setting is kept, read from the
+    global config file alone.  (``remote.<name>.uploadpack`` cannot be
+    overridden with ``-c``: git uses the first value it reads.  ``run_git``
+    passes ``--upload-pack`` instead.)
+    """
+
+    configured = subprocess.run(
+        git_argv("-C", "/", "config", "--global", "--get", "core.sshCommand"), cwd="/", env=git_env(environ=environ),
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    return ["-c", f"core.sshCommand={configured or 'ssh'}"]
+
+
+def _refused_fetch_config(repo: str | Path, source: str, *, environ: Mapping[str, str] | None = None) -> str:
+    """Why a ``fetch`` of ``source`` in ``repo`` must not run, or ``""``.
+
+    The repository's own config (``.git/config`` and what it includes) is
+    shared with builder worktrees, and none of these settings can be undone
+    with ``-c``, because git uses the first value it reads:
+
+    * ``core.gitProxy``: a command git runs for ``git://`` URLs;
+    * ``remote.<name>.vcs``: a ``git-remote-<vcs>`` helper program;
+    * ``url.<base>.insteadOf`` matching ``source``: sends the fetch elsewhere.
+
+    The operator's global and system config are not the builder's, and are
+    not checked.
+    """
+
+    listed = subprocess.run(
+        git_argv("-C", str(repo), "config", "--local", "--includes", "--get-regexp",
+                 r"^(core\.gitproxy|remote\..*\.vcs|url\..*\.insteadof)$"),
+        cwd=str(repo), env=git_env(environ=environ), capture_output=True, text=True, check=False,
+    )
+    if listed.returncode not in (0, 1):
+        return f"cannot read the configuration of {repo}: {listed.stderr.strip()}"
+    found = []
+    for line in listed.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if not key.endswith(".insteadof") or (value and source.startswith(value)):
+            found.append(key)
+    return f"{', '.join(sorted(set(found)))} in the repository config would redirect or run a program" if found else ""
+
+
 def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: bool = False,
             environ: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened git in the operator's repository ``repo``.
@@ -227,15 +278,35 @@ def run_git(repo: str | Path, *args: str, timeout: float | None = None, check: b
     """
 
     network = args[:1] == ("fetch",) or args[:2] == ("worktree", "add")
+    overrides: list[str] = []
+    if args[:1] == ("fetch",):
+        source = next((arg for arg in args[1:] if not arg.startswith("-")), "")
+        refused = _refused_fetch_config(repo, source, environ=environ)
+        if refused:
+            return subprocess.CompletedProcess(["git", *args], 128, "", f"Harbor refused to fetch: {refused}\n")
+        overrides = _remote_program_overrides(environ=environ)
+        # Never the builder-writable ``remote.<name>.uploadpack``, which local
+        # and ssh transports run through the shell.
+        args = ("fetch", "--upload-pack=git-upload-pack", *args[1:])
     return subprocess.run(
-        git_argv("-C", str(repo), *args, network=network),
+        git_argv("-C", str(repo), *overrides, *args, network=network),
         cwd=str(repo), env=git_env(network=network, environ=environ),
         capture_output=True, text=True, timeout=timeout, check=check,
     )
 
 
+def run_git_batch(repo: str | Path, *args: str, input: bytes, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]:
+    """Run local hardened git in the operator's repository ``repo`` with binary ``input`` and output."""
+
+    return subprocess.run(
+        git_argv("-C", str(repo), *args), cwd=str(repo), env=git_env(), input=input,
+        capture_output=True, timeout=timeout, check=False,
+    )
+
+
 def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout: float | None = None,
                      check: bool = False, environ: Mapping[str, str] | None = None,
+                     index_file: str | Path | None = None, input: str | None = None,
                      errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run hardened, credential-free git in a builder ``worktree`` of ``repo``, pinned to verified git dirs.
 
@@ -243,24 +314,55 @@ def run_worktree_git(worktree: str | Path, repo: str | Path, *args: str, timeout
     handler, so a caller reading path names survives non-UTF-8 names; without
     it, the locale encoding is used strictly, as before.
     Raises :class:`UnsafeGitDirectory` without running git when the worktree's
-    metadata does not belong to ``repo``.
+    metadata does not belong to ``repo``.  ``index_file`` replaces the
+    worktree's own index (which the builder can write) with one Harbor made.
     """
 
     work, git_dir, common = worktree_git_dirs(worktree, repo)
     env = git_env(environ=environ)
     env["PATH"] = safe_path(env.get("PATH", os.defpath), outside=work)
     env.update(GIT_DIR=str(git_dir), GIT_COMMON_DIR=str(common), GIT_WORK_TREE=str(work))
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(Path(index_file).resolve())
     if args and args[0] in {"status", "diff"}:
         # Whatever the caller passed, never let git enter a submodule.
         args = (args[0], IGNORE_SUBMODULES, *(a for a in args[1:] if not a.startswith("--ignore-submodules")))
+    # A scratch index is Harbor's own file: never split it into a shared
+    # index beside the builder's, and always checksum it.
+    scratch = ("-c", "core.splitIndex=false", "-c", "index.skipHash=false") if index_file is not None else ()
     return subprocess.run(
-        git_argv(*args), cwd=str(work), env=env,
+        git_argv(*scratch, *args), cwd=str(work), env=env, input=input,
         capture_output=True, text=True, encoding="utf-8" if errors else None, errors=errors,
         timeout=timeout, check=check,
     )
 
 
+def nul_paths(output: str) -> list[str]:
+    """Split ``git ... -z`` output into paths, exactly as git stored them (no C-quoting)."""
+
+    return [item for item in output.split("\0") if item]
+
+
+def hidden_index_entries(worktree: str | Path, repo: str | Path, *, timeout: float | None = None) -> list[str]:
+    """Index entries flagged ``assume-unchanged`` or ``skip-worktree`` in a builder ``worktree``.
+
+    Git does not compare such a file with the work tree, so ``diff`` and
+    ``status`` never report an edit to it.  ``ls-files -v`` tags an
+    assume-unchanged entry with a lower-case letter and a skip-worktree entry
+    with ``S`` (``s`` for both).  Raises ``CalledProcessError`` when git fails.
+    """
+
+    listed = run_worktree_git(worktree, repo, "ls-files", "-z", "-v", timeout=timeout, check=True).stdout
+    hidden = []
+    for record in nul_paths(listed):
+        tag, _, path = record.partition(" ")
+        if path and (tag.islower() or tag == "S"):
+            hidden.append(path)
+    return hidden
+
+
 __all__ = [
-    "HARDENING", "IGNORE_SUBMODULES", "LOCAL_HARDENING", "UnsafeGitDirectory", "git_argv", "git_env", "main_git_dir",
-    "run_git", "run_worktree_git", "safe_path", "worktree_git_dirs",
+    "HARDENING", "IGNORE_SUBMODULES", "LOCAL_HARDENING", "UnsafeGitDirectory", "git_argv", "git_env",
+    "hidden_index_entries", "main_git_dir", "nul_paths", "run_git", "run_git_batch", "run_worktree_git", "safe_path",
+    "worktree_git_dirs",
 ]
