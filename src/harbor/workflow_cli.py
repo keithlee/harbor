@@ -1,6 +1,7 @@
 """Public workflow operations using fresh scoped external evidence."""
 import json
 import hashlib
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -10,6 +11,7 @@ import httpx
 from harbor.config.workflow import load_workflow
 from harbor.hooks import execute_event
 from harbor.workflow_store import bind, record
+from harbor.safe_git import UnsafeGitDirectory, run_worktree_git
 
 
 def _one_line(exc):
@@ -60,7 +62,9 @@ def _attach_retained_worktree(config, db, ticket):
             "then run workflow checks from it"
         ) from exc
     try:
-        head = subprocess.run(["git","-C",str(worktree.path),"rev-parse","--verify","HEAD"],check=True,capture_output=True,text=True).stdout.strip()
+        head = run_worktree_git(worktree.path, worktree.repo, "rev-parse", "--verify", "HEAD", check=True).stdout.strip()
+    except UnsafeGitDirectory as exc:
+        raise ValueError(f"the retained worktree for {ticket} is not a worktree of {worktree.repo} ({_one_line(exc)})") from exc
     except subprocess.CalledProcessError as exc:
         raise ValueError(
             f"the retained worktree for {ticket} has no readable HEAD commit "
@@ -145,14 +149,32 @@ async def fresh_context(config, db, ticket_id, run, event):
         )
         from harbor.linear_feedback import pending
         linear_feedback = pending(raw)
-        from harbor.risk_evidence import observed_floor, retain_floor
+        from harbor.risk_evidence import merge_risk
         feedback_digest = hashlib.sha256(json.dumps([raw.get("comments"),fact.get("comments")],sort_keys=True).encode()).hexdigest()
-        risk = retain_floor(db.connection,config.name,ticket_id,run["id"],observed_floor(raw,{}))
+        risk = merge_risk(db.connection,config.name,ticket_id,run["id"],raw,fact)
+        sandbox_change, sandbox_why, approval = None, [], None
+        if event == "pre_merge":
+            # From the receipt Harbor recorded when it observed the comment and
+            # the comments it just fetched from GitHub, never from the worktree.
+            approval = processor.verified_owner_approval(ticket, fact)
+            # GitHub's own head and base SHAs, never local refs a builder could forge.
+            # The git dir, fetch URL and token come from Harbor's project config and
+            # environment, never from the worktree, whose .git file and config the builder can rewrite.
+            from harbor.device_proof import builder_sandbox_change, git_fetch_url, main_git_dir
+            from harbor.github_rest import token_env_name
+            token_env = token_env_name(os.environ, profile.github_token_env)
+            sandbox_change = builder_sandbox_change(
+                main_git_dir(getattr(config, "repo_path", None)), fact.get("head_sha"), fact.get("base_sha"),
+                fetch_url=git_fetch_url(profile.github_api_url, profile.repository if profile.repository_owner else None),
+                token=os.environ[token_env].strip() if token_env else None, reasons=sandbox_why,
+            )
         return {"project":config.name,"ticket":ticket_id,"run_id":run["id"],"head_sha":fact.get("head_sha"),
                 "event":event,"fresh":True,"terminal":ticket["state_type"] == "completed",
                 "hold":bool(inactive_merge or ticket["hold"] or ticket["blocked_by"] or ticket["state_type"] == "canceled"),
                 "facts":fact,"gaps":processor.handoff_gaps(ticket,fact["url"],head_sha=fact.get("head_sha")),
-                "linear_feedback":linear_feedback,"feedback_digest":feedback_digest,"risk":risk}
+                "linear_feedback":linear_feedback,"feedback_digest":feedback_digest,"risk":risk,
+                "builder_sandbox_change":sandbox_change,"builder_sandbox_detail":"; ".join(sandbox_why),
+                "owner_merge_approval":approval}
     finally:
         await linear.close()
         await github.close()
@@ -193,7 +215,33 @@ async def execute(args, config, db):
     for result in results:
         record(db.connection,result)
     blocked = any(r["blocking"] for r in results)
+    approval = None
+    if args.event == "pre_merge":
+        from harbor.readiness import evaluate, owner_approval
+        approval = owner_approval(context)
     if args.event == "pre_merge" and workflow.config["delivery"]["merge_mode"] == "human":
-        blocked = True
-    print(json.dumps({"ready":not blocked,"event":args.event,"head_sha":context["head_sha"],"linear_feedback":context.get("linear_feedback",[]),"feedback_digest":context.get("feedback_digest"),"results":results,"enforcement":"workflow_checked"},indent=2))
+        if approval is None:
+            blocked = True
+        else:
+            # The owner approved this head, which lifts human merge mode. The
+            # fact gates (fresh, hold, mergeable, CI, feedback when required)
+            # are evaluated here too, so a project that turned off or replaced
+            # its readiness hook cannot merge on the approval alone.
+            gate = evaluate(workflow.config, context)
+            if gate["status"] != "pass":
+                blocked = True
+                results = [*results, {"hook": "owner_approval", "mode": "required", "head_sha": context.get("head_sha"),
+                                      "status": "fail", "blocking": True, "reason": gate["reason"]}]
+    if args.event == "pre_merge":
+        # Enforced here as well as in harbor.readiness, so a project that replaces
+        # its readiness hook still cannot auto-merge a [builder] sandbox change.
+        from harbor.readiness import builder_sandbox_failures
+        reasons = builder_sandbox_failures(context)
+        if reasons:
+            blocked = True
+            detail = context.get("builder_sandbox_detail")
+            results = [*results, {"hook": "builder_sandbox", "mode": "required", "head_sha": context.get("head_sha"),
+                                  "status": "fail", "blocking": True,
+                                  "reason": f"{reasons[0]} ({detail})" if detail else reasons[0]}]
+    print(json.dumps({"ready":not blocked,"event":args.event,"head_sha":context["head_sha"],"linear_feedback":context.get("linear_feedback",[]),"feedback_digest":context.get("feedback_digest"),"owner_approval":approval,"results":results,"enforcement":"workflow_checked"},indent=2))
     return int(blocked)

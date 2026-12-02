@@ -67,6 +67,7 @@ def test_github_helper_settings_reach_the_builder_environment(tmp_path: Path) ->
 
 def test_claude_builder_sandbox_adds_configured_hosts_and_refuses_wildcards(tmp_path: Path) -> None:
     runner = claude_runner(tmp_path)
+    runner.sandbox_enabled = True
     runner.sandbox_hosts = ("ghe.example.test", "github.com")
     argv = runner.command("x", run_id="r")
     allowed = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["network"]["allowedDomains"]
@@ -92,11 +93,15 @@ def test_claude_builder_never_receives_the_instruction_on_argv(tmp_path: Path) -
 
 
 def test_claude_builder_sandbox_can_write_the_linked_git_admin_dir(tmp_path: Path) -> None:
-    argv = claude_runner(tmp_path).command("x", run_id="r")
+    runner = claude_runner(tmp_path)
+    runner.sandbox_enabled = True
+    argv = runner.command("x", run_id="r")
     settings = json.loads(argv[argv.index("--settings") + 1])
     allowed = settings["sandbox"]["filesystem"]["allowWrite"]
-    assert str((tmp_path / "repo" / ".git").resolve()) in allowed
-    assert str((tmp_path / "repo").resolve()) not in allowed  # the operator checkout stays read-only
+    assert str((tmp_path / "repo" / ".git" / "worktrees" / "wt").resolve()) in allowed
+    # The operator checkout, and the shared git config and hooks it runs, stay read-only.
+    assert str((tmp_path / "repo").resolve()) not in allowed
+    assert str((tmp_path / "repo" / ".git").resolve()) not in allowed
 
 
 def test_first_mate_claude_read_only_command(golden) -> None:
