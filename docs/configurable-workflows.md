@@ -1360,37 +1360,60 @@ First Mate's *operator* run:
   posts a short Linear comment and resumes the same builder session with the
   results.
 
-Before anything runs, Harbor checks the commands deny-by-default
-(`src/harbor/operator_guard.py`). It runs them only when every check passes,
-and otherwise asks a person:
+Before anything runs, Harbor checks the commands against an allowlist
+(`src/harbor/operator_guard.py`). It runs them only when every program and
+argument has a shape on the list, and otherwise asks a person:
 
 - Plain argv-style commands only, joined by `;`, `&&`, `||` or `|`, with `>`,
   `>>`, `<` and `2>&1` redirects. No `$` variables or command substitution, no
   unquoted globs, braces or `~`, no subshells, background jobs, here-documents
   or line breaks, and no `VAR=value` prefix.
-- No shells (`sh`, `bash`, `zsh` ...), no interpreter inline code
-  (`python -c`, `node -e`, `perl -e` ..., or an interpreter with no script),
-  and no program that runs other commands (`env`, `xargs`, `sudo`, `eval`,
-  `awk`, `ssh`, `find -exec`/`-delete`, `git -c`, ...). `ln` is refused too:
-  a link target is resolved from the link's directory, so Harbor cannot check
-  it.
-- Every word that could be a path, including the program, redirect targets,
-  `--flag=PATH`, `-oPATH`, `@FILE` and `.`, is resolved with symlinks followed.
+- Programs by name only, never by path, so no script in the worktree runs.
+  The allowed programs and shapes:
+  - file and text tools: `ls`, `cat`, `head`, `tail`, `wc`, `mkdir`, `touch`,
+    `cp`, `mv`, `rm` (each with a fixed set of flags), `printf`, `echo`,
+    `true`, `pwd` and `sleep N`;
+  - git: `status`, `log` (plain revisions only), `rev-parse`, `branch
+    --show-current`, `fetch <remote> [<branch>]`, and exactly
+    `git push <remote> HEAD:refs/heads/harbor/<ticket>`, the branch Harbor
+    created for the ticket. No git option before the subcommand, and no other
+    push flag, refspec or spelling, so no force, delete, mirror, hook skip or
+    push to another branch;
+  - adb: `devices`, `get-state`, `get-serialno`, `wait-for-device`,
+    `exec-out screencap -p`, `shell screencap -p <device path>`,
+    `shell input tap|swipe|keyevent|text` with numbers or plain words,
+    `pull <device path> <path>`, `push <path> <device path>`,
+    `install <file.apk>` and `logcat -d`, with an optional `-s <serial>`;
+  - `xcrun simctl list` and `xcrun simctl io <booted|UDID> screenshot <path>`;
+  - curl GET requests to `http(s)` URLs with `-s`, `-S`, `-f`, `-L`, `-I`,
+    `-i`, `-o PATH`, `-w` (text and `%{variables}` only), `-m`/`--max-time`,
+    `--retry` and `--connect-timeout`. No request body, method, header,
+    config file or upload.
+  Everything else is refused: shells, interpreters, package runners and
+  installers (`npx`, `npm`, `pip`, `brew`, `uv`), build tools (`make`,
+  `./gradlew`), containers, scripts, `find`, `tar`, `ln`, and any program that
+  takes a command to run.
+- Every path argument and redirect target is resolved with symlinks followed.
   It must stay inside the ticket worktree or the operator's per-ticket temp
-  directory. Only `http(s)` URLs pass as non-paths. Device-side `adb` paths
-  are not host paths.
-- No resolved path may overlap a protected path: a match, a file inside a
-  protected directory, or a directory that contains one (so `rm -rf schemas`,
-  `rm -rf .` and `git add .` are refused when `schemas/**` is protected).
-  `git clean`, `git reset --hard`, `git checkout .`, `git restore .`,
-  `git stash` and `git config` are always refused.
+  directory, and may not overlap a protected path: a match, a file inside a
+  protected directory, or a directory that contains one (so `rm -rf schemas`
+  and `rm -rf .` are refused when `schemas/**` is protected).
 - No GitHub CLI. Every `gh` command is refused, because Harbor never runs
   it: it acts with the operator's own login, not the project's token. A
   builder reaches GitHub through the REST helper command Harbor gives it.
-- No merge authority. `--admin` is refused anywhere, and `git push` may not
-  force, delete, mirror, skip hooks or target the base branch.
-- No credential value inside a command.
+- No credentials: no credential value inside a command, no `printenv`, `env`
+  or other environment printing, and no word that names a credential variable
+  (`GITHUB_TOKEN`, `SAMPLE_API_KEY` ...).
 - At most 10 commands, each at most 2,000 characters.
+
+Delegated git runs with repository hooks, `core.fsmonitor`, `ext::`
+transports, replacement objects and submodule recursion turned off (through
+`GIT_CONFIG_*` in the operator's environment), and the operator's `PATH` has
+no entry inside the worktree. Command output is redacted of every token value
+and of its reversed, hex and base64 spellings before it is stored or shown.
+The allowlist checks the command text only. What a remote, a device or a web
+server does in response is outside it, so the auto-mode classifier remains
+the final check.
 
 Harbor also asks a person when:
 
@@ -1399,10 +1422,6 @@ Harbor also asks a person when:
   is a no-op);
 - the ticket has already used its 3 operator runs;
 - First Mate refuses, the classifier denies a command, or the run fails.
-
-Commands that run code from the worktree (`./gradlew test`, `npm test`, a
-script) are allowed: that code is the ticket's own, and the auto-mode
-classifier remains the gate for what it does.
 
 **What a new user needs:** Claude Code on `PATH` (or `HARBOR_CLAUDE_EXECUTABLE`),
 First Mate or the builder on Claude, and `delegate_permissions = true`. Restart

@@ -13,15 +13,19 @@ commands to a First Mate *operator* run here instead of paging a person:
   gate for every command, with only the ``Bash`` tool and no sandbox;
 * cwd is the ticket worktree, and the environment is a minimal one (see
   ``ENV_PASSTHROUGH``) plus the project's GitHub token under the variable
-  Harbor's REST helper reads; every token value passed is redacted from prompts, receipts,
-  resume text and comments;
+  Harbor's REST helper reads; every token value passed is redacted from
+  prompts, receipts, resume text and comments;
 * captured exit codes and truncated output go into a ledger receipt and back
   to the retained builder session.
 
-Before anything runs, ``harbor.operator_guard`` checks the commands deny-by-
-default (plain argv-style commands inside the worktree, no shells or inline
-code, no protected paths, no GitHub CLI, no merge authority). Repeats, the per-ticket cap and
-any refusal fall through to the ordinary human escalation.
+Before anything runs, ``harbor.operator_guard`` checks the commands against
+an allowlist of programs and argument shapes (file and text tools, read-only
+git, a push of HEAD to the ticket's own branch, adb and simctl device
+commands, curl GET), with every path inside the worktree and off protected
+paths. Repeats, the per-ticket cap and any refusal fall through to the
+ordinary human escalation. Git runs with repository hooks, fsmonitor, ext::
+transports and submodules off, and output is redacted of every token value
+and its reversed, hex and base64 spellings.
 """
 
 from __future__ import annotations
@@ -81,6 +85,13 @@ CLAUDE_ENV = (
     "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
 )
 _NOT_SECRET = {"ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"}
+_GIT_HARDENING = (
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("protocol.ext.allow", "never"),
+    ("submodule.recurse", "false"),
+    ("fetch.recurseSubmodules", "false"),
+)
 # Harbor variables the operator must never see.
 _HARBOR_PRIVATE = ("HARBOR_LINEAR_API_KEY",)
 
@@ -156,9 +167,38 @@ def secret_values(env: Mapping[str, str], names: Iterable[str] = ()) -> tuple[st
     return tuple(sorted(values, key=len, reverse=True))
 
 
+def _encoded_forms(secret: str) -> set[str]:
+    """Spellings of ``secret`` a command could print: reversed, hex, and base64 at any byte alignment.
+
+    Base64 of a longer stream that contains the secret shifts with the bytes in
+    front of it, so for each of the three alignments only the characters that
+    depend on the secret's bytes alone are kept; that stable middle appears in
+    any encoding of a stream holding the secret at that alignment.
+    """
+
+    import base64
+
+    raw = secret.encode("utf-8")
+    forms = {secret[::-1], raw.hex(), raw.hex().upper()}
+    for offset in range(3):
+        encoded = base64.b64encode(b"\0" * offset + raw).decode("ascii")
+        start = -(-8 * offset // 6)  # the first character made only of the secret's bits
+        end = (8 * (offset + len(raw))) // 6  # past the last such character
+        core = encoded[start:end]
+        forms.update({core, core.translate(str.maketrans("+/", "-_"))})
+    return {form for form in forms if len(form) >= 8}
+
+
 def redact(text: str, secrets: Sequence[str]) -> str:
+    """Replace every credential value, and its reversed, hex and base64 spellings, with ``[redacted]``."""
+
+    forms = set(secrets)
     for value in secrets:
-        text = text.replace(value, "[redacted]")
+        if len(value) >= 8:
+            forms |= _encoded_forms(value)
+    for value in sorted(forms, key=len, reverse=True):
+        if value:
+            text = text.replace(value, "[redacted]")
     return text
 
 
@@ -354,6 +394,16 @@ class ClaudeOperator:
             "GIT_CEILING_DIRECTORIES": str(worktree.parent),
             "TMPDIR": str(self.temp_dir(ticket or worktree.name)),
         })
+        # Delegated git runs outside the sandbox: no hook, fsmonitor, ext::
+        # transport, replace object or submodule from the repository runs
+        # (the same overrides as harbor.safe_git.HARDENING, by environment).
+        for index, (key, value) in enumerate(_GIT_HARDENING):
+            env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = key, value
+        env["GIT_CONFIG_COUNT"] = str(len(_GIT_HARDENING))
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
+        # Programs are found by name, so nothing inside the worktree may be on PATH.
+        from harbor.safe_git import safe_path
+        env["PATH"] = safe_path(env.get("PATH", ""), outside=Path(worktree).resolve())
         return env
 
     def secrets(self, worktree: Path, ticket: str = "") -> tuple[str, ...]:
@@ -396,9 +446,12 @@ def operator_prompt(ticket: str, commands: Sequence[str], cwd: Path, worktree: P
         "Why you are asked: the project's owner turned this on explicitly (`delegate_permissions = true` in the "
         "project's Harbor workflow), so that commands the builder's sandbox cannot run at all (for example "
         "network hosts outside its allowlist, adb or the iOS Simulator) are run by First Mate instead of "
-        "waiting for a person. Harbor has already checked these commands against its deny-by-default rules: plain "
-        "commands only, every path inside the worktree, no shells or inline code, no protected paths, no GitHub CLI, no merges, "
-        "reviews or pushes to the base branch. You are the final check.\n"
+        "waiting for a person. Harbor has already checked these commands against a short allowlist of programs "
+        "and argument shapes: basic file and text tools, read-only git, `git push <remote> HEAD:refs/heads/<the "
+        "ticket's own branch>`, adb and xcrun simctl device commands that start no program of the builder's, "
+        "and curl GET requests. Every path stays inside the worktree or the temp directory and off protected "
+        "paths. That check covers the command text only, not what a remote, device or web server does, so "
+        "you are the final check.\n"
         "Rules:\n"
         "- Run only these commands. Do not edit files yourself, install anything, or run any other command.\n"
         "- Do not change them, except to quote them correctly for Bash.\n"

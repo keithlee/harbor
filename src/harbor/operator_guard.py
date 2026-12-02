@@ -1,25 +1,40 @@
-"""Deny-by-default checks on the commands First Mate's operator run may execute.
+"""Allowlist checks on the commands First Mate's operator run may execute.
 
-The operator runs outside the builder sandbox, so Harbor accepts only plain,
-argv-style commands it can fully check before anything runs:
+The operator runs outside the builder sandbox, so Harbor runs a command only
+when every program in it is on a short allowlist and every argument has a
+shape Harbor parses. Anything else is refused with a reason, and the ladder
+asks a person. The allowlist covers what permission blockers are for: reaching
+devices, the network and the ticket's own remote branch.
 
-* simple commands joined by ``;``, ``&&``, ``||`` or ``|``, with ``>``,
-  ``>>``, ``<`` and ``2>&1``-style redirects;
-* no variable or command expansion (``$``, backticks, ``<(...)``), no globs,
-  no ``~``, no subshells, background jobs or here-documents;
-* no shells, no interpreter inline code (``python -c``, ``node -e`` ...), and
-  no program that runs another command (``env``, ``xargs``, ``sudo``,
-  ``find -exec`` ...);
-* every word that could be a path, including the program and ``.``, is
-  resolved with symlinks followed and must stay inside the ticket worktree or
-  the operator's own temp directory, and must not overlap a protected path;
-* no GitHub CLI at all: Harbor never runs ``gh`` (#50; it would act with the
-  operator's own login, not the project's token), so builders reach GitHub
-  through the REST helper Harbor gives them;
-* no merge authority: no ``--admin``, and no ``git push`` that forces,
-  deletes, mirrors or targets the base branch.
-
-Anything else is refused with a reason, and the ladder asks a person.
+* Structure: simple commands joined by ``;``, ``&&``, ``||`` or ``|``, with
+  ``>``, ``>>``, ``<`` and ``2>&1``-style redirects. No variable or command
+  expansion (``$``, backticks), no globs, no ``~``, no subshells, background
+  jobs, here-documents or ``VAR=value`` prefixes.
+* Programs, by bare name only (never a path, so no script runs):
+  - file tools ``ls``, ``cat``, ``head``, ``tail``, ``wc``, ``mkdir``,
+    ``touch``, ``cp``, ``mv``, ``rm``, with a fixed set of flags each, and the
+    text tools ``printf``, ``echo``, ``true``, ``pwd`` and ``sleep``;
+  - ``git status``, ``git log``, ``git rev-parse``, ``git branch
+    --show-current``, ``git fetch <remote> [<branch>]`` and exactly
+    ``git push <remote> HEAD:refs/heads/<the ticket's own branch>``. No git
+    option before the subcommand, and no other flag, refspec or spelling;
+  - ``adb`` (``devices``, ``get-state``, ``get-serialno``,
+    ``wait-for-device``, ``exec-out screencap -p``, ``shell screencap -p``,
+    ``shell input`` with numeric or plain-word arguments, ``pull``, ``push``,
+    ``install`` and ``logcat -d``), none of which runs a program the builder
+    chose;
+  - ``xcrun simctl list`` and ``xcrun simctl io <device> screenshot``;
+  - ``curl`` GET requests to ``http(s)`` URLs with a fixed set of flags (no
+    request body, method, config file, headers or ``%output`` in ``-w``).
+  Shells, interpreters, package runners and installers, build tools,
+  containers, scripts and every other program are refused.
+* Paths: every word that names a path on this machine is resolved with
+  symlinks followed and must stay inside the ticket worktree or the
+  operator's own temp directory, and must not overlap a protected path.
+* Credentials: no command may contain a credential value, print the
+  environment (``printenv``, ``env``) or name a credential variable.
+* No GitHub CLI: Harbor never runs ``gh`` (#50; it would act with the
+  operator's own login, not the project's token).
 """
 
 from __future__ import annotations
@@ -50,19 +65,24 @@ INDIRECT = {
 }
 _INTERPRETER = re.compile(r"(python|pypy)[0-9.]*|node|nodejs|deno|bun|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|lua[0-9.]*|"
                           r"tclsh[0-9.]*|wish[0-9.]*|R|Rscript|julia|swift|groovy|jshell|irb|pwsh")
-_INLINE_FLAGS = {"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "-x", "-m"}
-_FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
 # The GitHub CLI, by program name. Harbor never runs it (see the module docstring).
 _GITHUB_CLI = re.compile(r"gh(\.exe)?")
-_GIT_FORBIDDEN = {
-    "clean": "git clean deletes untracked files across the worktree",
-    "filter-branch": "git filter-branch rewrites history",
-    "filter-repo": "git filter-repo rewrites history",
-    "config": "git config can install commands that run later",
-    "update-ref": "git update-ref moves refs directly",
-}
-_PUSH_FORBIDDEN = {"-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "-d",
-                   "--all", "--prune", "--no-verify"}
+# A credential variable named in a command (``printenv GITHUB_TOKEN``, ``cat SAMPLE_GITHUB_TOKEN``).
+_CREDENTIAL_NAME = re.compile(r"[A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|"
+                              r"CREDENTIAL)[A-Z0-9_]*")
+_NUMBER = re.compile(r"[0-9]{1,6}")
+_REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+_REVISION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/^~-]{0,199}")
+_SERIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
+_DEVICE_PATH = re.compile(r"/(sdcard|storage/emulated/0|data/local/tmp)/[A-Za-z0-9._/-]{1,200}")
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9._@-]{1,200}")
+_SIM_DEVICE = re.compile(r"booted|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+_SAFE_SCHEMES = ("http://", "https://")
+
+
+class _Refused(ValueError):
+    """A command Harbor will not delegate; the message says why."""
 
 
 def _expansion(command: str) -> str | None:
@@ -92,32 +112,6 @@ def _expansion(command: str) -> str | None:
             return _UNQUOTED[char]
         index += 1
     return None
-
-
-_SAFE_SCHEMES = ("http://", "https://")
-
-
-def _host_args(program: str, args: list[str]) -> list[str]:
-    """The arguments that name paths on this machine (device-side and API paths are not)."""
-
-    if program == "adb":
-        words = list(args)
-        while words and words[0].startswith("-"):
-            words = words[2:] if words[0] in {"-s", "-t", "-H", "-P", "-L"} else words[1:]
-        if not words:
-            return []
-        sub, rest = words[0], words[1:]
-        if sub in {"shell", "exec-out", "logcat", "reboot", "devices", "wait-for-device", "forward", "reverse",
-                   "start-server", "kill-server", "get-state", "get-serialno", "emu", "uninstall"}:
-            return []
-        if sub == "pull":
-            plain = [arg for arg in rest if not arg.startswith("-")]
-            return plain[1:]  # the host destination; the source is on the device
-        if sub == "push":
-            plain = [arg for arg in rest if not arg.startswith("-")]
-            return plain[:-1]  # the host sources; the destination is on the device
-        return rest
-    return list(args)
 
 
 def _segments(command: str) -> list[list[str]]:
@@ -165,64 +159,258 @@ def _split_redirects(words: list[str]) -> tuple[list[str], list[str]]:
     return argv, targets
 
 
-def _program_refusal(argv: list[str], base_branch: str) -> str | None:
-    program = Path(argv[0]).name
-    args = argv[1:]
-    if program in SHELLS:
-        return f"{program} would run commands Harbor cannot check; give the commands themselves"
-    if program in INDIRECT:
-        return f"{program} runs other commands or code; give the command it would run instead"
-    if _INTERPRETER.fullmatch(program):
-        if not args or any(arg in _INLINE_FLAGS or (arg.startswith("-") and not arg.startswith("--")
-                                                   and any(flag in arg for flag in "cepxm")) for arg in args):
-            return f"{program} with inline code or no script cannot be checked; run a script file in the worktree"
-    if program in {"ln", "link", "mount", "bindfs"}:
-        # A link target is resolved from the link's directory, not from here,
-        # so Harbor cannot check where it points.
-        return f"{program} can make paths inside the worktree point outside it"
-    if program == "find" and any(arg in _FIND_EXEC for arg in args):
-        return "find -exec/-delete runs or deletes beyond what Harbor can check"
-    if "--admin" in args:
-        return "--admin bypasses branch protection"
-    if _GITHUB_CLI.fullmatch(program):
-        return ("Harbor never runs the GitHub CLI; use the exact GitHub helper command Harbor gave you "
-                "(the project's token, not the operator's login)")
-    if program == "git":
-        return _git_refusal(args, base_branch)
-    return None
+def _flags(args: list[str], allowed: set[str], program: str) -> list[str]:
+    """Split ``args`` into flags (each must be in ``allowed``) and the remaining words."""
+
+    words = []
+    for arg in args:
+        if arg.startswith("-") and arg != "-":
+            if arg not in allowed:
+                raise _Refused(f"{program} {arg} is not on Harbor's list of delegated flags")
+        else:
+            words.append(arg)
+    return words
 
 
-def _git_refusal(args: list[str], base_branch: str) -> str | None:
+def _short_flags(args: list[str], letters: str, program: str) -> list[str]:
+    """Like :func:`_flags`, for programs whose flags are single letters that may be combined (``-rf``)."""
+
+    words = []
+    for arg in args:
+        if arg.startswith("-") and arg != "-":
+            if arg.startswith("--") or not set(arg[1:]) <= set(letters):
+                raise _Refused(f"{program} {arg} is not on Harbor's list of delegated flags")
+        else:
+            words.append(arg)
+    return words
+
+
+def _counted(args: list[str], program: str, letters: str) -> list[str]:
+    """``head``/``tail``: ``-n N``, ``-c N`` or ``-N``, then paths."""
+
+    words, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg in {f"-{letter}" for letter in letters}:
+            if index + 1 >= len(args) or not _NUMBER.fullmatch(args[index + 1]):
+                raise _Refused(f"{program} {arg} needs a number")
+            index += 2
+            continue
+        if arg.startswith("-") and not (len(arg) > 1 and _NUMBER.fullmatch(arg[1:])):
+            raise _Refused(f"{program} {arg} is not on Harbor's list of delegated flags")
+        if not arg.startswith("-"):
+            words.append(arg)
+        index += 1
+    return words
+
+
+def _git(args: list[str], base_branch: str, ticket_branch: str) -> list[str]:
+    if not args:
+        raise _Refused("git needs a subcommand")
+    if args[0].startswith("-c") or args[0].startswith("--config"):
+        raise _Refused("git -c can run arbitrary commands through configuration")
+    if args[0].startswith("-"):
+        raise _Refused(f"git options before the subcommand ({args[0]}) are not delegated")
+    sub, rest = args[0], args[1:]
+    if sub == "status":
+        if _flags(rest, {"-s", "--short", "-b", "--branch", "-sb", "--porcelain"}, "git status"):
+            raise _Refused("git status takes no paths here")
+        return []
+    if sub == "log":
+        words, index = [], 0
+        while index < len(rest):
+            arg = rest[index]
+            if arg == "-n":
+                if index + 1 >= len(rest) or not _NUMBER.fullmatch(rest[index + 1]):
+                    raise _Refused("git log -n needs a number")
+                index += 2
+                continue
+            if arg.startswith("-"):
+                if arg not in {"--oneline", "--stat", "--decorate", "--graph"} and not _NUMBER.fullmatch(arg[1:]):
+                    raise _Refused(f"git log {arg} is not on Harbor's list of delegated flags")
+            elif not _REVISION.fullmatch(arg):
+                raise _Refused(f"git log takes only plain revisions here, not {arg!r}")
+            index += 1
+        return []
+    if sub == "rev-parse":
+        if not rest or not set(rest) <= {"HEAD", "--abbrev-ref", "--short", "--show-toplevel"}:
+            raise _Refused("git rev-parse is delegated only for HEAD, --abbrev-ref, --short and --show-toplevel")
+        return []
+    if sub == "branch":
+        if rest != ["--show-current"]:
+            raise _Refused("git branch is delegated only as git branch --show-current")
+        return []
+    if sub == "fetch":
+        if not 1 <= len(rest) <= 2 or not _REMOTE.fullmatch(rest[0]) or (
+                len(rest) == 2 and (not _BRANCH.fullmatch(rest[1]) or ".." in rest[1])):
+            raise _Refused("git fetch is delegated only as git fetch <remote> [<branch>]")
+        return []
+    if sub == "push":
+        base = base_branch.strip() or "main"
+        branch = ticket_branch.strip()
+        if not branch or branch in {base, f"refs/heads/{base}"} or not _BRANCH.fullmatch(branch) or ".." in branch:
+            raise _Refused("git push needs the ticket's own branch, and it is unknown or is the base branch")
+        if len(rest) != 2 or not _REMOTE.fullmatch(rest[0]) or rest[1] != f"HEAD:refs/heads/{branch}":
+            raise _Refused(f"git push is delegated only as git push <remote> HEAD:refs/heads/{branch}")
+        return []
+    raise _Refused(f"git {sub} is not on Harbor's list of delegated git commands")
+
+
+def _adb(args: list[str]) -> list[str]:
     index = 0
     while index < len(args) and args[index].startswith("-"):
-        if args[index] == "-c" or args[index].startswith("-c") or args[index].startswith("--config"):
-            return "git -c can run arbitrary commands through configuration"
-        if args[index] in {"-C", "--git-dir", "--work-tree"}:
-            index += 1  # its value is checked as a path
-        index += 1
+        if args[index] == "-s":
+            if index + 1 >= len(args) or not _SERIAL.fullmatch(args[index + 1]):
+                raise _Refused("adb -s needs a device serial")
+            index += 2
+        elif args[index] in {"-d", "-e"}:
+            index += 1
+        else:
+            raise _Refused(f"adb {args[index]} is not on Harbor's list of delegated flags")
     if index >= len(args):
-        return None
+        raise _Refused("adb needs a subcommand")
     sub, rest = args[index], args[index + 1:]
-    if sub in _GIT_FORBIDDEN:
-        return _GIT_FORBIDDEN[sub]
-    if sub == "reset" and "--hard" in rest:
-        return "git reset --hard discards work across the worktree"
-    if sub in {"checkout", "restore", "stash"} and ("." in rest or sub == "stash"):
-        return f"git {sub} affects work across the whole worktree"
-    if sub == "push":
-        if any(arg.split("=", 1)[0] in _PUSH_FORBIDDEN for arg in rest):
-            return "git push that forces, deletes, mirrors or skips hooks is not delegated"
-        refs = [arg for arg in rest if not arg.startswith("-")][1:]
-        base = base_branch.strip() or "main"
-        for ref in refs:
-            if ref.startswith("+"):
-                return "a forced refspec is not delegated"
-            if ref.startswith(":"):
-                return "deleting a remote branch is not delegated"
-            target = ref.split(":", 1)[-1]
-            if target in {base, f"refs/heads/{base}"}:
-                return f"pushing to or deleting the base branch {base} is not delegated"
-    return None
+    if sub == "devices" and rest in ([], ["-l"]):
+        return []
+    if sub in {"get-state", "get-serialno", "wait-for-device"} and not rest:
+        return []
+    if sub == "exec-out" and rest == ["screencap", "-p"]:
+        return []
+    if sub == "logcat" and (rest == ["-d"] or (len(rest) == 3 and rest[:2] == ["-d", "-t"]
+                                                and _NUMBER.fullmatch(rest[2]))):
+        return []
+    if sub == "shell":
+        # The device re-parses these words with its own shell, so only plain words pass.
+        if len(rest) == 3 and rest[:2] == ["screencap", "-p"] and _DEVICE_PATH.fullmatch(rest[2]) \
+                and ".." not in rest[2]:
+            return []
+        if rest[:1] == ["input"] and len(rest) >= 3:
+            action, values = rest[1], rest[2:]
+            if action in {"tap", "swipe"} and all(_NUMBER.fullmatch(v) for v in values) and len(values) <= 5:
+                return []
+            if action == "keyevent" and len(values) == 1 and re.fullmatch(r"[A-Z0-9_]{1,40}", values[0]):
+                return []
+            if action == "text" and len(values) == 1 and _PLAIN_WORD.fullmatch(values[0]):
+                return []
+        raise _Refused("adb shell is delegated only for screencap -p <device path> and input tap/swipe/keyevent/text")
+    if sub == "pull" and len(rest) == 2 and _DEVICE_PATH.fullmatch(rest[0]) and ".." not in rest[0]:
+        return [rest[1]]
+    if sub == "push" and len(rest) == 2 and _DEVICE_PATH.fullmatch(rest[1]) and ".." not in rest[1]:
+        return [rest[0]]
+    if sub == "install":
+        words = _flags(rest, {"-r", "-t", "-g", "-d"}, "adb install")
+        if len(words) == 1 and words[0].endswith(".apk"):
+            return words
+    raise _Refused(f"adb {sub} is not delegated in this form")
+
+
+def _xcrun(args: list[str]) -> list[str]:
+    if args[:1] != ["simctl"]:
+        raise _Refused("xcrun is delegated only for simctl")
+    rest = args[1:]
+    if rest[:1] == ["list"]:
+        words = _flags(rest[1:], {"-j", "--json"}, "xcrun simctl list")
+        if len(words) <= 2 and set(words) <= {"devices", "runtimes", "devicetypes", "available", "booted"}:
+            return []
+    if len(rest) in {4, 5} and rest[0] == "io" and _SIM_DEVICE.fullmatch(rest[1]) and rest[2] == "screenshot":
+        tail = rest[3:]
+        if len(tail) == 2 and tail[0] in {"--type=png", "--type=jpeg"}:
+            tail = tail[1:]
+        if len(tail) == 1 and not tail[0].startswith("-"):
+            return tail
+    raise _Refused("xcrun simctl is delegated only for list and io <device> screenshot <path>")
+
+
+_CURL_SWITCHES = {"--fail", "--silent", "--show-error", "--location", "--head", "--include", "--compressed"}
+_CURL_VALUED = {"-o": "path", "--output": "path", "-w": "format", "--write-out": "format", "-m": "number",
+                "--max-time": "number", "--retry": "number", "--connect-timeout": "number"}
+
+
+def _curl(args: list[str]) -> list[str]:
+    paths, urls, index = [], [], 0
+    while index < len(args):
+        arg = args[index]
+        name, value = arg, None
+        if arg.startswith("--") and "=" in arg:
+            name, value = arg.split("=", 1)
+        elif arg.startswith("-o") and len(arg) > 2 and not arg.startswith("--"):
+            name, value = "-o", arg[2:]
+        if name in _CURL_VALUED:
+            if value is None:
+                if index + 1 >= len(args):
+                    raise _Refused(f"curl {name} needs a value")
+                value = args[index + 1]
+                index += 1
+            kind = _CURL_VALUED[name]
+            if kind == "path":
+                paths.append(value)
+            elif kind == "number" and not _NUMBER.fullmatch(value):
+                raise _Refused(f"curl {name} needs a number")
+            elif kind == "format" and ("%output" in value
+                                       or not re.fullmatch(r"[^%@]*(%\{[a-z_]+\}[^%@]*)*", value)):
+                raise _Refused("curl -w may only print text and %{variables}")
+        elif arg in _CURL_SWITCHES or re.fullmatch(r"-[sSfLIi]+", arg):
+            pass
+        elif arg.startswith("-"):
+            raise _Refused(f"curl {arg} is not on Harbor's list of delegated flags (GET requests only)")
+        elif arg.startswith(_SAFE_SCHEMES):
+            urls.append(arg)
+        else:
+            raise _Refused(f"only http(s) URLs are delegated: {arg}")
+        index += 1
+    if not urls:
+        raise _Refused("curl needs an http(s) URL")
+    return paths
+
+
+# File and text tools: (allowed flags, combinable short-flag letters).
+_FILE_TOOLS = {
+    "ls": "laA1hRrtSdF", "cat": "n", "wc": "lcwm", "mkdir": "p", "touch": "", "cp": "Rrpf", "mv": "f",
+    "rm": "rRf",
+}
+_TEXT_TOOLS = {"printf", "echo", "true", "pwd"}
+
+
+def _allowed(argv: list[str], base_branch: str, ticket_branch: str) -> list[str]:
+    """The host paths ``argv`` names, if it is on the allowlist; otherwise raise :class:`_Refused`."""
+
+    program, args = argv[0], argv[1:]
+    name = Path(program).name
+    if _GITHUB_CLI.fullmatch(name):
+        raise _Refused("Harbor never runs the GitHub CLI; use the exact GitHub helper command Harbor gave you "
+                       "(the project's token, not the operator's login)")
+    if name in {"printenv", "env", "set", "export", "declare"}:
+        raise _Refused(f"{name} prints or changes the environment, which holds credentials")
+    if "/" in program:
+        raise _Refused(f"{program}: Harbor delegates programs by name from its allowlist, never a script or path")
+    if name in SHELLS:
+        raise _Refused(f"{name} would run commands Harbor cannot check; give the commands themselves")
+    if name in INDIRECT:
+        raise _Refused(f"{name} runs other commands or code; give the command it would run instead")
+    if _INTERPRETER.fullmatch(name):
+        raise _Refused(f"{name} runs code Harbor cannot check (inline code or a script); it is not delegated")
+    if name in {"ln", "link"}:
+        # A link target is resolved from the link's directory, not from here.
+        raise _Refused(f"{name} can make paths inside the worktree point outside it")
+    if name == "git":
+        return _git(args, base_branch, ticket_branch)
+    if name == "adb":
+        return _adb(args)
+    if name == "xcrun":
+        return _xcrun(args)
+    if name == "curl":
+        return _curl(args)
+    if name in {"head", "tail"}:
+        return _counted(args, name, "nc")
+    if name in _FILE_TOOLS:
+        return _short_flags(args, _FILE_TOOLS[name], name)
+    if name == "sleep":
+        if len(args) != 1 or not _NUMBER.fullmatch(args[0]):
+            raise _Refused("sleep takes one number of seconds")
+        return []
+    if name in _TEXT_TOOLS:
+        return []  # text only; redirect targets are still checked
+    raise _Refused(f"{name} is not on Harbor's list of delegated programs")
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -270,8 +458,13 @@ def command_refusal(
     temp_dir: Path | None = None,
     secrets: Sequence[str] = (),
     base_branch: str = "main",
+    ticket_branch: str = "",
 ) -> str | None:
-    """Why Harbor will not hand these commands to the operator, or None when every check passes."""
+    """Why Harbor will not hand these commands to the operator, or None when every check passes.
+
+    ``ticket_branch`` is the ticket's own branch (``harbor/<ticket>``), the only
+    branch ``git push`` may update; without it no push is delegated.
+    """
 
     worktree = worktree.resolve()
     cwd = cwd.resolve()
@@ -305,36 +498,18 @@ def command_refusal(
                 return f"cannot check command {command!r}: no program"
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
                 return f"a variable assignment in front of a command is not delegated: {command}"
-            refusal = _program_refusal(argv, base_branch)
-            if refusal:
-                return refusal
-            program, *args = argv
-            candidates = [*targets]
-            if "/" in program:
-                candidates.append(program)  # a program by path must live in the worktree
-            for arg in _host_args(Path(program).name, args):
-                values = [arg]
-                if arg.startswith("-"):
-                    # A flag's value: --out=PATH, or a short flag glued to it (-oPATH).
-                    if "=" in arg:
-                        values = [arg.split("=", 1)[1]]
-                    elif not arg.startswith("--") and len(arg) > 2 and ("/" in arg or ".." in arg):
-                        values = [arg[2:]]
-                    else:
-                        continue
-                for value in values:
-                    if not value:
-                        continue
-                    if value.startswith(_SAFE_SCHEMES):
-                        continue  # a web URL, not a path
-                    if "://" in value or value.startswith("file:"):
-                        return f"only http(s) URLs are delegated: {value}"
-                    candidates.append(value)
-                    if value.startswith("@"):
-                        candidates.append(value[1:])  # curl reads @FILE
-            for word in candidates:
+            named = next((word for word in argv if _CREDENTIAL_NAME.fullmatch(word)), None)
+            if named is not None:
+                return f"a command names a credential variable: {named}"
+            try:
+                paths = _allowed(argv, base_branch, ticket_branch)
+            except _Refused as exc:
+                return str(exc)
+            for word in [*targets, *paths]:
                 if word in _DEVICES:
                     continue
+                if "://" in word or word.startswith("file:"):
+                    return f"only http(s) URLs are delegated: {word}"
                 resolved = (cwd / word).resolve()  # follows symlinks
                 inside = next((root for root in roots if _inside(resolved, root)), None)
                 if inside is None:

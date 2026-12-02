@@ -1553,8 +1553,14 @@ class UnblockLadder:
         if authority_repo is not None:
             protected += _protected_from_agents(Path(authority_repo))
         from harbor.operator_guard import command_refusal
+        from harbor.worktree import WorktreeConfinementError, _safe_ticket
+        try:
+            # The branch Harbor created for this ticket's worktree: the only one a delegated push may update.
+            ticket_branch = f"harbor/{_safe_ticket(ticket_id)}"
+        except WorktreeConfinementError:
+            ticket_branch = ""
         refusal = command_refusal(commands, cwd, root, protected=protected, temp_dir=temp_dir, secrets=secrets,
-                                  base_branch=self.base_branch)
+                                  base_branch=self.base_branch, ticket_branch=ticket_branch)
         if refusal is None and not cwd.is_dir():
             refusal = f"the requested working directory {cwd} does not exist"
         if refusal is not None:

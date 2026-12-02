@@ -254,7 +254,7 @@ def test_operator_failure_falls_through_to_a_person(db, worktree):
     ("touch migrations/0001.sql", "protected path"),
     ("printf x > ../other-ticket/file", "outside the ticket worktree"),
     ("cp notes.txt /etc/notes.txt", "outside the ticket worktree"),
-    ("cd / && ls", "outside the ticket worktree"),
+    ("cd / && ls", "not on Harbor's list of delegated programs"),
     ("echo `whoami`", "command substitution"),
 ])
 def test_commands_that_leave_the_worktree_or_touch_protected_paths_never_run(db, worktree, command, why):
@@ -358,7 +358,10 @@ def test_operator_gets_a_minimal_environment_and_printenv_leaks_nothing(db, work
     fake, resumed = FakeClaude(), []
     op = operator(fake, env=github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_GH_TOKEN"},
                                                 {"SAMPLE_GH_TOKEN": TOKEN}), secret_names=("SAMPLE_GH_TOKEN",))
-    result = handle(ladder(db, operator=op, resumed=resumed), worktree, blocker("printenv"))
+    # N1: the operator never prints its environment; the guard refuses printenv before anything runs.
+    refused = handle(ladder(db, operator=op, notified=[]), worktree, blocker("printenv"))
+    assert fake.calls == [] and refused.rung == 2 and "prints or changes the environment" in refused.reason
+    result = handle(ladder(db, operator=op, resumed=resumed), worktree, blocker("printf done"))
     assert result.rung == 1
     env = fake.calls[0]["env"]
     for name in ("AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "HARBOR_LINEAR_API_KEY", "SAMPLE_UNRELATED"):
@@ -366,10 +369,9 @@ def test_operator_gets_a_minimal_environment_and_printenv_leaks_nothing(db, work
     assert env["PATH"] and env["HARBOR_DB_PATH"] == "/var/harbor/ledger.db"
     # As for builders, git cannot walk up out of the worktree.
     assert env["GIT_CEILING_DIRECTORIES"] == str(worktree.resolve().parent)
+    assert env["SAMPLE_GH_TOKEN"] == TOKEN
     text = resumed[0][1] + json.dumps([dict(r) for r in db.connection.execute("SELECT * FROM permission_delegations")])
-    # The token's line is printed with its value redacted (the variable's name is
-    # redacted too, because HARBOR_GITHUB_TOKEN_ENV holds it and looks credential-like).
-    assert "[redacted]=[redacted]" in text and TOKEN not in text
+    assert TOKEN not in text
     for value in ("aws-secret-value-123456", "hunter2", "lin_api_examplevalue123", "visible-if-leaked"):
         assert value not in text
 
@@ -497,3 +499,49 @@ def test_doctor_and_start_report_fail_closed_when_delegation_cannot_run(monkeypa
     assert operator is not None and ok and line.startswith("on:")
     off = SimpleNamespace(config={"decisions": {}})
     assert cli.permission_operator(codex, off, env={})[2] is True  # off by default, nothing to fix
+
+
+def _transforms(token: str) -> dict[str, str]:
+    import base64
+    raw = token.encode()
+    return {
+        "reversed": token[::-1],
+        "base64": base64.b64encode(raw).decode(),
+        "base64 after a prefix": base64.b64encode(b"token=" + raw + b"\n").decode(),
+        "base64 with a one-byte prefix": base64.b64encode(b"x" + raw).decode(),
+        "urlsafe base64": base64.urlsafe_b64encode(b"ab" + raw).decode().rstrip("="),
+        "hex": raw.hex(),
+    }
+
+
+@pytest.mark.parametrize("name", list(_transforms(TOKEN)))
+def test_a_transformed_token_is_never_stored_or_resumed(db, worktree, name):
+    # N1: output that carries the token base64-encoded, reversed or hex-encoded is
+    # redacted before it reaches the receipt, the resume text or Linear.
+    leaked = _transforms(TOKEN)[name]
+    fake, linear, resumed = FakeClaude(leak=f" {leaked}"), LinearFake(), []
+    op = operator(fake, env=github_operator_env({"HARBOR_GITHUB_TOKEN_ENV": "SAMPLE_GH_TOKEN"},
+                                                {"SAMPLE_GH_TOKEN": TOKEN}), secret_names=("SAMPLE_GH_TOKEN",))
+    result = handle(ladder(db, operator=op, linear=linear, resumed=resumed), worktree, blocker("printf done"))
+    assert result.rung == 1
+    rows = [json.dumps(dict(row)) for row in db.connection.execute("SELECT * FROM permission_delegations")]
+    for text in (*rows, resumed[0][1], *(body for _, body in linear.comments)):
+        assert leaked not in text
+        assert leaked[8:-8] not in text  # not even the stable middle of the encoding
+    assert "[redacted]" in resumed[0][1]
+
+
+def test_the_operators_git_runs_no_repository_programs_and_its_path_skips_the_worktree(worktree, monkeypatch, tmp_path):
+    # A delegated `git push`/`fetch` runs outside the sandbox, so git must not run a
+    # hook, fsmonitor, ext:: transport or submodule from the repository, and a
+    # `git`/`adb` planted in the worktree must never be found on PATH.
+    planted = worktree / "node_modules" / ".bin"
+    planted.mkdir(parents=True)
+    monkeypatch.setenv("PATH", f"{planted}:/usr/bin:/bin")
+    env = operator(FakeClaude(), temp_root=tmp_path / "optmp").environment(worktree.resolve(), "SAMPLE-7")
+    count = int(env["GIT_CONFIG_COUNT"])
+    config = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)}
+    assert config["core.hooksPath"] == "/dev/null" and config["core.fsmonitor"] == "false"
+    assert config["protocol.ext.allow"] == "never" and config["submodule.recurse"] == "false"
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert str(planted) not in env["PATH"].split(":") and "/usr/bin" in env["PATH"].split(":")
