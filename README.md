@@ -3,7 +3,7 @@
 Harbor is a calm, deterministic supervisor for one explicitly configured
 project at a time. It
 polls Linear and GitHub without making model calls, persists what it sees in
-SQLite, hands each ticket to the project's **work-pipeline** in an isolated
+SQLite, hands each ticket to the project's **work-pipeline** in its own
 worktree, keeps the same builder session across re-engagement, and gives the
 operator a First Mate console in the same terminal. First Mate also monitors
 stuck runs and recovers them.
@@ -58,10 +58,26 @@ stopped by a usage limit restarts in a fresh session in the same worktree, and
 First Mate retries on the fallback provider. See
 [Provider fallback on usage limits](docs/configurable-workflows.md#provider-fallback-on-usage-limits-quota_fallback).
 
-On an attached open PR, a GitHub repository owner's `lgtm merge` comment
-authorizes the delivery workflow to merge the head Harbor observed before the
-comment. The workflow checks the remaining merge gates and updates Linear.
-Harbor verifies the merge before removing the retained worktree.
+On an attached open PR, a GitHub repository owner's `lgtm` or `lgtm merge`
+comment (the whole visible comment, optionally ending in `.` or `!`) authorizes the delivery workflow to merge the head Harbor observed before the
+comment. HTML comments such as the `<!-- linear:isThreadRoot -->` marker that
+Linear's GitHub sync appends are ignored; any other text, including a quote,
+makes it an ordinary comment. The builder posts through your own `gh` login,
+so the comment counts only if it was posted while no builder run of the ticket
+was active; a `lgtm` during a run reaches the builder as a request but is not
+an approval. The approval applies only while that head is unchanged, the PR is
+open and the ticket is not held or blocked (a Human Review state counts as held).
+For that head, `harbor workflow check --event pre_merge` waives exactly two
+gates: `merge_mode = "human"` and a risk tier outside `auto_merge_risks`,
+including a missing or stale rating. It
+still requires fresh evidence, no hold, a mergeable PR, green CI (and replied
+feedback when `[evidence] feedback = "required"`), and it never merges a PR that
+changes `.harbor/`. The check reports the comment and head it used under
+`owner_approval`. The workflow then merges and updates Linear.
+Harbor verifies the merge before removing the retained worktree. The timing
+check does not stop a builder that edits Harbor's ledger or times a comment to
+land between runs; see
+[Owner merge approval](docs/configurable-workflows.md#owner-merge-approval-lgtm).
 
 ## Manual multi-project setup
 
@@ -303,7 +319,7 @@ delivery workflow and terminal `Done` transition.
    facts even when that Linear snapshot is unchanged. If neither source yields
    an actionable wake, the cycle ends without a model call.
 4. An eligible, unblocked `Todo` ticket produces one idempotent build wake.
-5. Harbor creates an isolated worktree from the configured base branch and
+5. Harbor creates a dedicated worktree from the configured base branch and
    starts the configured builder with the ticket facts and raw pipeline
    document.
 6. The delivery skill owns planning, implementation, tests, commits, the PR,
@@ -590,14 +606,36 @@ turn's sandboxed install performs.
 not "none": `harbor start` requires an explicit value, and `WorktreeManager`
 fills in `pnpm install` without one.
 
-### File edits, extra hosts and `/tmp` for Claude builders
+### Claude builder permissions and sandbox
 
-A Claude builder and its child agents have the `Edit` and `Write` tools,
-approved for the ticket worktree only; `dontAsk` refuses an edit anywhere
-else. Nothing to configure.
+Claude builders default to `auto` permission mode with the Bash sandbox off.
+Shell commands that Claude approves run with the runner account's OS access.
+Use an isolated runner when the account has access to unrelated files or
+credentials. Set either option independently in
+`<repo>/.harbor/workflow/workflow.toml`:
 
-Two sandbox widenings are opt-in per project, in
-`<repo>/.harbor/workflow/workflow.toml`, and both are off when absent:
+```toml
+[builder]
+sandbox = true
+permission_mode = "dontAsk"
+```
+
+This pair restores the previous defaults. `permission_mode` accepts `auto` or
+`dontAsk`. Do not set `dontAsk` with the sandbox off: without the sandbox's
+automatic approval it refuses nearly every Bash command except Harbor's
+pre-approved runtime and GitHub helper prefixes.
+
+Under the default, a Claude builder acts as the runner account: its Bash can
+write the main checkout, `.harbor/`, the project registry, Harbor's ledger and
+the repository's `.git` (hooks, config), and Claude's auto-mode classifier is
+the only check. Code Owner review on a tracked `.harbor/` only covers changes
+made through a PR, not these direct writes. On shared machines, or wherever
+that matters, set `sandbox = true` (and `dontAsk` if wanted). See
+[Trust model](docs/configurable-workflows.md#trust-model). Harbor rereads them for every builder turn, so a change applies from
+the next turn; use `harbor doctor PROJECT` to see the requested mode and
+sandbox setting.
+
+Two sandbox widenings apply when `sandbox = true`:
 
 ```toml
 [builder]
@@ -621,7 +659,7 @@ allow_tmp = true                                                  # Bash may wri
 
 ### Emulator, simulator and local web proof for Claude builders
 
-A Claude builder's Bash sandbox blocks `adb`, `xcrun simctl` and local dev
+With `sandbox = true`, a Claude builder's Bash sandbox blocks `adb`, `xcrun simctl` and local dev
 servers by default. To let it capture that proof on macOS, opt in per project
 in `<repo>/.harbor/workflow/workflow.toml`:
 
@@ -631,18 +669,22 @@ device_proof = ["android", "ios", "web"]   # any subset; absent means off
 ```
 
 What each platform turns on:
-- `android` and `web` let Bash commands bind and connect to local ports
-  (`network.allowLocalBinding`).
-- `ios` lets them drive two named iOS Simulator services
-  (`network.allowMachLookup`).
+- With `sandbox = true`, `android` and `web` let Bash commands bind and
+  connect to local ports (`network.allowLocalBinding`).
+- With `sandbox = true`, `ios` lets them drive two named iOS Simulator
+  services (`network.allowMachLookup`).
 - Before each launch, Harbor boots one emulator and one simulator outside the
   sandbox if none is running. It tells the builder the result, quoting the
   literal error if a boot fails.
-- With `web`, the builder can screenshot a local page with Playwright inside
-  its sandbox if it launches Chromium with `--single-process`. Harbor tells it
+- With `web`, the builder can screenshot a local page with Playwright; inside
+  the sandbox it must launch Chromium with `--single-process`. Harbor tells it
   how in the prompt.
 
-**Each platform is a way out of the sandbox, not a small widening:**
+With the sandbox off (the default) `device_proof` adds no sandbox rule: it
+only makes Harbor boot devices and tell the builder about them, because a
+default builder already has the reach listed below.
+
+**With `sandbox = true`, each platform is a way out of the sandbox, not a small widening:**
 - `adb shell curl` reaches any host, and `adb push` and `adb pull` move files.
 - `simctl openurl` reaches any host, and `simctl spawn` runs code outside the
   sandbox with host file access.
@@ -650,19 +692,25 @@ What each platform turns on:
   Docker TCP socket, databases.
 
 Enable it only on a machine or user account where the builder may have that
-reach. With `ios` (and, through adb, `android`) the builder can effectively
-act as the user who runs Harbor on the host, so no repository-level control
-bounds it. That includes rewriting the main checkout's `.harbor/` directly.
+reach. With `sandbox = true`, `ios` (and, through adb, `android`) lets the
+builder effectively act as the user who runs Harbor on the host, so no
+repository-level control bounds it. That includes rewriting the main
+checkout's `.harbor/` directly. A default builder (sandbox off) can already do
+all of this without `device_proof`.
 
 A builder could also open a PR that grants itself these rules. Harbor's merge
 checks are best-effort guards on its own commands. If `.harbor/` is
-untracked, CODEOWNERS does not apply to it, and anything Harbor runs outside
-the sandbox can write it: `install_command`, git hooks, and the device escapes.
+untracked, CODEOWNERS does not apply to it, and anything that runs as the
+operator account can write it: the builder's own Bash under the default
+(sandbox off), `install_command`, git hooks, and, with `sandbox = true`, the
+device escapes.
 The recommended setup is to track `.harbor/` and protect the base branch with
 required Code Owner review (`/.harbor/ @your-org/harbor-admins` in
 `.github/CODEOWNERS`). That makes a PR that touches `.harbor/` need a human.
 A change that reaches `.harbor/` through rename detection may not trigger it
-(not verified on GitHub), and it still does not bound the device escapes. With
+(not verified on GitHub). It covers only changes made through a PR: it does
+not stop a default builder's unsandboxed Bash writing the main checkout's
+`.harbor/`, and it does not bound the device escapes. With
 a tracked `.harbor/`, Harbor's `pr-merge` refuses `--method rebase`, because
 rebase merges can't be checked for `.harbor/` changes. Its default, squash, is
 unaffected. The docs list the exact steps. An unknown platform fails closed. `harbor doctor` prints what is granted to any Claude
@@ -748,8 +796,9 @@ needs and keeps the delivery instructions opaque.
 
 - Only `Todo` dispatches by default; `Backlog` is excluded from the Linear
   query.
-- Every builder runs in `~/.harbor/wt/<project>/<ticket>` (or configured
-  `worktree_root`), never in the operator's checkout.
+- Every builder's working directory is `~/.harbor/wt/<project>/<ticket>` (or
+  configured `worktree_root`), never the operator's checkout. That names where
+  it works, not an isolation boundary: see the trust-model point below.
 - One live supervisor owns each project. A second `harbor start <project>` is
   refused before it can poll, reap, or dispatch, and reports the current
   owner's PID and working directory.
@@ -765,10 +814,17 @@ needs and keeps the delivery instructions opaque.
   local worktree. Unobserved claims remain fail-closed.
 - Pause stops new dispatch/resume and suspends deadlines; it does not erase
   the ledger or pretend the builder completed.
-- A Claude builder edits files with `Edit` and `Write` only inside its ticket
-  worktree. Its Bash sandbox reaches hosts beyond the default allowlist only
-  when listed in `[builder] allowed_domains`, and writes `/tmp` only with
-  `[builder] allow_tmp = true`.
+- **Trust model.** By default a Claude builder acts as the operator account:
+  its Bash runs unsandboxed with only Claude's auto-mode classifier as a
+  check, and it can write the main checkout, `.harbor/`, the project registry,
+  Harbor's ledger and the repository's `.git` (hooks, config). Code Owner
+  review on a tracked `.harbor/` only covers changes that come through a PR,
+  not these direct writes. On shared machines, or wherever that matters, set
+  `[builder] sandbox = true`, plus `permission_mode = "dontAsk"` if wanted.
+- Harbor pre-approves Claude's editing tools for the ticket worktree (under
+  `dontAsk` the only place they may edit; under `auto` the classifier decides
+  other paths). With the Bash sandbox enabled, `allowed_domains` adds approved network hosts and
+  `allow_tmp` grants writes to the shared temp directory.
 - The project's `install_command` runs outside the builder sandbox when a
   worktree is created. It runs again before a builder turn when the dependency
   inputs changed or `node_modules` is missing. On macOS every such install runs
@@ -776,13 +832,14 @@ needs and keeps the delivery instructions opaque.
   credential reads, writes only to the worktree and Harbor's private caches,
   no git metadata, and no keychain, LaunchServices or launchd. On Linux the
   pre-turn reinstall is refused.
-- A Claude builder's sandbox reaches local ports or the iOS Simulator only
-  when the project lists them in `[builder] device_proof`. Each of those is a
+- A Claude builder with the Bash sandbox enabled can use local ports or the
+  iOS Simulator when the project lists them in `[builder] device_proof`. Each of those is a
   path out of the sandbox: adb and simctl reach any host, and with `ios` the
   builder can act as the host user and edit `.harbor/` directly. Branch
   protection with Code Owner review on a tracked `.harbor/` makes PRs that
   touch it need a human, but a rename-based change may slip past it. It does
-  nothing for an untracked `.harbor/` or for the device escapes. Harbor's own
+  nothing for an untracked `.harbor/`, for the device escapes, or for a
+  default builder's direct writes. Harbor's own
   merge checks are best effort and refuse rebase merges when `.harbor/` is
   tracked.
 
