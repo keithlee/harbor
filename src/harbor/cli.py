@@ -417,7 +417,7 @@ def build_production_dispatcher(
     not available" -- the run row and worktree were right there in the ledger.
     """
 
-    from harbor.config.workflow import load_workflow
+    from harbor.config.workflow import builder_pre_turn_install, load_workflow
     manager = worktree_manager
     workflow = load_workflow(Path(config.workflow_path))
     if getattr(config, "install_command", None) is None:
@@ -432,6 +432,7 @@ def build_production_dispatcher(
             install_command=getattr(config, "install_command", None),
             disk_floor_gb=_disk_floor_gb(config),
             custody=db.connection,
+            pre_turn_install=builder_pre_turn_install(workflow.config),
         )
     factory = runner_factory
     if factory is None:
@@ -558,6 +559,26 @@ def build_production_dispatcher(
                     warn_once(device_proof_platform_warning(granted))
             elif device_proof_settings(current.config):
                 warn_once(CODEX_DEVICE_PROOF)
+            # Opt-in ([builder] pre_turn_install), Claude and Codex alike: reinstall
+            # outside the builder sandbox before each turn when the dependency
+            # inputs changed or node_modules is missing (HAN-94). Every such install
+            # runs in Harbor's install sandbox (macOS); without one (Linux) a needed
+            # reinstall is refused. None when install_command is explicitly none.
+            # Absent, nothing changes: install_command runs once, at creation.
+            from harbor.config.workflow import builder_dependency_scripts
+            from harbor import dependencies
+            enabled = builder_pre_turn_install(current.config)
+            if hasattr(manager, "install_command"):
+                manager.pre_turn_install = enabled  # the next worktree's creation-time install
+            if enabled:
+                runner.dependency_preparer = dependencies.pre_turn_installer(
+                    manager, db, project=config.name, extra_secrets=(github.get("token_env") or "",),
+                    scripts=builder_dependency_scripts(current.config),
+                )
+            else:
+                # A record from an opted-in period would let rung 0 schedule a
+                # reinstall that no turn performs.
+                dependencies.forget(getattr(db, "connection", db), path, lock=getattr(db, "_lock", None))
             return runner
     dispatcher = WorktreeDispatcher(
         manager,
@@ -816,6 +837,11 @@ async def _doctor(project_name: str) -> int:
     if provider == "claude":
         sandbox_enabled, mode = claude_builder_settings(workflow.config)
         print(f"Claude builder: Bash sandbox {'on' if sandbox_enabled else 'off'} · permission mode {mode}")
+    from harbor.config.workflow import builder_pre_turn_install
+    from harbor.dependencies import doctor_status
+    line, installs_ok = doctor_status(builder_pre_turn_install(workflow.config), getattr(config, "install_command", None))
+    print(line)
+    scope_ok = scope_ok and installs_ok
     try:
         github = builder_github(config, workflow, provider)
     except ValueError as exc:

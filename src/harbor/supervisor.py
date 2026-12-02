@@ -228,6 +228,19 @@ def _switch_snapshot(connection: Any, run_id: str) -> Callable[[], None]:
     return restore
 
 
+class LaunchAuthorization:
+    """A builder launch's authorization: ``check()`` tests it; calling it also runs the launch step."""
+
+    def __init__(self, check: Callable[[], None], before: Callable[[], None] | None = None) -> None:
+        self.check = check
+        self._before = before
+
+    def __call__(self) -> None:
+        self.check()
+        if self._before is not None:
+            self._before()
+
+
 class WorktreeDispatcher:
     """Small adapter from deterministic ``Wake`` values to delivery seams.
 
@@ -400,6 +413,28 @@ class WorktreeDispatcher:
         except Exception:
             return False
         return bool(row and str(row[0] or "").casefold() == "running")
+
+    def _launch_authorization(
+        self, identifier: str, run_id: str | None, before: Callable[[], None] | None = None,
+        *, current: bool = True,
+    ) -> "LaunchAuthorization":
+        """The launch authorization every builder spawn goes through.
+
+        Calling it re-checks, at spawn time, that the ticket is still in this
+        supervisor's scope and (with ``current``) that ``run_id`` is still its
+        current run, then runs the caller's own launch step (``before_launch``).
+        A new dispatch creates its run, so it checks scope only. ``check()`` is
+        the same test without the launch step: runners call it before the
+        pre-turn install, then call the authorization itself again at spawn,
+        after the install (harbor.runner.codex).
+        """
+
+        def check() -> None:
+            if not self._in_scope(identifier) or (current and not self._run_is_current(identifier, run_id)):
+                raise RuntimeError(f"the launch for {identifier} is no longer authorized: "
+                                   "the ticket left this scope or its run was superseded")
+
+        return LaunchAuthorization(check, before)
 
     def _execution_lock(self, identifier: str) -> asyncio.Lock:
         """Return the per-ticket lock used by every builder handoff."""
@@ -579,7 +614,9 @@ class WorktreeDispatcher:
             self._clear_resume_error(identifier)
             self.worktrees[identifier] = worktree
             self.runners[identifier] = runner
-            result = await self._runner_call(runner, wake, resume=False)
+            result = await self._runner_call(runner, wake, resume=False,
+                                             before_spawn=self._launch_authorization(identifier, wake.run_id,
+                                                                                     current=False))
             await self._record_push_result(wake, result)
             return result
 
@@ -820,9 +857,12 @@ class WorktreeDispatcher:
             )
             if before_launch is None:
                 replace_session()
-                result = await self._runner_call(runner, wake, resume=False)
+                result = await self._runner_call(runner, wake, resume=False,
+                                                 before_spawn=self._launch_authorization(identifier, row["id"]))
             else:
-                result = await self._runner_call(runner, wake, resume=False, before_spawn=replace_session)
+                result = await self._runner_call(
+                    runner, wake, resume=False,
+                    before_spawn=self._launch_authorization(identifier, row["id"], replace_session))
         except BaseException:
             if restore is not None and not replaced:
                 restore()
@@ -1081,7 +1121,8 @@ class WorktreeDispatcher:
                 workflow = self.workflow = workflow.reload()
                 bind(self.db.connection, self.project, identifier, wake.run_id, workflow)
             wake = replace(wake, instruction=self._with_handoff_gate(identifier, wake.instruction))
-            result = await self._runner_call(runner, wake, resume=True, before_spawn=before_launch)
+            result = await self._runner_call(runner, wake, resume=True,
+                                             before_spawn=self._launch_authorization(identifier, wake.run_id, before_launch))
             await self._record_push_result(wake, result)
             return result
 
@@ -1144,7 +1185,8 @@ class WorktreeDispatcher:
                 instruction=self._with_handoff_gate(ticket, instruction),
                 facts=facts if isinstance(facts, Mapping) else {},
             )
-            result = await self._runner_call(runner, wake, resume=True)
+            result = await self._runner_call(runner, wake, resume=True,
+                                             before_spawn=self._launch_authorization(ticket, run_id))
             await self._record_push_result(wake, result)
             return result
 
