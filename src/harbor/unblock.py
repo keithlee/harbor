@@ -724,6 +724,21 @@ def refuse_partial_clone(repo_path: str | Path, *, timeout: float | None = 10) -
         raise ChangedPathsUnobservable(f"cannot read the configuration of {repo_path}: {configured.stderr.strip()}")
 
 
+def _files_under(work: Path, directory: str) -> list[str]:
+    """Every file and symlink below ``directory`` of the work tree, found by ``lstat``, never following a link."""
+
+    found: list[str] = []
+
+    def failed(exc: OSError) -> None:
+        raise ChangedPathsUnobservable(f"cannot list {directory} in the worktree: {exc}")
+
+    for root, dirs, files in os.walk(work / directory, onerror=failed, followlinks=False):
+        relative = Path(root).relative_to(work).as_posix()
+        for name in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
+            found.append(f"{relative}/{name}")
+    return found
+
+
 def _differs(work: Path, path: str, mode: str, oid: str, algorithm: str) -> bool:
     """Whether the work tree's ``path`` is not the base entry ``(mode, oid)``, hashed by Harbor, not git.
 
@@ -858,7 +873,12 @@ def observed_changed_paths(
         specs = _protected_pathspecs(protected)
         if specs:
             untracked += git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *specs)
-        paths += untracked
+        for path in untracked:
+            paths.append(path)
+            if path.endswith("/"):
+                # Git lists a nested repository as its directory alone and
+                # never looks inside, so Harbor lists its files itself.
+                paths += _files_under(work, path)
     try:
         hidden = hidden_index_entries(worktree, repo_path, timeout=timeout)
     except subprocess.CalledProcessError as exc:

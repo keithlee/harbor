@@ -721,3 +721,17 @@ def test_index_entries_name_both_sides_of_a_case_only_rename(project) -> None:
     base = git(project.checkout, "rev-parse", "origin/main")
     assert {"README.md", "readme.md"} <= set(observed_changed_paths(project.wt, project.checkout, base, ()).paths)
 
+
+# --- a nested repository does not hide an untracked protected file ----------------------------
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_a_protected_file_inside_a_nested_repository_counts(project, ignored) -> None:
+    certs = project.wt / "certs"
+    certs.mkdir()
+    (certs / "server.pem").write_text("dummy-not-a-key\n")
+    git(certs, "init", "-q")
+    if ignored:
+        with (project.wt / ".gitignore").open("a") as handle_:
+            handle_.write("certs/\n")
+    assert_parked(project, handle(project, protected=("*.pem",)))
