@@ -132,7 +132,7 @@ def github_transport_plan(
     environment the helper inherits.
     """
 
-    from harbor.github_rest import helper_command, helper_invocation, rest_base_url
+    from harbor.github_rest import helper_command, rest_base_url
     from harbor.github_token import missing_token_help, project_token_env
 
     env = os.environ if environ is None else environ
@@ -162,9 +162,9 @@ def github_transport_plan(
         # Runs on the host with the token in its env: never in the worktree.
         neutral_cwd=True,
         reason=(
-            f"The project's GitHub token ({name}) is set and GitHub accepts it. Use Harbor's REST helper "
-            f"(`{helper_invocation()} <op>`) for every GitHub read and write, as your "
-            "launch prompt describes; never the gh CLI, which hangs inside Claude Code's sandbox on macOS."
+            f"The project's GitHub token ({name}) is set and GitHub accepts it. Use Harbor's REST helper, "
+            "run exactly as the GitHub helper command Harbor gave you, for every GitHub read and write; "
+            "never the gh CLI, which does not use the project's token and hangs inside Claude Code's sandbox on macOS."
         ),
         failure_fix=(
             f"GitHub rejected the project's token in {name}{label}, or it cannot read "

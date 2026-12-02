@@ -122,6 +122,11 @@ def test_rung_zero_verifies_the_project_token_and_resumes_with_the_rest_helper(t
         assert resumed[0][0] == "builder-session"
         assert "REST helper" in resumed[0][1] and "never the gh CLI" in resumed[0][1]
         assert "use gh" not in resumed[0][1]
+        # The bare helper is not the builder's pre-approved command (main's #68
+        # pins its configuration in front), so a dontAsk builder would be refused it.
+        from harbor.github_rest import helper_invocation
+        assert helper_invocation() not in resumed[0][1]
+        assert "exact" in resumed[0][1] and "GitHub helper command" in resumed[0][1]
     finally:
         db.close()
 

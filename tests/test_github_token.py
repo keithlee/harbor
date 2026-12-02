@@ -610,5 +610,8 @@ def test_the_owner_approved_merge_prompt_uses_the_rest_helpers_head_pinned_merge
         {"body": "approved, merge it", "id": "c1", "author": "owner"},
         merge_approval=True,
     )
-    assert f"`{helper_invocation()} pr-merge 7 --sha {head}`" in text
+    # The bare invocation is not the builder's pre-approved command (it lacks the
+    # pinned /usr/bin/env configuration), so a dontAsk builder would be refused it.
+    assert f"`<helper> pr-merge 7 --sha {head}`" in text and "exact GitHub helper command" in text
+    assert helper_invocation() not in text
     assert not GH_COMMAND.search(text) and "never the gh CLI" in text
