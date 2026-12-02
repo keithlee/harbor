@@ -812,3 +812,23 @@ def test_the_post_install_hashing_runs_off_the_event_loop(tmp_path: Path, monkey
     setup.turn()
     assert setup.events() == ["install", "launch"]
     assert threads and not any(threads), threads
+
+
+def test_an_oversized_input_file_fails_closed_instead_of_being_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """N1 (round 7): a huge (or sparse 64 GiB) lockfile must not be read; inputs Harbor cannot observe refuse the install."""
+
+    monkeypatch.setattr(dependencies, "INPUT_MAX_BYTES", 1024, raising=False)
+    setup = Setup(tmp_path)
+    with (setup.worktree / "pnpm-lock.yaml").open("wb") as handle:
+        handle.truncate(1 << 30)  # sparse: 1 GiB that would be read in full
+    check = asyncio.run(setup.runner().dependency_preparer(setup.worktree))
+    assert check.failed and not check.ran, check.line()
+    assert "pnpm-lock.yaml" in check.error and setup.events() == []
+
+
+def test_a_fifo_input_fails_closed_without_blocking(tmp_path: Path) -> None:
+    setup = Setup(tmp_path)
+    (setup.worktree / "pnpm-lock.yaml").unlink()
+    os.mkfifo(setup.worktree / "pnpm-lock.yaml")
+    check = asyncio.run(asyncio.wait_for(setup.runner().dependency_preparer(setup.worktree), 10))
+    assert check.failed and not check.ran and "pnpm-lock.yaml" in check.error

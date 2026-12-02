@@ -278,8 +278,60 @@ def _patched_dependencies(root: Path) -> frozenset[str]:
     return frozenset(found)
 
 
+# An input larger than this (a 64 GiB sparse lockfile) is not read: it, like a
+# FIFO or device named like an input, makes the inputs unobservable, and the
+# pre-turn install fails closed (UNOBSERVABLE).
+INPUT_MAX_BYTES = 64 << 20
+UNOBSERVABLE = "refused:"
+_CHUNK = 1 << 20
+
+
+def _file_blob(path: Path) -> str:
+    """``"file:<blob id>"`` for a regular file within ``INPUT_MAX_BYTES``; ``"refused:<why>"`` otherwise.
+
+    Never follows a symlink, never blocks on a FIFO, and streams the hash.
+    """
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        return f"{UNOBSERVABLE}unreadable ({exc.strerror})"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return f"{UNOBSERVABLE}not a regular file"
+        if info.st_size > INPUT_MAX_BYTES:
+            return f"{UNOBSERVABLE}larger than {INPUT_MAX_BYTES >> 20} MiB ({info.st_size} bytes)"
+        digest = hashlib.sha1(b"blob %d\0" % info.st_size)
+        remaining = info.st_size
+        while remaining > 0:
+            chunk = os.read(fd, min(_CHUNK, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if remaining:
+            return f"{UNOBSERVABLE}changed while being read"
+        return "file:" + digest.hexdigest()
+    except OSError as exc:
+        return f"{UNOBSERVABLE}unreadable ({exc.strerror})"
+    finally:
+        os.close(fd)
+
+
+def unobservable(inputs: Mapping[str, str]) -> list[str]:
+    """The inputs Harbor could not hash, as ``path (why)``."""
+
+    return [f"{path} ({value[len(UNOBSERVABLE):]})" for path, value in sorted(inputs.items())
+            if value.startswith(UNOBSERVABLE)]
+
+
 def scan_inputs(worktree: str | Path) -> dict[str, str]:
-    """Every dependency input in ``worktree``, tracked or not: ``path -> "file:<blob id>"`` or ``"link:<blob id>"``."""
+    """Every dependency input in ``worktree``, tracked or not: ``path -> "file:<blob id>"`` or ``"link:<blob id>"``.
+
+    An input that is not a regular file, or is over ``INPUT_MAX_BYTES``, maps to
+    ``"refused:<why>"`` (see ``unobservable``) and is never read.
+    """
 
     root = Path(worktree)
     extra = _patched_dependencies(root)
@@ -294,10 +346,12 @@ def scan_inputs(worktree: str | Path) -> dict[str, str]:
             try:
                 if path.is_symlink():
                     found[relative] = "link:" + _blob(os.fsencode(os.readlink(path)))
-                elif path.is_file():
-                    found[relative] = "file:" + _blob(path.read_bytes())
-            except OSError:
-                found[relative] = "unreadable:"
+                    continue
+            except OSError as exc:
+                found[relative] = f"{UNOBSERVABLE}unreadable ({exc.strerror})"
+                continue
+            if name in filenames:
+                found[relative] = _file_blob(path)
     return found
 
 
@@ -709,6 +763,11 @@ async def prepare_dependencies(
             record(connection, target, command, status="refused", inputs=current, error=error, project=project)
         return DependencyCheck("failed", command, tuple(reasons), error, 126, ran=False)
 
+    hidden = unobservable(current)
+    if hidden:
+        return refuse("Harbor could not observe the dependency inputs, so it cannot tell whether an install is "
+                      f"current: {', '.join(hidden[:5])}. Replace them with regular files under "
+                      f"{INPUT_MAX_BYTES >> 20} MiB, then answer this blocker")
     if isolation is None:
         return refuse("this host has no install sandbox (Harbor's is macOS sandbox-exec), and Harbor does not "
                       "run an install of builder-editable files uncontained. Run it by hand outside the sandbox, "
