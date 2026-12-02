@@ -548,7 +548,7 @@ def _ticket_read_command(reader: str, identifier: str) -> tuple[str, str]:
     if reader:
         return reader.replace("IDENTIFIER", quoted), ""
     return (f"harbor linear show {quoted} --project PROJECT",
-            " (use the authoritative runtime invocation in place of `harbor`, and this project for PROJECT)")
+            " (use this project for PROJECT)")
 
 
 def linear_comment_instruction(
