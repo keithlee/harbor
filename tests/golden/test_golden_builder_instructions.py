@@ -45,7 +45,8 @@ def test_inline_review_comment_carries_path_and_line(golden) -> None:
     ("body", "expected"),
     [
         ("merge", True), ("Merge!", True), ("merge.", True), ("lgtm merge", True), ("LGTM,  merge", True),
-        ("  lgtm merge  ", True), ("lgtm", False), ("please merge", False), ("merge it", False),
+        ("  lgtm merge  ", True), ("lgtm", True), ("LGTM!", True), ("lgtm.", True),
+        ("lgtm, thanks", False), ("lgtm but wait for CI", False), ("not lgtm", False), ("lgtmerge", False), ("please merge", False), ("merge it", False),
         ("lgtm merge — after CI", False), ("> lgtm merge", False), ("don't merge", False), ("", False),
     ],
 )
