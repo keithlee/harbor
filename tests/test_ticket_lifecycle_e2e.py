@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from harbor.linear_feedback import pending as pending_linear_feedback
-from lifecycle_mock import ANSWER, MAX_ROUNDS, QUESTION, TICKET, Mock
+from lifecycle_mock import ANSWER, MAX_ROUNDS, QUESTION, SESSION, TICKET, Mock
 
 
 @pytest.fixture
@@ -76,6 +76,9 @@ def test_low_risk_ticket_is_unblocked_reworked_three_times_and_merged(play):
     assert escalation["answer"] == ANSWER and mock.pager.sent == [], "First Mate resolved it; nobody was paged"
     assert len(mock.mate.prompts) == 1
     assert len({row[0] for row in db.connection.execute("SELECT id FROM runs WHERE ticket=?", (TICKET,))}) == 1
+    first, *later = mock.builder.launches
+    assert first[:2] != ["exec", "resume"] and len(later) >= 5
+    assert all(argv[:3] == ["exec", "resume", SESSION] for argv in later), "every later turn resumes the one session"
 
     # Three rounds, one per channel Harbor watches, each a real commit on the PR branch.
     # The builder acts only on feedback Harbor's instruction names, so each round is a detection by Harbor.

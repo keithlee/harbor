@@ -257,6 +257,7 @@ class Builder:
         self.turns = 0
         self.rounds = 0
         self.gate_reasons: list[str] = []
+        self.launches: list[list[str]] = []  # the codex argv Harbor used for each turn
         self.round_channels: list[str] = []  # which channel's feedback each round answered
 
     def _commit_and_push(self, worktree: Path, line: str, message: str) -> str:
@@ -288,12 +289,14 @@ class Builder:
 
     async def turn(self, request: dict[str, Any]) -> dict[str, Any]:
         self.turns += 1
+        self.launches.append(request["argv"])
         world, prompt, worktree = self.world, request["prompt"], Path(request["cwd"])
         reason = next((label for needle, label in WAKE_REASONS if needle in prompt), "continue the ticket")
         world.log("harbor", f"{'starts' if self.turns == 1 else 'resumes'} the builder: {reason}")
-        if self.turns == 1:
+        if world.pr is None and (self.turns == 1 or ANSWER not in prompt):
+            # Still blocked until Harbor's instruction carries the answer.
             world.set_state("In Progress", "started")
-            world.log("builder", f"starts {TICKET} and is blocked: {QUESTION}")
+            world.log("builder", f"{'starts' if self.turns == 1 else 'continues'} {TICKET} and is blocked: {QUESTION}")
             return final("blocked", "no_pr", "none", "The ticket names two greetings.", blocker={
                 "kind": "ambiguous_ac", "question": QUESTION, "options": [], "recommendation": None,
                 "recommended_option_index": None, "evidence": "the title and the description differ"})
@@ -480,4 +483,4 @@ class Mock:
         return git(self.remote, "log", "--format=%s", "main").splitlines()
 
 
-__all__ = ["ANSWER", "MAX_ROUNDS", "Mock", "QUESTION", "TICKET"]
+__all__ = ["ANSWER", "MAX_ROUNDS", "Mock", "QUESTION", "SESSION", "TICKET"]
