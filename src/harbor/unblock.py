@@ -1245,6 +1245,33 @@ class UnblockLadder:
             escalation=dict(escalation),
         )
 
+    async def _refresh_comment(
+        self, ticket: Mapping[str, Any], ticket_id: str, escalation: Mapping[str, Any], blocker_value: Mapping[str, Any],
+    ) -> str:
+        """Edit the open escalation's comment when its rendered body changed.
+
+        Only an escalation Harbor already commented on is refreshed, rendered
+        with its recorded question and its earlier note, so an identical
+        re-ask writes nothing.  ``""`` when nothing was written.
+        """
+
+        escalation_id = _value(escalation, "id", default=None)
+        issue_id = _issue_id(ticket)
+        shown = escalation_comment.last_posted(self.db, issue_id, escalation_id)
+        if shown is None:
+            return ""
+        body = escalation_comment.render(
+            ticket_id, escalation_id, blocker_value, question=str(_value(escalation, "question", default="")),
+            reply=_reply_instruction(escalation_id), note=shown["note"],
+        )
+        if escalation_comment.unchanged(self.db, issue_id, escalation_id, body):
+            return ""
+        return await escalation_comment.post(
+            self.linear, self.db, issue_id, ticket_id, escalation_id, body,
+            lambda: _linear_comment_result(self.linear, self.db, issue_id, body), _extract_comment_id,
+            note=shown["note"],
+        )
+
     def _mark_notified(self, escalation: Mapping[str, Any] | None) -> None:
         escalation_id = _value(escalation, "id", default=None) if isinstance(escalation, Mapping) else None
         update = getattr(self.db, "update_escalation", None) if self.db is not None else None
@@ -1454,7 +1481,11 @@ class UnblockLadder:
         # open must not open, comment, notify or resume anything new.
         repeat = self._open_repeat(ticket_id, question)
         if repeat is not None:
-            return self._park_repeat(ticket_id, run_id, kind, question, repeat)
+            parked = self._park_repeat(ticket_id, run_id, kind, question, repeat)
+            # The options, recommendation or evidence may have changed: keep
+            # the comment showing what the builder is asking now.
+            written = await self._refresh_comment(ticket, ticket_id, repeat, blocker_value)
+            return dataclasses.replace(parked, linear_writes=(written,)) if written else parked
 
         # Whether Harbor itself observed the worktree's changed paths.  Without
         # that observation protection is unknown, and auto-accept fails closed.
@@ -1762,16 +1793,17 @@ class UnblockLadder:
             assessment = dataclasses.replace(assessment, status="refused", reason=accepted)
         # Only what a person needs to answer.  The reason, the searched
         # sources and the prior attempts stay in the ledger (``/why``).
+        note = auto_accept_policy.refusal_line(assessment) if assessment.status == "refused" else ""
         body = escalation_comment.render(
             ticket_id, escalation_id, blocker_value, question=question,
-            reply=_reply_instruction(escalation_id),
-            note=auto_accept_policy.refusal_line(assessment) if assessment.status == "refused" else "",
+            reply=_reply_instruction(escalation_id), note=note,
         )
         writes: list[str] = []
         issue_id = _issue_id(ticket)
         written = await escalation_comment.post(
             self.linear, self.db, issue_id, ticket_id, escalation_id, body,
             lambda: _linear_comment_result(self.linear, self.db, issue_id, body), _extract_comment_id,
+            note=note,
         )
         if written:
             writes.append(written)

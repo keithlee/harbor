@@ -397,7 +397,11 @@ one line of evidence, and how to reply. A hidden
 Harbor searched, why it could not answer itself, and its prior attempts stay in
 the ledger; `/why <id>` prints them. When the builder rewords or refines a
 question that is still unanswered, Harbor edits its existing comment in place
-(Linear marks it edited) instead of posting another one. If the edit fails, for
+(Linear marks it edited) instead of posting another one. The same happens when
+the builder re-asks the same open question with different options, a different
+recommendation or different evidence: there is still no new escalation or
+notification, but the comment is edited to show the current options. An
+unchanged re-ask writes nothing. If the edit fails, for
 example because the comment was deleted, Harbor posts a new comment. Answers
 still go to the newest open escalation either way. Editing uses the Linear API
 key Harbor already has and needs no new setting. A key that may create comments

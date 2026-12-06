@@ -339,3 +339,71 @@ def test_repeat_of_the_open_question_neither_posts_nor_edits(tmp_path: Path):
         assert again.linear_writes == ()
     finally:
         db.close()
+
+
+# --- A re-ask of the open question with changed options -----------------------------------------
+
+
+class Notices(list):
+    def __call__(self, message):
+        self.append(message)
+
+
+def test_reask_with_changed_options_edits_the_comment_without_a_new_escalation(tmp_path: Path):
+    db = HarborDB(tmp_path / "harbor.db")
+    linear = LinearFake()
+    notices = Notices()
+    try:
+        first = run(UnblockLadder(db, linear=linear, notifier=notices, repo_path=None,
+                                  remediation_executor=lambda command: False).handle(
+            ticket(), {"id": "builder-session"}, blocker()))
+        assert len(notices) == 1
+        changed = blocker(options=["Toolbar only.", "Overflow only."])
+        again = run(UnblockLadder(db, linear=linear, notifier=notices, repo_path=None,
+                                  remediation_executor=lambda command: False).handle(
+            ticket(), {"id": "builder-session"}, changed))
+        # Same open escalation: no new row, comment or notification ...
+        assert again.escalation["id"] == first.escalation["id"]
+        assert [row["id"] for row in db.escalations(TICKET)] == [first.escalation["id"]]
+        assert len(linear.comments) == 1 and len(notices) == 1
+        # ... but the one comment now shows the builder's current options.
+        [(comment_id, body)] = linear.edits
+        assert comment_id == linear.ids[0]
+        assert "\n1. Toolbar only.\n2. Overflow only." in body and OPTIONS[2] not in body
+        assert f"<!-- harbor:escalation:{first.escalation['id']} -->" in body
+        assert again.linear_writes == ("comment_edited",)
+        # Asking it again unchanged writes nothing at all.
+        third = park_again(db, linear, changed)
+        assert len(linear.edits) == 1 and len(linear.comments) == 1 and third.linear_writes == ()
+    finally:
+        db.close()
+
+
+def park_again(db, linear, value, question_variant=None):
+    if question_variant is not None:
+        value = {"blocker": {**value["blocker"], "question": question_variant}}
+    return run(ladder(db, linear).handle(ticket(), {"id": "builder-session"}, value))
+
+
+def test_identical_reask_writes_nothing_even_with_whitespace_and_case_changes(tmp_path: Path):
+    db = HarborDB(tmp_path / "harbor.db")
+    linear = LinearFake()
+    try:
+        park(db, linear)
+        again = park_again(db, linear, blocker(), question_variant="  " + QUESTION.upper())
+        assert again.linear_writes == () and linear.edits == [] and len(linear.comments) == 1
+    finally:
+        db.close()
+
+
+def test_failed_edit_on_a_reask_falls_back_to_a_new_comment(tmp_path: Path):
+    db = HarborDB(tmp_path / "harbor.db")
+    linear = LinearFake(update_error=LinearClientError("Entity not found: Comment"))
+    try:
+        first = park(db, linear)
+        again = park_again(db, linear, blocker(options=["Toolbar only.", "Overflow only."]))
+        assert again.linear_writes == ("comment",)
+        assert len(linear.comments) == 2 and "\n1. Toolbar only." in linear.comments[1][1]
+        assert [row["id"] for row in db.open_escalations([TICKET])] == [first.escalation["id"]]
+    finally:
+        db.close()

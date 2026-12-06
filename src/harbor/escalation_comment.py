@@ -13,6 +13,7 @@ If the edit fails it posts a new comment, so the question is never lost.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -103,12 +104,23 @@ def _ensure(connection: Any) -> None:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS escalation_comments ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id TEXT NOT NULL, ticket TEXT, "
-        "escalation_id INTEGER NOT NULL, comment_id TEXT NOT NULL, created_at TEXT NOT NULL)"
+        "escalation_id INTEGER NOT NULL, comment_id TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "body_hash TEXT, note TEXT)"
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(escalation_comments)")}
+    for column in ("body_hash", "note"):
+        if column not in columns:
+            connection.execute(f"ALTER TABLE escalation_comments ADD COLUMN {column} TEXT")
 
 
-def remember(db: Any, issue_id: str, ticket_id: str, escalation_id: Any, comment_id: str) -> None:
-    """Record that ``comment_id`` now shows ``escalation_id``'s question."""
+def _digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def remember(
+    db: Any, issue_id: str, ticket_id: str, escalation_id: Any, comment_id: str, *, body: str = "", note: str = "",
+) -> None:
+    """Record that ``comment_id`` now shows ``body`` for ``escalation_id``."""
 
     connection = _connection(db)
     if connection is None or not comment_id or not re.fullmatch(r"\d+", str(escalation_id)):
@@ -116,11 +128,39 @@ def remember(db: Any, issue_id: str, ticket_id: str, escalation_id: Any, comment
     _ensure(connection)
     with connection:
         connection.execute(
-            "INSERT INTO escalation_comments(issue_id, ticket, escalation_id, comment_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO escalation_comments(issue_id, ticket, escalation_id, comment_id, created_at, body_hash, note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (str(issue_id), str(ticket_id), int(escalation_id), str(comment_id),
-             datetime.now(timezone.utc).isoformat(timespec="seconds")),
+             datetime.now(timezone.utc).isoformat(timespec="seconds"), _digest(body) if body else None, note),
         )
+
+
+def last_posted(db: Any, issue_id: str, escalation_id: Any) -> dict[str, str] | None:
+    """What Harbor last showed for this escalation on this issue, or ``None``.
+
+    ``body_hash`` is the digest of that comment body and ``note`` the line
+    shown under its recommendation, so a re-ask can be rendered the same way.
+    """
+
+    connection = _connection(db)
+    if connection is None or not re.fullmatch(r"\d+", str(escalation_id)):
+        return None
+    _ensure(connection)
+    row = connection.execute(
+        "SELECT comment_id, body_hash, note FROM escalation_comments WHERE issue_id = ? AND escalation_id = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (str(issue_id), int(escalation_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"comment_id": str(row[0]), "body_hash": str(row[1] or ""), "note": str(row[2] or "")}
+
+
+def unchanged(db: Any, issue_id: str, escalation_id: Any, body: str) -> bool:
+    """Whether ``body`` is exactly what Harbor last showed for this escalation."""
+
+    shown = last_posted(db, issue_id, escalation_id)
+    return shown is not None and shown["body_hash"] == _digest(body)
 
 
 def editable_comment(db: Any, issue_id: str, ticket_id: str, escalation_id: Any) -> str | None:
@@ -168,6 +208,8 @@ async def post(
     body: str,
     create: Callable[[], Awaitable[tuple[bool, Any]]],
     comment_id_of: Callable[[Any], str | None],
+    *,
+    note: str = "",
 ) -> str:
     """Edit the escalation's existing comment, or post a new one.
 
@@ -186,7 +228,7 @@ async def post(
         except Exception:  # noqa: BLE001 - any failed edit falls back to a new comment
             edited = False
         if edited:
-            remember(db, issue_id, ticket_id, escalation_id, target)
+            remember(db, issue_id, ticket_id, escalation_id, target, body=body, note=note)
             record = getattr(db, "record_comment_receipt", None)
             if callable(record):
                 # The comment id is already Harbor's; this keeps the new body's
@@ -198,7 +240,7 @@ async def post(
         return ""
     comment_id = comment_id_of(result)
     if comment_id:
-        remember(db, issue_id, ticket_id, escalation_id, comment_id)
+        remember(db, issue_id, ticket_id, escalation_id, comment_id, body=body, note=note)
     return "comment"
 
 
@@ -243,4 +285,7 @@ def explain(db: Any, escalation_id: str) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["EVIDENCE_LIMIT", "MARKER_PREFIX", "editable_comment", "explain", "marker", "post", "remember", "render"]
+__all__ = [
+    "EVIDENCE_LIMIT", "MARKER_PREFIX", "editable_comment", "explain", "last_posted", "marker", "post", "remember",
+    "render", "unchanged",
+]
