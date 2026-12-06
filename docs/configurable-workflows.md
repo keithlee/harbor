@@ -538,13 +538,18 @@ GitHub does not render:
 
 Harbor counts a reviewer verdict only when all of these hold:
 
-- it is a PR conversation comment whose verdict object is either in a
-  `<!-- harbor:review-verdict ... -->` block that starts its own line and ends
-  the comment, or is the comment's whole body (the older format, still
-  accepted so earlier PRs keep working). JSON in the visible text, and a block
-  that is quoted with `>`, fenced in a code block, or followed by more text,
-  never counts. A comment with the marker more than once, or with a block that
-  is not a JSON object, makes the risk unknown;
+- it is a PR conversation comment that is a readable verdict: its whole body
+  is the JSON verdict object (the older format, still accepted so earlier PRs
+  keep working, and checked first), or a line outside any fenced code block
+  starts with `<!-- harbor:review-verdict` (no indentation, no `>` quote).
+  Any other mention of the marker text, in prose, mid-line, quoted or in a
+  code block, is ordinary text and is ignored. A readable verdict counts only
+  when Harbor reads it exactly as GitHub shows it: one marker line per comment,
+  the hidden comment ends at the first `-->` and contains no `--!>`, nothing
+  but whitespace follows it, the visible text has no `"review":` or
+  `"verdict":` JSON key, and the hidden text is a JSON object with a `review`
+  key. Any other readable verdict makes the risk unknown (fail closed), so a
+  broken or ambiguous reject can never let an earlier approval stand;
 - its author is the GitHub login that opened the PR (the delivery identity);
 - its `head_sha` is the PR's current head.
 

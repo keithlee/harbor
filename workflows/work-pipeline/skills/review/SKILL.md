@@ -43,9 +43,13 @@ Post the verdict as one PR comment that a person can read, in this order:
 ```
 
 Harbor reads the verdict only from that hidden block, so GitHub shows people the summary and hides
-the JSON. Put nothing after the block, use the marker once per comment, never put JSON for Harbor
-in the visible text, and keep `-->` out of the JSON strings. The controller counts review rounds
-from these comments. A comment whose whole body is the bare JSON verdict object (the older form)
-still counts.
+the JSON. Any line that starts with `<!-- harbor:review-verdict` outside a code block is a verdict to
+Harbor, and Harbor must read it exactly as GitHub shows it. Otherwise the verdict fails closed: the
+risk is unknown and no automatic merge happens until the comment is fixed. So start the block at the
+very beginning of its line, use it once per comment, put nothing after the closing `-->`, keep `-->`
+and `--!>` out of the JSON strings, and never put verdict JSON (`"review":` or `"verdict":`) in the
+visible text. To mention the marker in prose, put it mid-line, in backticks or in a code block. The
+controller counts review rounds from these comments. A comment whose whole body is the bare JSON
+verdict object (the older form) still counts.
 
 Obtain feedback_digest from the current `harbor workflow check` result before review. A failed check still reports this digest. New feedback invalidates the previous approval.

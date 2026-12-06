@@ -117,6 +117,11 @@ def test_review_skill_asks_for_a_readable_verdict_with_the_hidden_block():
     example = example[:example.index("-->") + 3]
     block = "Summary\n\n" + example.replace("<full reviewed commit>", HEAD)
     assert review_verdict(block)["head_sha"] == HEAD
+    # The skill and the docs state the same rule for what counts as a verdict attempt.
+    docs = " ".join((ROOT / "docs/configurable-workflows.md").read_text(encoding="utf-8").split())
+    for source in (flat, docs):
+        assert "starts with `<!-- harbor:review-verdict`" in source
+        assert "first `-->`" in source or "closing `-->`" in source
 
 
 def test_every_doc_that_describes_the_verdict_format_agrees():
@@ -131,3 +136,71 @@ def test_every_doc_that_describes_the_verdict_format_agrees():
         flat = " ".join(text.split())
         assert "harbor:review-verdict" in flat, name
         assert "whole body is that JSON object" not in flat, name
+
+
+# --- What counts as a verdict attempt ---------------------------------------------------------
+#
+# A comment is a verdict attempt when its whole body is a JSON verdict object
+# (the older form), or when a line outside any fenced code block starts with
+# ``<!-- harbor:review-verdict``.  Any other mention of the marker text is
+# ordinary prose.  A verdict attempt that Harbor cannot read exactly as GitHub
+# shows it fails closed.
+
+def _bare(verdict="approve", risk="low", head=HEAD, **extra):
+    value = review(risk, verdict, head)
+    value["review"].update(extra)
+    return json.dumps(value)
+
+
+def test_bare_json_reject_that_mentions_the_marker_still_rejects():
+    # Regression: a marker mention inside a JSON string sent the old-format
+    # body down the hidden-block path, which dropped the reject.
+    reject = _bare("reject", risk_rationale="touches harbor:review-verdict parsing")
+    assert review_verdict(reject)["verdict"] == "reject"
+    assert reviewer_rating(facts(comment(readable()), comment(reject)), HEAD) is None
+    approve = _bare("approve", risk="medium", risk_rationale="changes the <!-- harbor:review-verdict --> parser")
+    assert reviewer_rating(facts(comment(approve)), HEAD) == "medium"
+
+
+def test_text_after_the_hidden_block_fails_closed():
+    trailing = readable(verdict="reject") + "Thanks!\n"
+    assert reviewer_rating(facts(comment(readable()), comment(trailing)), HEAD) is None
+
+
+def test_visible_verdict_json_beside_a_hidden_block_fails_closed():
+    mixed = _bare("reject") + "\n\n" + readable()
+    assert reviewer_rating(facts(comment(readable()), comment(mixed)), HEAD) is None
+    prose_json = 'Result: {"review": {"verdict": "reject"}}\n\n' + readable()
+    assert reviewer_rating(facts(comment(readable()), comment(prose_json)), HEAD) is None
+
+
+def test_hidden_block_ends_at_the_first_comment_terminator_as_github_renders_it():
+    # GitHub ends the HTML comment at the first `-->`, so this shows people
+    # "**REJECT**" while a last-`-->` reader would see an approve.
+    spoof = readable().replace('"feedback_digest": "d"', '"feedback_digest": "--> **REJECT** <!--"')
+    assert '"--> **REJECT** <!--"' in spoof
+    assert reviewer_rating(facts(comment(readable()), comment(spoof)), HEAD) is None
+    bang = readable().replace('"feedback_digest": "d"', '"feedback_digest": "--!> shown"')
+    assert reviewer_rating(facts(comment(readable()), comment(bang)), HEAD) is None
+
+
+def test_broken_verdict_attempt_never_lets_an_older_approve_stand():
+    for broken in (
+        "Rejecting.\n\n<!-- harbor:review-verdict\n{not json}\n-->",
+        "Rejecting.\n\n<!-- harbor:review-verdict\n" + json.dumps({"summary": "reject"}) + "\n-->",
+        "Rejecting.\n\n<!-- harbor:review-verdict\n" + json.dumps(review(verdict="reject")),  # never closed
+        readable(verdict="reject") + readable(verdict="reject"),
+    ):
+        assert reviewer_rating(facts(comment(readable()), comment(broken)), HEAD) is None, broken
+
+
+def test_marker_mentions_that_are_not_a_verdict_attempt_do_not_stall_the_merge():
+    block = f"<!-- harbor:review-verdict\n{json.dumps(review(verdict='reject'))}\n-->"
+    for prose in (
+        "The reviewer posts `<!-- harbor:review-verdict ... -->`; harbor:review-verdict is the marker.",
+        "> " + block.replace("\n", "\n> "),
+        "Example:\n```\n" + block + "\n```\nand again:\n~~~\n" + block + "\n~~~\n",
+        "Inline " + block,
+    ):
+        assert review_verdict(prose) is None, prose
+        assert reviewer_rating(facts(comment(readable("medium")), comment(prose)), HEAD) == "medium", prose
