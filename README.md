@@ -583,6 +583,174 @@ option. The browser runs in Docker with no worktree or credential mounts.
 Harbor removes it at the end of each invocation and starts a fresh browser
 when the same builder session resumes.
 
+### Dependency installs before each builder turn
+
+A builder cannot reliably install dependencies itself. Claude Code's sandbox
+refuses to write or delete the files it protects (`.gitmodules`, `.idea/`,
+`.vscode/` and so on), even deep inside `node_modules`. So a sandboxed
+`pnpm install` can delete `node_modules` and then fail to write it back
+(`ERR_PNPM_EPERM ... .gitmodules, Operation not permitted`). The worktree then
+cannot run until a person reinstalls outside the sandbox.
+
+This hits a Claude builder with `[builder] sandbox = true`. It also hits a
+Codex builder, whose `workspace-write` sandbox cannot write `~/.npm`, so
+`npm install` fails there. A Claude builder with the Bash sandbox off (the
+default) can install for itself.
+
+Harbor can install instead. This is opt-in per project, in
+`<repo>/.harbor/workflow/workflow.toml`:
+
+```toml
+[builder]
+pre_turn_install = true   # absent or false: off
+```
+
+Without it nothing changes: Harbor runs the project's `install_command` (from
+`pipeline.md`) once, when it creates a worktree, unsandboxed, as before. With
+it, Harbor runs that creation-time install in its install sandbox (below), and
+before each builder turn after that, Claude and Codex alike and only after the
+launch is authorized, it runs the command again when either of these holds:
+
+- a dependency input changed since Harbor's last install. Inputs are matched
+  case-insensitively at any depth: `package.json`, lockfiles, `.npmrc`,
+  `.pnpmfile.cjs`, `.yarnrc(.yml)`, `pyproject.toml`, `requirements*.txt`,
+  `Gemfile(.lock)` and similar, plus `patches/`, the patch files
+  `pnpm.patchedDependencies` names, Yarn's `.yarn/{patches,plugins,releases}`
+  and the command itself;
+- the install output is missing or unfinished, for example no `node_modules`,
+  or no `node_modules/.modules.yaml` after `pnpm`.
+
+Harbor records the hashes per worktree in its own SQLite ledger
+(`dependency_installs`) and logs each check
+(`Harbor: dependencies for <ticket>: ...`). The builder's prompt says what
+Harbor did and tells the builder not to run install commands itself.
+
+**With the opt-in, every install runs in Harbor's install sandbox.** An install runs code that
+the worktree chooses. That includes lifecycle scripts and any file they call,
+`.pnpmfile.cjs`, `.npmrc` settings such as `git=` and `node-options=`, and
+whatever packages it fetches. The builder can edit all of it. Hashing inputs
+cannot prove that this code was reviewed, so Harbor does not try. On macOS it
+runs every install it starts, at worktree creation and before a turn, under its
+own `sandbox-exec` profile, generated per run (`harbor.install_sandbox`):
+
+- **Writes** go only to the worktree, to a package cache private to that
+  worktree (`~/.harbor/install-cache/worktrees/<hash>/`: npm cache, pnpm store,
+  uv, Yarn, bun, node-gyp, corepack), and to a private `TMPDIR`. No two
+  worktrees share a cache, so one ticket's install cannot plant code that
+  another ticket's install runs. The empty npm user config Harbor gives npm is
+  new for every run, read-only and outside every writable path. Playwright,
+  Cypress, Electron and Puppeteer downloads also go to that private cache
+  (`PLAYWRIGHT_BROWSERS_PATH`, `CYPRESS_CACHE_FOLDER`,
+  `ELECTRON_CACHE`, `electron_config_cache`, `PUPPETEER_CACHE_DIR`). Your own
+  `~/Library/Caches` and `~/.cache` are never writable, so an install cannot
+  plant a browser or a node-gyp header that your tools run later. The
+  worktree's `.git` link and the repository's git directory can be neither
+  read nor written, so an install cannot plant git hooks.
+- **Reads** are an allowlist: the worktree, its private cache, system and
+  developer-tool paths (`/System`, `/usr`, `/bin`, `/sbin`, `/private/etc`,
+  `/Library/Developer`, Xcode and similar), only the toolchain directories of
+  `/opt` prefixes (`bin`, `sbin`, `Cellar`, `opt`, `lib`, `include`, `share` and
+  the like, never `etc` or `var`), and Node, Python and
+  package-manager installs. Those are the directories on Harbor's `PATH` (outside
+  `$HOME`, with the prefix above each `bin`; under `$HOME`, only that exact
+  directory, so `~/.cargo/bin` does not open `~/.cargo`) and known
+  version-manager roots under `$HOME`
+  (`.nvm/versions`, `.volta`, `.asdf/installs`, mise, fnm, uv's Pythons,
+  `Library/pnpm`, `.local/bin`, `.bun/bin`, `.pyenv/versions`, `.cargo/bin` and
+  similar). Everything else under `$HOME` is unreadable, including other
+  repositories, shell history, browser data and tool credentials such as
+  `~/.cargo/credentials.toml`. `stat()` works everywhere, so file names and
+  sizes can be probed, but not contents. Credential locations (`~/.ssh`,
+  `~/.config/gh`, `~/.harbor`, `~/.npmrc` and others), the operator's main
+  checkout and Harbor's own code, virtualenv and ledger stay denied even if a
+  `PATH` entry contains them. So do files named `credentials`,
+  `credentials.toml` (and `.json`, `.yml`, `.ini`, ...), `.netrc`, `.pypirc`,
+  `.git-credentials`, `npmrc`, `.npmrc`, `pip.conf`, `pip.ini`, `.yarnrc`,
+  `.yarnrc.yml`, `bunfig.toml` and `auth.toml`, wherever they sit outside the
+  worktree. That includes `~/.cargo/credentials.toml`,
+  `~/.local/share/uv/credentials/`, a Node install's own `etc/npmrc` (nvm,
+  asdf, Homebrew) and a Python install's `pip.conf`. npm gets empty user and
+  global config files instead, and pip gets `PIP_CONFIG_FILE=/dev/null`, so a
+  token in your global npm or pip config does not apply to these installs.
+  `/usr/local/etc` and `/usr/local/var` are closed, except TLS certificates
+  under `etc/openssl*` and `etc/ca-certificates`. Devices are limited to
+  `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/fd` and the
+  install's own `/dev/tty`. Your terminals (`/dev/ttys*`) can be neither read
+  nor written.
+- **Services**: the profile starts from `(deny default)` and imports Apple's
+  `system.sb` for the basics, which grants more system services than Harbor's
+  own list (logging, user lookup, DNS, network configuration and TLS trust).
+  For example, `notifyutil` works. Explicitly denied: the keychain, `open`
+  (LaunchServices), Apple Events (`osascript`), `launchctl submit`, the SSH
+  agent and any other unix socket. Listening is denied too, so an install
+  cannot bind or accept a connection on any port. Host network state
+  (`netstat`) and hardware identity (`system_profiler`) are not readable. The
+  interface list and DNS configuration are, because resolution needs them. It also gets no information about processes outside the
+  sandbox. `launchctl print`, which would show every launchd job's
+  `EnvironmentVariables`, is refused, and so are other processes' command
+  lines (`ps`, `KERN_PROCARGS2`).
+- **Network**: outbound TCP to any host and port, except this machine's own
+  loopback services (`localhost`), which are blocked. LAN hosts, link-local
+  addresses and cloud metadata endpoints (`169.254.169.254`) are reachable. `sandbox-exec` cannot
+  filter by host name, so Harbor cannot limit egress to your registries.
+  Anything the install can read can be sent anywhere. That covers the
+  worktree, the toolchain and system paths above, the worktree's cache, and
+  the environment variables below. Do not put secrets in any of those, such as in a
+  `PATH` directory or in a toolchain directory under `/opt`.
+
+The environment is an allowlist too. Only `PATH`, `HOME`, user and locale
+variables, proxy variables, CA-bundle variables, version-manager roots,
+`npm_config_*`, and `YARN_`, `PNPM_`, `COREPACK_`, `UV_` and `PIP_` variables
+that do not look like secrets pass through. So do the registry tokens
+`NPM_TOKEN` and `NODE_AUTH_TOKEN`. Cloud keys, API tokens, database URLs and
+everything else in Harbor's environment are dropped, as are Harbor's own
+credentials and `SSH_AUTH_SOCK`. What does pass is readable by install scripts
+and can be sent out: registry tokens, `npm_config_*` auth settings, and
+credentials embedded in a proxy URL. Harbor finds the package manager by absolute path on its own `PATH`,
+ignoring relative and worktree entries such as `node_modules/.bin`. It pins
+pnpm to the installed version (`--config.manage-package-manager-versions=false`),
+so a `packageManager` field cannot make it download and run another one.
+
+Install scripts run, because the sandbox contains them. A project can switch
+them off with `[builder] dependency_scripts = "off"` in
+`.harbor/workflow/workflow.toml`. That is a preference, not a security setting.
+
+**What the sandbox changes for installs.** Your registry tokens in `~/.npmrc`
+are not readable. A private registry needs its token in the environment
+(`NPM_TOKEN`, `NODE_AUTH_TOKEN`), referenced from the project's `.npmrc`; such
+a token is visible to install scripts. Dependencies over `git+ssh` do not work,
+because there is no SSH agent and no `~/.ssh`. An install that runs `git` in
+the worktree (`husky install`) cannot. The first sandboxed install downloads
+packages into Harbor's own cache instead of reusing yours. Browsers and
+binaries that a postinstall downloads (Playwright, Cypress, Electron,
+Puppeteer) land in Harbor's private per-worktree cache, not in
+`~/Library/Caches`. A builder that runs them later must install them itself,
+or set the same variable. A toolchain outside `PATH` and outside the known
+version-manager roots is unreadable; put it on Harbor's `PATH`.
+
+**Linux.** There is no install sandbox there. Harbor refuses the pre-turn
+reinstall with a `dependency_install` blocker that says to install by hand, and
+`harbor doctor` reports the opt-in as not working on that host. The
+creation-time install still runs uncontained on the base branch's files, with
+Harbor's credentials removed.
+
+`harbor doctor PROJECT` prints a `Dependency installs:` line that says whether
+the pre-turn reinstall is on and which install sandbox it uses.
+
+If the install fails or is refused, Harbor does not start the turn. The run is
+`blocked` with a `dependency_install` blocker whose evidence is the literal
+error. Rung-0 remediation never acts on that kind. The ladder escalates it
+once, and the wake is not replayed every poll. Fix the cause, then answer the
+blocker (`/answer` or a ticket comment), and Harbor installs again before the
+resumed turn. When a builder itself reports `Cannot find module`, rung 0 runs
+no package manager. With the opt-in it marks the worktree for a reinstall,
+which the resumed turn's sandboxed install performs. Without it, rung 0 reports
+that it could not fix the blocker, and the ladder escalates to you.
+
+`install_command: none` turns off both installs. An unset `install_command` is
+not "none": `harbor start` requires an explicit value, and `WorktreeManager`
+fills in `pnpm install` without one.
+
 ### Claude builder permissions and sandbox
 
 Claude builders default to `auto` permission mode with the Bash sandbox off.
@@ -765,6 +933,8 @@ needs and keeps the delivery instructions opaque.
 | `src/harbor/pr_events.py` | PR-created and external-comment event receipts, risk/comment handoff, and mandatory reply contract. |
 | `src/harbor/unblock.py` | Rung 0 remediation, deterministic capability adapters, bounded restart retry, Terra cite-or-escalate, operator parking, and same-session resume. |
 | `src/harbor/worktree.py` | Fresh `origin/main` worktrees, disk/lock safety, install, and verified-merge cleanup. |
+| `src/harbor/dependencies.py` | The pre-turn reinstall: lockfile hashes in the ledger, install-output checks, credential-free install environment, builder note and blocker. |
+| `src/harbor/install_sandbox.py` | The per-run macOS `sandbox-exec` profile every opted-in Harbor-side install runs in: reads limited to the worktree, system and toolchain paths, writes only to the worktree and Harbor's caches, no git metadata, keychain, LaunchServices, launchd job submission or introspection, or other processes' command lines; outbound TCP open except loopback. |
 | `src/harbor/runner/base.py` | Runner lifecycle, deadlines, result normalization, liveness, and orphan handling. |
 | `src/harbor/runner/codex.py` | Persistent Luna `codex exec`/`resume` in the isolated worktree. |
 | `src/harbor/runner/stream.py` | JSONL event parsing and final run-result extraction. |
@@ -804,6 +974,17 @@ needs and keeps the delivery instructions opaque.
   `dontAsk` the only place they may edit; under `auto` the classifier decides
   other paths). With the Bash sandbox enabled, `allowed_domains` adds approved network hosts and
   `allow_tmp` grants writes to the shared temp directory.
+- The project's `install_command` runs outside the builder sandbox when a
+  worktree is created. With `[builder] pre_turn_install = true` it also runs
+  before a builder turn when the dependency inputs changed or `node_modules`
+  is missing, and on macOS every such install, the creation-time one
+  included, runs in Harbor's own `sandbox-exec` install sandbox. That sandbox reads
+  only the worktree, system and toolchain paths, writes only to the worktree
+  and Harbor's private caches, and has no git metadata, keychain,
+  LaunchServices, launchd job submission or introspection (`launchctl print`)
+  or view of other processes. Its environment is an allowlist. Outbound TCP is
+  open to any host, so what it can read (including registry tokens) can be
+  sent out. On Linux the pre-turn reinstall is refused.
 - A Claude builder with the Bash sandbox enabled can use local ports or the
   iOS Simulator when the project lists them in `[builder] device_proof`. Each of those is a
   path out of the sandbox: adb and simctl reach any host, and with `ios` the

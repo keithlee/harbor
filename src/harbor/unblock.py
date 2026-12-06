@@ -1492,6 +1492,8 @@ class UnblockLadder:
             blocker_value,
             executor=self.remediation_executor,
             cwd=run_repo_value,
+            ledger=getattr(self.db, "connection", None),
+            ledger_lock=getattr(self.db, "_lock", None),
             github_profile=self.github_profile,
             project=str(getattr(self, "workflow_project", "") or ""),
         )
