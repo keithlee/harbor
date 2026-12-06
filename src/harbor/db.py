@@ -338,6 +338,23 @@ def _escalation_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return value
 
 
+def open_escalation_id(connection: sqlite3.Connection, ticket: str, question: str) -> int | None:
+    """The newest open escalation on ``ticket`` asking ``question`` (normalised hash), or ``None``."""
+
+    if not ticket or not str(question or "").strip():
+        return None
+    wanted = _question_hash(question)
+    try:
+        rows = connection.execute(
+            f"SELECT id, question FROM escalations WHERE ticket = ? AND {_EFFECTIVE_ESCALATION_STATUS} = 'open' "
+            "ORDER BY id DESC",
+            (str(ticket),),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    return next((int(row[0]) for row in rows if _question_hash(row[1] or "") == wanted), None)
+
+
 class HarborDB:
     """Thread-safe wrapper around one Harbor SQLite database."""
 
@@ -1225,6 +1242,7 @@ __all__ = [
     "apply_phase7_migration",
     "apply_phase9_migration",
     "open_db",
+    "open_escalation_id",
     "question_hash",
     "ticket_pr_head",
 ]

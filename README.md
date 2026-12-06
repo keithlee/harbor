@@ -510,8 +510,9 @@ human. Each run gets `max_recoveries` attempts, re-checked every
 and at most one fresh session (a new builder session in the same worktree).
 A spent budget escalates once and never loops. First Mate's model is called
 again for a run only when its status, final result or PR head changed since
-the last answered check (a watchdog flag is always shown); an unchanged run is
-skipped without a new `first_mate_recoveries` row. Every action posts a
+the last answered check, or, for a blocked run, its open escalation was
+answered or the workflow config digest changed (a watchdog flag is always
+shown); an unchanged run is skipped without a new `first_mate_recoveries` row. Every action posts a
 `[First Mate recovery]` Linear comment, notifies the operator and is recorded
 in `first_mate_recoveries`. Settings live in `[first_mate]` in `config.toml`.
 

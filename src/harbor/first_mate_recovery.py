@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
-from harbor.db import ticket_pr_head
+from harbor.db import open_escalation_id, ticket_pr_head
 from harbor.runner.quota import runner_identity
 from harbor.ticket_states import is_stopped
 
@@ -212,15 +212,26 @@ def backoff_seconds(settings: Mapping[str, Any], recent: list[dict]) -> float:
     return base * (1, 1, 3, 6)[min(streak, 3)]
 
 
-def fingerprint(connection, ticket: str, status: Any, final_json: Any, activity: Any = None) -> str:
+def fingerprint(connection, ticket: str, status: Any, final_json: Any, activity: Any = None, *,
+                config_digest: str = "") -> str:
     """What First Mate would see of a run: status, final result and PR heads.
 
     A running run also includes its last activity, so a builder that worked
     and then stalled again is a new stall rather than the one already seen.
+    A blocked run also includes the signals that release a run parked on an
+    open question: which escalation (if any) still holds its question open,
+    so an answer is a change, and the workflow config digest.
     """
     status_text = str(status or "").casefold()
+    parked: list[Any] = []
+    if status_text == "blocked":
+        from harbor.unblock import _question
+        final = _final(final_json)
+        blocker = final.get("blocker") if isinstance(final.get("blocker"), dict) else {}
+        question = _question(blocker) or str(final.get("summary") or "")
+        parked = [open_escalation_id(connection, ticket, question), str(config_digest or "")]
     parts = [status_text, str(final_json or ""), str(activity or "") if status_text == "running" else "",
-             ticket_pr_head(connection, ticket)]
+             ticket_pr_head(connection, ticket), *parked]
     return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
 
 
@@ -244,11 +255,13 @@ def mark_checked(connection, case: "Case") -> None:
 
 
 def find_cases(connection, project: str, settings: Mapping[str, Any], *, now: float | None = None,
-               in_scope=None, stopped_states: Iterable[str] = ()) -> list[Case]:
+               in_scope=None, stopped_states: Iterable[str] = (), config_digest: str = "") -> list[Case]:
     """Runs First Mate should look at now (respecting the per-run recheck delay).
 
     ``stopped_states`` names the workflow's extra paused/terminal states
     (``[states]`` in workflow.toml); tickets in them are skipped too.
+    ``config_digest`` is the current workflow config digest; a change to it
+    is a change for a blocked run (see ``fingerprint``).
     """
     initialize(connection)
     now = time.time() if now is None else now
@@ -287,7 +300,8 @@ def find_cases(connection, project: str, settings: Mapping[str, Any], *, now: fl
                              str(final.get("summary") or ""), str(session or ""), str(linear_id or ""), str(title or ""),
                              history(connection, run_id), provider=builder_provider(connection, run_id),
                              parked_for_human=_parked_for_human(final),
-                             fingerprint=fingerprint(connection, ticket, status, final_json, activity))
+                             fingerprint=fingerprint(connection, ticket, status, final_json, activity,
+                                                     config_digest=config_digest))
     for event_id, ticket, payload in connection.execute(
         "SELECT e.id, e.identifier, e.payload_json FROM events e LEFT JOIN first_mate_flags_seen s ON s.event_id = e.id "
         "WHERE e.project = ? AND e.event_type = 'watchdog.flag' AND s.event_id IS NULL ORDER BY e.id", (project,)

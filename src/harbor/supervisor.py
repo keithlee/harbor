@@ -4799,7 +4799,8 @@ class Supervisor:
             settings = workflow.config.get("first_mate", {})
             states = workflow.config.get("states", {})
             cases = recovery.find_cases(connection, self.project, settings, in_scope=self._in_scope,
-                                        stopped_states=configured_stopped_names(states))
+                                        stopped_states=configured_stopped_names(states),
+                                        config_digest=str(getattr(workflow, "digest", "") or ""))
         except Exception as exc:
             self.last_error = f"First Mate monitor: {exc}"
             return

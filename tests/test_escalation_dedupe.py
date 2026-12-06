@@ -402,3 +402,29 @@ def test_find_cases_skips_only_a_run_checked_in_the_same_state(tmp_path):
         assert len(recovery.find_cases(db.connection, "Demo", {"recheck_minutes": 10}, now=later)) == 1
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("change", ["answer", "workflow", "pr_head"])
+def test_parked_run_already_checked_by_first_mate_resumes_once_something_changed(tmp_path, change):
+    # Production order: First Mate looks first and is held as wait; the change
+    # comes later; the next pass must see it and resume.
+    db, supervisor, mate, resumed, escalation = _parked(tmp_path)
+    try:
+        monitor(supervisor)
+        assert resumed == [] and len(mate.prompts) == 1
+        _age_checks(db)
+        monitor(supervisor)
+        assert resumed == [] and len(mate.prompts) == 1  # nothing changed: no model call
+
+        if change == "answer":
+            db.update_escalation(escalation["id"], status="answered")
+        elif change == "workflow":
+            supervisor.dispatcher.workflow = dataclasses.replace(supervisor.dispatcher.workflow, digest="0" * 64)
+        else:
+            _insert_pr(db, "e" * 40)
+        _age_checks(db)
+        monitor(supervisor)
+        assert len(mate.prompts) == 2
+        assert resumed == [(f"run-{TICKET}", RESUME["instruction"])]
+    finally:
+        db.close()
