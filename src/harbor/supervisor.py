@@ -4799,7 +4799,8 @@ class Supervisor:
             settings = workflow.config.get("first_mate", {})
             states = workflow.config.get("states", {})
             cases = recovery.find_cases(connection, self.project, settings, in_scope=self._in_scope,
-                                        stopped_states=configured_stopped_names(states))
+                                        stopped_states=configured_stopped_names(states),
+                                        config_digest=str(getattr(workflow, "digest", "") or ""))
         except Exception as exc:
             self.last_error = f"First Mate monitor: {exc}"
             return
@@ -4842,6 +4843,8 @@ class Supervisor:
             try:
                 try:
                     proposal = recovery.parse(await mate.triage(recovery.build_prompt(case, settings)))
+                    # Only a model that answered has looked at this run state.
+                    recovery.mark_checked(connection, case)
                 except FirstMateQuotaError as exc:
                     # The only case that backs off exponentially (see backoff_seconds).
                     proposal = {"action": "wait", "reason": f"{recovery.USAGE_LIMIT} {exc}"}
@@ -4869,6 +4872,11 @@ class Supervisor:
                         )
                     except Exception as exc:  # an unreadable policy auto-accepts nothing
                         self.last_error = f"First Mate auto-accept: {exc}"
+                parked = self._parked_on_open_question(case, decision)
+                if parked is not None:
+                    decision = {"action": "wait", "instruction": "", "reason": (
+                        f"{case.ticket} is parked on open escalation #{parked.get('id')} with the same question; "
+                        f"no answer, workflow change or new PR head since then (First Mate proposed {decision['action']})")}
                 if decision["action"] == "wait":
                     recovery.record(connection, case, decision)
                     continue
@@ -4883,6 +4891,33 @@ class Supervisor:
             elif isinstance(decision.get("auto_accept"), Mapping):
                 recovery.audit_escalated(self.db, decision, "the ticket was no longer eligible for recovery "
                                          "(held, shelved, closed or superseded) before the builder started")
+
+    def _parked_on_open_question(self, case: Any, decision: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """The open escalation that keeps this blocked run parked, or ``None``.
+
+        A blocked run whose question is already open is resumed again only
+        when something changed since it parked: the escalation was answered
+        (it is then no longer open), the workflow config digest changed, or
+        the ticket's PR head changed.  An auto-accept records an answer, so it
+        is never held here.
+        """
+
+        if (case.status != "blocked" or decision.get("action") not in {"resume", "retry", "fresh_session"}
+                or isinstance(decision.get("auto_accept"), Mapping)):
+            return None
+        finder = getattr(self.db, "parked_unchanged", None) if self.db is not None else None
+        connection = getattr(self.db, "connection", None) if self.db is not None else None
+        if not callable(finder) or connection is None:
+            return None
+        from harbor.db import ticket_pr_head
+        from harbor.unblock import _question
+        question = _question(case.blocker) or case.summary
+        workflow = getattr(self.dispatcher, "workflow", None)
+        try:
+            return finder(case.ticket, question, config_digest=str(getattr(workflow, "digest", "") or ""),
+                          pr_head=ticket_pr_head(connection, case.ticket))
+        except sqlite3.Error:
+            return None  # an unreadable ledger keeps today's behaviour
 
     def _auto_accept_withdrawn(self) -> str:
         """Why auto-accept is off now (policy re-read at launch), or ``""``."""

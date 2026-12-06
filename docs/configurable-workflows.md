@@ -1458,6 +1458,18 @@ Guardrails:
   always escalate.
 - Each run gets `max_recoveries` attempts, re-checked every `recheck_minutes`.
   Only a model usage limit backs off exponentially (30, then 60 minutes).
+- A re-check calls the model only when the run's status, final result or PR
+  head changed since First Mate last answered for it (a running run's last
+  activity counts too; for a blocked run, an answer to its open escalation and
+  a new workflow config digest count too, so a run First Mate already held as
+  `wait` is looked at again once one of them arrives). Unchanged runs are skipped and record nothing; a
+  watchdog flag is always shown, and a failed or quota-limited model call does
+  not count as a check. The last checked state is kept in `first_mate_checks`.
+- A blocked run whose question is already an open escalation on the ticket is
+  not resumed, retried or given a fresh session until something changed since
+  it parked there: an answer, a new workflow config digest, or a new PR head
+  (recorded per escalation in `escalation_parks`). The proposal is recorded as
+  `wait`. An auto-accepted first option records an answer and is not held.
 - A spent budget escalates once and never loops.
 - Recovery instructions match the run's builder provider (from
   `runner_identity`). A Codex builder is told to list agents, close stale

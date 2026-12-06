@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS comment_receipts (
 CREATE UNIQUE INDEX IF NOT EXISTS comment_receipts_issue_comment_idx
     ON comment_receipts(issue_id, comment_id)
     WHERE comment_id IS NOT NULL;
+-- What Harbor observed the last time a builder parked on an open escalation:
+-- the workflow config digest and the ticket's PR heads.  An open question is
+-- resumed automatically only once one of these, or the answer, changes.
+CREATE TABLE IF NOT EXISTS escalation_parks (
+    escalation_id INTEGER PRIMARY KEY,
+    ticket TEXT NOT NULL,
+    config_digest TEXT NOT NULL DEFAULT '',
+    pr_head TEXT NOT NULL DEFAULT '',
+    parked_at TEXT NOT NULL
+);
 """
 
 
@@ -127,6 +137,22 @@ def _question_hash(question: str) -> str:
 
 
 question_hash = _question_hash
+
+
+def ticket_pr_head(connection: sqlite3.Connection, ticket: str) -> str:
+    """The ticket's observed PR heads as one comparable string ("" when none).
+
+    Every PR attached to the ticket counts, in URL order, so a push to any of
+    them, or a newly attached PR, reads as a change.
+    """
+
+    try:
+        rows = connection.execute(
+            "SELECT url, COALESCE(head_sha, '') FROM prs WHERE ticket = ? ORDER BY url", (str(ticket),)
+        ).fetchall()
+    except sqlite3.Error:
+        return ""  # no prs table yet: nothing observed
+    return ";".join(f"{row[0]}@{row[1]}" for row in rows)
 
 
 def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
@@ -310,6 +336,23 @@ def _escalation_row(row: Mapping[str, Any]) -> dict[str, Any]:
         searched = []
     value["searched"] = [str(item) for item in searched] if isinstance(searched, list) else []
     return value
+
+
+def open_escalation_id(connection: sqlite3.Connection, ticket: str, question: str) -> int | None:
+    """The newest open escalation on ``ticket`` asking ``question`` (normalised hash), or ``None``."""
+
+    if not ticket or not str(question or "").strip():
+        return None
+    wanted = _question_hash(question)
+    try:
+        rows = connection.execute(
+            f"SELECT id, question FROM escalations WHERE ticket = ? AND {_EFFECTIVE_ESCALATION_STATUS} = 'open' "
+            "ORDER BY id DESC",
+            (str(ticket),),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    return next((int(row[0]) for row in rows if _question_hash(row[1] or "") == wanted), None)
 
 
 class HarborDB:
@@ -898,6 +941,57 @@ class HarborDB:
             rows = self._connection.execute(query + " ORDER BY id", args).fetchall()
         return [_escalation_row(row) for row in rows]
 
+    def open_escalation_for_question(self, ticket: str, question: str) -> dict[str, Any] | None:
+        """The newest open escalation on ``ticket`` asking ``question``, if any.
+
+        Questions match on their normalised hash (whitespace and case
+        insensitive), the same key the ``resolutions`` table uses.
+        """
+
+        if not ticket or not str(question).strip():
+            return None
+        wanted = _question_hash(question)
+        for row in reversed(self.open_escalations([str(ticket)])):
+            if _question_hash(row.get("question") or "") == wanted:
+                return row
+        return None
+
+    def record_escalation_park(
+        self, escalation_id: int | str, ticket: str, *, config_digest: str = "", pr_head: str = "",
+    ) -> None:
+        """Remember what Harbor observed when a builder parked on this escalation."""
+
+        with self._lock:
+            self._connection.execute(
+                "INSERT INTO escalation_parks(escalation_id, ticket, config_digest, pr_head, parked_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(escalation_id) DO UPDATE SET "
+                "config_digest = excluded.config_digest, pr_head = excluded.pr_head, parked_at = excluded.parked_at",
+                (int(escalation_id), str(ticket), str(config_digest or ""), str(pr_head or ""), _now()),
+            )
+            self._connection.commit()
+
+    def parked_unchanged(
+        self, ticket: str, question: str, *, config_digest: str = "", pr_head: str = "",
+    ) -> dict[str, Any] | None:
+        """The open escalation a blocked run is still parked on, if nothing changed.
+
+        Returns the escalation when ``question`` is open on ``ticket`` and the
+        workflow config digest and PR heads equal those recorded at its last
+        park.  An answer closes the escalation, so it never matches.  A legacy
+        escalation with no park record returns ``None`` (today's behaviour).
+        """
+
+        row = self.open_escalation_for_question(ticket, question)
+        if row is None:
+            return None
+        with self._lock:
+            park = self._connection.execute(
+                "SELECT config_digest, pr_head FROM escalation_parks WHERE escalation_id = ?", (row["id"],)
+            ).fetchone()
+        if park is None or (park[0], park[1]) != (str(config_digest or ""), str(pr_head or "")):
+            return None
+        return row
+
     def update_escalation(
         self,
         escalation_id: int | str,
@@ -1148,5 +1242,7 @@ __all__ = [
     "apply_phase7_migration",
     "apply_phase9_migration",
     "open_db",
+    "open_escalation_id",
     "question_hash",
+    "ticket_pr_head",
 ]
