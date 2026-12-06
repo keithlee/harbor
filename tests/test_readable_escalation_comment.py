@@ -324,3 +324,18 @@ def test_linear_client_update_comment_sends_comment_update():
             await client.aclose()
 
     run(scenario())
+
+
+def test_repeat_of_the_open_question_neither_posts_nor_edits(tmp_path: Path):
+    # The same open question asked again (whitespace and case aside) stays
+    # parked on its escalation: no new row, no new comment and no edit.
+    db = HarborDB(tmp_path / "harbor.db")
+    linear = LinearFake()
+    try:
+        first = park(db, linear)
+        again = park(db, linear, question="  " + QUESTION.upper() + "  ")
+        assert again.escalation["id"] == first.escalation["id"]
+        assert len(linear.comments) == 1 and linear.edits == []
+        assert again.linear_writes == ()
+    finally:
+        db.close()
