@@ -38,7 +38,8 @@
     "blocker": {
       "type": ["object", "null"],
       "additionalProperties": false,
-      "required": ["kind", "question", "options", "recommendation", "recommended_option_index", "evidence"],
+      "required": ["kind", "question", "options", "recommendation", "recommended_option_index", "evidence",
+                   "commands", "cwd"],
       "properties": {
         "kind": {
           "type": "string",
@@ -48,7 +49,8 @@
             "github_transport",
             "ambiguous_ac",
             "missing_proof_capability",
-            "conflicting_instruction"
+            "conflicting_instruction",
+            "permission_blocker"
           ]
         },
         "question": {"type": "string"},
@@ -58,7 +60,9 @@
           "type": ["integer", "null"],
           "description": "Zero-based index into options of the recommended option (0 is the first option); null when there is no recommendation. Always set it when recommending: Harbor reads this index, not the recommendation text, to auto-accept the first option."
         },
-        "evidence": {"type": ["string", "null"]}
+        "evidence": {"type": ["string", "null"]},
+        "commands": {"type": ["array", "null"], "items": {"type": "string"}},
+        "cwd": {"type": ["string", "null"]}
       }
     }
   }

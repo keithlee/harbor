@@ -50,6 +50,9 @@ BLOCKER_KINDS = frozenset(
         "ambiguous_ac",
         "missing_proof_capability",
         "conflicting_instruction",
+        # A command or tool the builder's permissions or sandbox denied; the
+        # blocker names the exact ``commands`` and ``cwd`` Harbor may run.
+        "permission_blocker",
     }
 )
 
@@ -94,7 +97,8 @@ class SpawnObserver:
 SPAWN_OBSERVER: ContextVar[SpawnObserver | None] = ContextVar("harbor_spawn_observer", default=None)
 
 
-BLOCKER_FIELDS = frozenset({"kind", "question", "options", "recommendation", "recommended_option_index", "evidence"})
+BLOCKER_FIELDS = frozenset({"kind", "question", "options", "recommendation", "recommended_option_index", "evidence",
+                            "commands", "cwd"})
 
 
 def resolve_executable(name: str) -> str:
@@ -173,6 +177,12 @@ def validate_result(payload: Any) -> list[str]:
         for key in ("kind", "question", "recommendation", "evidence"):
             if blocker.get(key) is not None and not isinstance(blocker[key], str):
                 errors.append(f"blocker.{key} must be a string")
+        if blocker.get("commands") is not None and (
+            not isinstance(blocker["commands"], list) or not all(isinstance(item, str) for item in blocker["commands"])
+        ):
+            errors.append("blocker.commands must be an array of strings or null")
+        if blocker.get("cwd") is not None and not isinstance(blocker["cwd"], str):
+            errors.append("blocker.cwd must be a string or null")
         unknown = sorted(set(blocker) - BLOCKER_FIELDS)
         if unknown:
             # The schema sets additionalProperties: false; an unexpected key

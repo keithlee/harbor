@@ -497,6 +497,12 @@ A resumed decision stays `resume_pending` until a later successful delivery
 result shows progress. `/status --full` includes stop reason and retry receipts.
 First Mate decisions do not relax PR proof, review or merge gates.
 
+When a sandbox blocks a builder's `git push`, `adb` or `xcrun simctl`, it
+reports a `permission_blocker`. With `[decisions] delegate_permissions = true`,
+Harbor runs those allowlisted commands itself (no shell, no model, no
+credential) and resumes the builder with their output.
+See `docs/configurable-workflows.md` ("Permission blockers").
+
 #### First Mate monitor and recover
 
 Every poll, First Mate reviews runs that are stuck: blocked runs older than

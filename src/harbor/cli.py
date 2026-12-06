@@ -246,6 +246,18 @@ def _builder_environment(config: Any) -> BuilderEnvironment:
     )
 
 
+# An installed workflow keeps its own skill copy, so the launch prompt carries
+# the permission-blocker contract for every project.
+PERMISSION_BLOCKER_INSTRUCTIONS = (
+    "Permission blockers: when your sandbox stops `git push`/`fetch`, adb or `xcrun simctl`, do not ask for wider "
+    "permissions. Finish everything else, then return status `blocked` with `blocker.kind = \"permission_blocker\"`, "
+    "`blocker.commands` (one program each, no `&&`, `|`, `;` or `$`), `blocker.cwd` and the denial as "
+    "`blocker.evidence`. Harbor runs only `git fetch origin`, `git push origin HEAD:refs/heads/harbor/<ticket>`, "
+    "adb device, input, `pull` and `exec-out screencap -p > FILE` commands and `xcrun simctl` screenshots (files "
+    "inside the worktree, never `.git`), never file tools, curl or scripts, and resumes you with their output if the "
+    "project allows it. For every other blocker kind set `commands` and `cwd` to null."
+)
+
 # The builder's provider is chosen per launch (and quota fallback can switch it),
 # after this prompt is rendered, so the child-agent rules name both runtimes.
 CHILD_AGENT_INSTRUCTIONS = (
@@ -322,6 +334,7 @@ def _pipeline_text(config: Any, workflow: Any | None = None) -> str:
             + "Never proceed on a description that is cut off; if this command fails, report a blocker."
             + "\n" + CHILD_AGENT_INSTRUCTIONS
             + " Use the role models and reasoning efforts from the policy's `roles`."
+            + "\n" + PERMISSION_BLOCKER_INSTRUCTIONS
             + "\nMerge authority: the policy's delivery.merge_mode overrides any merge or auto-merge policy in the "
             + "repository's own instructions. When it is \"human\", never merge, enable auto-merge or push to the base branch.")
 
@@ -777,6 +790,24 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
     }
 
 
+def permission_operator(config: Any, workflow: Any, env: Any = None) -> tuple[Any, str]:
+    """Harbor's command executor for permission blockers (off unless ``delegate_permissions``), and a report line."""
+
+    from harbor.permission_delegation import github_operator_env, operator_for
+
+    environ = os.environ if env is None else env
+    enabled = bool(((workflow.config or {}).get("decisions") or {}).get("delegate_permissions", False))
+    github_env: dict[str, str] = {}
+    secret_names: list[str] = []
+    if enabled:
+        github = builder_github(config, workflow, getattr(config, "builder_provider", "codex"), env=environ)
+        github_env = github_operator_env(github["env"], environ)
+        secret_names = [name for name in (github["token_env"], getattr(PipelineProfile.from_project(config),
+                                                                        "github_token_env", None)) if name]
+    return operator_for(enabled=enabled, env=github_env, secret_names=secret_names,
+                        repo=getattr(config, "repo_path", None), base_branch=_pipeline_setting(config, "base_branch", "main"))
+
+
 async def _doctor(project_name: str) -> int:
     try:
         config = get_project(project_name)
@@ -860,6 +891,11 @@ async def _doctor(project_name: str) -> int:
                       f"GitHub helper invocation · read-only {workflow.package}")
         if github["linear_sandbox_warning"]:
             print(f"Linear sandbox access: not added ({github['linear_sandbox_warning']})")
+    try:
+        print(f"Permission delegation: {permission_operator(config, workflow)[1]}")
+    except ValueError as exc:
+        print(f"Permission delegation: invalid ({exc})")
+        scope_ok = False
     if not _doctor_builder_environment(config):
         scope_ok = False
     for line in _device_proof_doctor(config, workflow):
@@ -1105,6 +1141,14 @@ async def _start(
         # ladder silently degrades to rung 0 only.
         from harbor.unblock import UnblockLadder
 
+        operator = None
+        bound_workflow = getattr(production_dispatcher, "workflow", None)
+        if bound_workflow is not None and not read_only:
+            try:
+                operator = permission_operator(config, bound_workflow)[0]
+            except ValueError as exc:
+                print(f"Harbor: warning: permission delegation invalid ({exc}); permission blockers escalate to a "
+                      "person", file=sys.stderr)
         supervisor.unblock_ladder = UnblockLadder(
             db,
             linear=client,
@@ -1117,6 +1161,7 @@ async def _start(
             base_branch=config.base_branch,
             linear_projects=config.linear_project_scope,
             github_profile=profile,
+            operator=operator,
         )
     if getattr(supervisor, "unblock_ladder", None) is not None:
         # Always set, workflow or not: the ladder's audit rows and hook

@@ -151,7 +151,7 @@ model = "gpt-6-luna"
 | --- | --- | --- |
 | `[delivery]` | `merge_mode = "human"` | `workflow_checked` allows merges for `auto_merge_risks` when `pre_merge` readiness passes |
 | `[recovery]` | enabled, 30/120/300 s, 3 attempts | crash retries after an unexpected builder exit |
-| `[decisions]` | `cite_only`, `auto_accept_first_option = true` | how First Mate answers blockers: `human`, `cite_only`, `bounded`; whether a recommended first option is accepted automatically |
+| `[decisions]` | `cite_only`, `auto_accept_first_option = true`, `delegate_permissions = false` | how First Mate answers blockers: `human`, `cite_only`, `bounded`; whether a recommended first option is accepted automatically; whether Harbor runs allowlisted permission-blocked commands itself (below) |
 | `[evidence]` | `ci = "required"`, `feedback = "advisory"` | what readiness gates on |
 | `[cleanup]` | `after_merge` | worktree cleanup after an observed merge |
 | `[hooks.*]` | readiness at `pre_handoff`/`pre_merge`, decision policy at `blocker` | script or skill hooks |
@@ -1678,6 +1678,49 @@ builder's own list of touched paths, and reports it to you. No setup is
 needed. Verified on macOS with Codex CLI 0.170.0's seatbelt (`codex sandbox`)
 against a throwaway repository; the Claude sandbox and Linux were checked
 through the generated settings only.
+
+**Permission blockers (opt-in).** When a sandboxed builder's `git push`,
+`adb` or `xcrun simctl` is denied, it reports `kind = "permission_blocker"`
+with the exact `commands`, a `cwd` and the denial. With `[decisions]
+delegate_permissions = true`, **Harbor runs them itself** if every command is
+on the allowlist (`src/harbor/operator_guard.py`), with no model and no shell.
+The allowlist is `git fetch origin [<branch>]`; exactly
+`git push origin HEAD:refs/heads/harbor/<ticket>`; adb `devices`, `get-state`,
+`get-serialno`, `wait-for-device`, `logcat -d`, `shell screencap`,
+`shell input` (numbers or plain words), `pull <device path> FILE` and
+`exec-out screencap -p > FILE`; and `xcrun simctl list` and
+`io <device> screenshot FILE`. No file tools, curl or scripts are delegated.
+
+- **Files.** Harbor reads no worktree file.
+  - A command writes its `FILE` into a fresh private directory (`mkdtemp`,
+    0700, under `$XDG_STATE_HOME/harbor/permission-runs`, refused unless it is
+    Harbor's own).
+  - Harbor then writes a temp file beside the target through `O_NOFOLLOW`
+    directory descriptors and renames it over the target, so a link swapped in
+    is replaced, never written through.
+  - An existing target must be a regular single-link file outside `.git` and
+    the protected paths. Output over 200 MiB stops the command, and the old
+    file stays.
+- **Race model.** Paths are opened through descriptors at the moment of use,
+  never checked once and trusted later.
+- **Bounds.** Each command runs in its own process group, with stdin
+  `/dev/null` and 1 MiB of output kept. The group is killed on a cap, after 300
+  seconds, and when the command exits.
+- **git.**
+  - git runs through `harbor.safe_git`: git directories are verified and
+    pinned, and hooks, `core.sshCommand`, credential helpers, redirects and the
+    global config are off.
+  - It reaches only the project's configured https URL, with only the project
+    token as an `http.extraheader`.
+  - A repository that rewrites URLs is refused.
+- **Credentials.** A command's environment holds only `PATH`, `HOME`, the
+  user, the locale and the Android and Xcode tool variables. A command that
+  contains or names a credential, or prints the environment, is refused.
+  Everything stored or posted, refusals included, is redacted.
+
+A person decides when a command is off the list, a check fails at run time,
+the same commands ran before, or the ticket has used its 3 runs. Verified on
+macOS with throwaway repositories and a fake `adb`.
 
 ## Verification map
 

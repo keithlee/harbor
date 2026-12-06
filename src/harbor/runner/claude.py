@@ -27,9 +27,17 @@ def validate_claude(executable: str, model: str, effort: str | None) -> None:
     attribution_off()  # fail at startup, not on the first dispatch, when HARBOR_CLAUDE_ATTRIBUTION is invalid
 
 
+# First Mate's Claude Code processes (its tool-less answers and triage) always
+# run in ``auto`` mode, whatever a project sets for its builders with
+# ``[builder] permission_mode``. They get no tools, so the mode grants nothing.
+FIRST_MATE_PERMISSION_MODE = "auto"
+
+
 def claude_read_only(executable: str, model: str, effort: str | None) -> list[str]:
+    """First Mate's answer and triage invocation: no tools at all (read-only), in ``auto`` mode."""
     command = [
         executable, "--print", "--verbose", "--output-format", "stream-json", "--model", model,
+        "--permission-mode", FIRST_MATE_PERMISSION_MODE,
         "--no-session-persistence", "--tools", "", "--strict-mcp-config",
         "--setting-sources", "", "--disable-slash-commands",
     ]

@@ -60,6 +60,9 @@ require_rationale = true
 # high_keywords = []
 # medium_keywords = []
 # low_patterns = []                 # regexes that lower medium to low, never high
+# true: Harbor runs a builder's sandbox-blocked git push/fetch, adb and simctl
+# commands itself (allowlist, no model, no shell); false: a person is asked.
+delegate_permissions = false
 
 [cleanup]
 mode = "after_merge"
