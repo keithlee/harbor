@@ -41,27 +41,64 @@ class _Malformed(Exception):
     """A delivery-identity verdict comment Harbor cannot read unambiguously."""
 
 
-def _verdict(comment, author):
-    """The review object of one delivery-identity verdict comment, or None.
+# The reviewer's readable verdict ends with the exact verdict object in this
+# hidden HTML comment. GitHub does not render it; Harbor reads only it.
+VERDICT_MARKER = 'harbor:review-verdict'
+_VERDICT_BLOCK = re.compile(r'(?:\A|\n)<!--[ \t]*' + re.escape(VERDICT_MARKER) + r'[ \t]*\n?(?P<json>.*?)-->\s*\Z', re.S)
 
-    A comment counts only when its author is the PR's opener and its whole
-    body is a JSON object of the form ``{"review": {...}}``; any other comment
-    is ignored. A ``review`` value that is not an object, or that lacks a
-    string ``head_sha``, raises ``_Malformed``.
+
+def review_verdict(body):
+    """The ``review`` object one comment body carries as a verdict, or None.
+
+    Two forms count:
+
+    - the readable form: any prose, then the verdict object alone inside
+      ``<!-- harbor:review-verdict ... -->`` as the last thing in the body, at
+      the start of a line (so a block quoted with ``>``, fenced in a code block
+      or embedded mid-line is not a verdict);
+    - the older form: the whole body is the verdict object.
+
+    JSON in the visible prose never counts. More than one verdict marker, or a
+    hidden block that is not a JSON object, raises ``_Malformed`` (fail closed).
+    A ``review`` value that is not an object, or that lacks a string
+    ``head_sha``, raises ``_Malformed``.
     """
-    login = comment.get('author')
-    if not isinstance(login, str) or login.casefold() != author.casefold():
-        return None
-    try:
-        data = json.loads(str(comment.get('body') or '').strip())
-    except ValueError:
-        return None
+    text = str(body or '').strip()
+    if text.count(VERDICT_MARKER) > 1:
+        raise _Malformed
+    if VERDICT_MARKER in text:
+        match = _VERDICT_BLOCK.search(text)
+        if match is None:
+            return None
+        try:
+            data = json.loads(match.group('json'))
+        except ValueError:
+            raise _Malformed from None
+        if not isinstance(data, dict):
+            raise _Malformed
+    else:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
     if not isinstance(data, dict) or 'review' not in data:
         return None
     review = data['review']
     if not isinstance(review, dict) or not isinstance(review.get('head_sha'), str):
         raise _Malformed
     return review
+
+
+def _verdict(comment, author):
+    """The review object of one delivery-identity verdict comment, or None.
+
+    A comment counts only when its author is the PR's opener and its body is
+    a verdict (``review_verdict``); any other comment is ignored.
+    """
+    login = comment.get('author')
+    if not isinstance(login, str) or login.casefold() != author.casefold():
+        return None
+    return review_verdict(comment.get('body'))
 
 
 def reviewer_rating(facts, head_sha):

@@ -28,7 +28,24 @@ At `pre_merge` Harbor uses the highest of the Linear floor, the builder's tier a
 counts your rating only from an `approve` verdict comment for the PR's current head, posted by the
 identity that opened the PR. A reject, a stale head, or a missing or invalid `risk` stops an automatic merge.
 
-Post the verdict as a PR comment whose body is exactly that JSON verdict object (no prose around it),
-so the human merger can see it and the controller can count review rounds from the PR.
+Post the verdict as one PR comment that a person can read, in this order:
+
+1. A one-line summary: approve or reject, and the short reviewed commit.
+2. Each acceptance criterion with PASS or FAIL and a one-line reason (a Markdown list or table).
+3. The risk tier (`low`, `medium` or `high`) and its rationale in a sentence or two.
+4. Any blocking findings, briefly.
+5. Last, the exact JSON verdict object inside a hidden HTML comment, starting on its own line:
+
+```
+<!-- harbor:review-verdict
+{"review":{"head_sha":"<full reviewed commit>","verdict":"approve or reject","proof_verified":true,"feedback_digest":"<current readiness feedback_digest>","risk":"low or medium or high","risk_rationale":"<why this tier>"}}
+-->
+```
+
+Harbor reads the verdict only from that hidden block, so GitHub shows people the summary and hides
+the JSON. Put nothing after the block, use the marker once per comment, never put JSON for Harbor
+in the visible text, and keep `-->` out of the JSON strings. The controller counts review rounds
+from these comments. A comment whose whole body is the bare JSON verdict object (the older form)
+still counts.
 
 Obtain feedback_digest from the current `harbor workflow check` result before review. A failed check still reports this digest. New feedback invalidates the previous approval.

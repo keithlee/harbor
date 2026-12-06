@@ -508,7 +508,8 @@ rate risk, and the effective risk is the **highest** of them:
   `<!-- harbor:risk-sha:<current head SHA> -->`.
 - the **reviewer's rating** (`skills/review`), which is also required. The
   reviewer child rates the diff on its own. It does not copy the builder's tier.
-  The rating is the `risk` field of the reviewer's JSON verdict comment.
+  The rating is the `risk` field of the JSON verdict object in the reviewer's
+  verdict comment.
 
 ```markdown
 ## Risk Analysis
@@ -517,13 +518,33 @@ Rationale: documentation-only change; reverting is one commit.
 <!-- harbor:risk-sha:0123456789abcdef0123456789abcdef01234567 -->
 ```
 
-```json
+The reviewer's verdict comment is written for people: a short summary,
+PASS/FAIL for each acceptance criterion, and the risk tier with its rationale.
+It ends with the exact verdict object inside a hidden HTML comment, which
+GitHub does not render:
+
+```markdown
+**Review: approve** for `0123456`
+
+- AC1 Export button moves to the overflow menu: PASS
+- AC2 Screenshot proof renders: PASS
+
+**Risk: low** because the change is docs only and reverts in one commit.
+
+<!-- harbor:review-verdict
 {"review":{"head_sha":"0123456789abcdef0123456789abcdef01234567","verdict":"approve","proof_verified":true,"feedback_digest":"…","risk":"low","risk_rationale":"docs only; one-commit revert"}}
+-->
 ```
 
 Harbor counts a reviewer verdict only when all of these hold:
 
-- it is a PR conversation comment whose whole body is that JSON object;
+- it is a PR conversation comment whose verdict object is either in a
+  `<!-- harbor:review-verdict ... -->` block that starts its own line and ends
+  the comment, or is the comment's whole body (the older format, still
+  accepted so earlier PRs keep working). JSON in the visible text, and a block
+  that is quoted with `>`, fenced in a code block, or followed by more text,
+  never counts. A comment with the marker more than once, or with a block that
+  is not a JSON object, makes the risk unknown;
 - its author is the GitHub login that opened the PR (the delivery identity);
 - its `head_sha` is the PR's current head.
 
@@ -1391,7 +1412,9 @@ both providers:
 - Both providers stop after three failed review rounds. The count is the
   larger of the rounds the builder counted in its session and the rounds on
   the PR, so the limit holds across a fresh session. The review skill posts
-  its exact JSON verdict object as a PR comment. Each such comment with
+  a readable verdict comment that carries its exact JSON verdict object in a
+  hidden `<!-- harbor:review-verdict ... -->` block (older comments are the
+  bare JSON object). Each such comment with
   `"verdict": "reject"` is one failed round, even when it rejects the same
   head again (for example after a fix failed to push). Only comments whose
   `head_sha` is a commit on the PR count. Other comments, such as a human
