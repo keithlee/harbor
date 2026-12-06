@@ -78,7 +78,10 @@ def test_low_risk_ticket_is_unblocked_reworked_three_times_and_merged(play):
     assert len({row[0] for row in db.connection.execute("SELECT id FROM runs WHERE ticket=?", (TICKET,))}) == 1
 
     # Three rounds, one per channel Harbor watches, each a real commit on the PR branch.
-    assert mock.builder.rounds == MAX_ROUNDS
+    # The builder acts only on feedback Harbor's instruction names, so each round is a detection by Harbor.
+    assert mock.builder.rounds == MAX_ROUNDS and mock.builder.round_channels == ["github", "linear", "github"]
+    kinds = [row[0] for row in db.connection.execute("SELECT kind FROM reengagement_events WHERE ticket=?", (TICKET,))]
+    assert "linear-comment" in kinds, kinds
     assert mock.main_log()[:4] == [
         f"{TICKET}: address feedback, round 3", f"{TICKET}: address feedback, round 2",
         f"{TICKET}: address feedback, round 1", f"{TICKET}: add the banner",

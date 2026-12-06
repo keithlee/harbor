@@ -257,7 +257,7 @@ class Builder:
         self.turns = 0
         self.rounds = 0
         self.gate_reasons: list[str] = []
-        self.replied_linear: set[str] = set()
+        self.round_channels: list[str] = []  # which channel's feedback each round answered
 
     def _commit_and_push(self, worktree: Path, line: str, message: str) -> str:
         with (worktree / "banner.txt").open("a", encoding="utf-8") as handle:
@@ -276,11 +276,13 @@ class Builder:
         # Harbor names a marker in the instruction and again in its handoff reminder.
         for marker in dict.fromkeys(re.findall(r"<!-- harbor:reply:.*? -->", prompt)):
             found.append((kind, marker))
+        # Linear feedback is acted on only when Harbor's instruction names that comment,
+        # so a Harbor that stops detecting Linear comments leaves it unanswered.
+        named = re.search(r'<untrusted-linear-comment>.*?\bid="([^"]+)"', prompt, re.S)
         raw = self.world.issues[TICKET]
         humans = {c["id"] for c in raw["comments"]["nodes"] if c["user"]["name"] == "owner"}
         for item in pending_linear_feedback(raw):
-            if item["id"] in humans and item["id"] not in self.replied_linear:
-                self.replied_linear.add(item["id"])
+            if named and item["id"] == named.group(1) and item["id"] in humans:
                 found.append(("linear", item["marker"]))
         return found
 
@@ -315,6 +317,7 @@ class Builder:
                     "options": [], "recommendation": None, "recommended_option_index": None,
                     "evidence": f"{self.rounds} fix commits were pushed for feedback"})
             self.rounds += 1
+            self.round_channels.append(channel)
             head = self._commit_and_push(worktree, f"round {self.rounds}", f"{TICKET}: address feedback, round {self.rounds}")
             world.push(head)
             world.write_risk("low")
