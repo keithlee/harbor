@@ -508,8 +508,7 @@ rate risk, and the effective risk is the **highest** of them:
   `<!-- harbor:risk-sha:<current head SHA> -->`.
 - the **reviewer's rating** (`skills/review`), which is also required. The
   reviewer child rates the diff on its own. It does not copy the builder's tier.
-  The rating is the `risk` field of the JSON verdict object in the reviewer's
-  verdict comment.
+  The rating is the `risk` field of the reviewer's JSON verdict comment.
 
 ```markdown
 ## Risk Analysis
@@ -518,38 +517,21 @@ Rationale: documentation-only change; reverting is one commit.
 <!-- harbor:risk-sha:0123456789abcdef0123456789abcdef01234567 -->
 ```
 
-The reviewer's verdict comment is written for people: a short summary,
-PASS/FAIL for each acceptance criterion, and the risk tier with its rationale.
-It ends with the exact verdict object inside a hidden HTML comment, which
-GitHub does not render:
+The reviewer posts two PR comments. The first is a readable review for
+people: per-criterion PASS/FAIL with evidence, findings, and the risk tier with
+its rationale, in plain Markdown with no JSON. Harbor never parses it. The
+second is the verdict, whose whole body is the JSON object with only the
+required fields:
 
-```markdown
-**Review: approve** for `0123456`
-
-- AC1 Export button moves to the overflow menu: PASS
-- AC2 Screenshot proof renders: PASS
-
-**Risk: low** because the change is docs only and reverts in one commit.
-
-<!-- harbor:review-verdict
+```json
 {"review":{"head_sha":"0123456789abcdef0123456789abcdef01234567","verdict":"approve","proof_verified":true,"feedback_digest":"…","risk":"low","risk_rationale":"docs only; one-commit revert"}}
--->
 ```
+
+Only the verdict comment counts, and the two comments must agree.
 
 Harbor counts a reviewer verdict only when all of these hold:
 
-- it is a PR conversation comment that is a readable verdict: its whole body
-  is the JSON verdict object (the older format, still accepted so earlier PRs
-  keep working, and checked first), or a line outside any fenced code block
-  starts with `<!-- harbor:review-verdict` (no indentation, no `>` quote).
-  Any other mention of the marker text, in prose, mid-line, quoted or in a
-  code block, is ordinary text and is ignored. A readable verdict counts only
-  when Harbor reads it exactly as GitHub shows it: one marker line per comment,
-  the hidden comment ends at the first `-->` and contains no `--!>`, nothing
-  but whitespace follows it, the visible text has no `"review":` or
-  `"verdict":` JSON key, and the hidden text is a JSON object with a `review`
-  key. Any other readable verdict makes the risk unknown (fail closed), so a
-  broken or ambiguous reject can never let an earlier approval stand;
+- it is a PR conversation comment whose whole body is that JSON object;
 - its author is the GitHub login that opened the PR (the delivery identity);
 - its `head_sha` is the PR's current head.
 
@@ -1417,9 +1399,8 @@ both providers:
 - Both providers stop after three failed review rounds. The count is the
   larger of the rounds the builder counted in its session and the rounds on
   the PR, so the limit holds across a fresh session. The review skill posts
-  a readable verdict comment that carries its exact JSON verdict object in a
-  hidden `<!-- harbor:review-verdict ... -->` block (older comments are the
-  bare JSON object). Each such comment with
+  a readable review comment and then its exact JSON verdict object as a
+  separate PR comment; only the JSON verdict comments count. Each such comment with
   `"verdict": "reject"` is one failed round, even when it rejects the same
   head again (for example after a fix failed to push). Only comments whose
   `head_sha` is a commit on the PR count. Other comments, such as a human

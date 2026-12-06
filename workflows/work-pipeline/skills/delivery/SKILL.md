@@ -48,10 +48,9 @@ the implementor.
    the current PR head and the previous implementor's report); stop after three failed rounds and
    report a blocker. The count is the larger of the rounds you counted in this session and the
    rounds on the PR, so it survives a fresh session. On the PR, each reviewer JSON verdict comment with
-   `"verdict": "reject"` is one failed round, even when it rejects the same head again. The verdict
-   object is in the comment's hidden `<!-- harbor:review-verdict ... -->` block, or is the whole body
-   in older comments; read only that object, never JSON in the visible prose. Count only
-   comments whose `head_sha` is a commit on the PR, and ignore every other comment, such as a human "FAIL".
+   `"verdict": "reject"` is one failed round, even when it rejects the same head again. Count only
+   comments whose `head_sha` is a commit on the PR, and ignore every other comment, such as a human "FAIL"
+   or the reviewer's readable review comment that comes before each JSON verdict.
 4. Risk: add the `## Risk Analysis` section to the PR body (`skills/risk`).
 5. Hand off: run `harbor workflow check --ticket IDENTIFIER --event pre_handoff`, reply to the
    `linear_feedback` it returns, then move the ticket to review.
