@@ -1179,7 +1179,63 @@ class UnblockLadder:
             # Older embedded ledgers predate escalation state; keep their
             # audit row rather than failing the ladder.
             kwargs.update({"status": status, "reason": reason or None, "searched": list(searched)})
-        return method(ticket_id, run_id or None, kind, question, rung, **kwargs)
+        escalation = method(ticket_id, run_id or None, kind, question, rung, **kwargs)
+        if status == "open":
+            self._record_park(ticket_id, escalation)
+        return escalation
+
+    def _config_digest(self) -> str:
+        """The current workflow config digest, or ``""`` without a readable workflow."""
+
+        workflow = getattr(self, "workflow", None)
+        if workflow is None:
+            return ""
+        try:
+            reload = getattr(workflow, "reload", None)
+            if callable(reload):
+                workflow = self.workflow = reload()
+        except (OSError, ValueError):
+            return ""
+        return str(getattr(workflow, "digest", "") or "")
+
+    def _record_park(self, ticket_id: str, escalation: Mapping[str, Any] | None) -> None:
+        """Remember the config digest and PR heads a builder parked on (see ``parked_unchanged``)."""
+
+        escalation_id = _value(escalation, "id", default=None) if isinstance(escalation, Mapping) else None
+        recorder = getattr(self.db, "record_escalation_park", None) if self.db is not None else None
+        connection = getattr(self.db, "connection", None) if self.db is not None else None
+        if escalation_id is None or not ticket_id or not callable(recorder):
+            return
+        from harbor.db import ticket_pr_head
+        pr_head = ticket_pr_head(connection, ticket_id) if connection is not None else ""
+        recorder(escalation_id, ticket_id, config_digest=self._config_digest(), pr_head=pr_head)
+
+    def _open_repeat(self, ticket_id: str, question: str) -> Mapping[str, Any] | None:
+        """The open escalation on this ticket that already asks ``question``."""
+
+        finder = getattr(self.db, "open_escalation_for_question", None) if self.db is not None else None
+        if not ticket_id or not callable(finder):
+            return None
+        return finder(ticket_id, question)
+
+    def _park_repeat(
+        self, ticket_id: str, run_id: str, kind: str, question: str, escalation: Mapping[str, Any],
+    ) -> UnblockResult:
+        """Keep a builder that re-asked an open question parked on that escalation.
+
+        The operator already has this question (row, comment and
+        notification), so Harbor records, comments, notifies and resumes
+        nothing.  It only refreshes what the builder parked on, so a later
+        resume needs an answer, a workflow change or a new PR head.
+        """
+
+        self._record_park(ticket_id, escalation)
+        escalation_id = _value(escalation, "id", default=None)
+        return UnblockResult(
+            ticket_id, run_id, kind, question, int(_value(escalation, "rung_resolved", default=2) or 2), "park", False,
+            reason=f"the same question is already open as escalation #{escalation_id}; not escalated again",
+            escalation=dict(escalation),
+        )
 
     def _mark_notified(self, escalation: Mapping[str, Any] | None) -> None:
         escalation_id = _value(escalation, "id", default=None) if isinstance(escalation, Mapping) else None
@@ -1385,6 +1441,12 @@ class UnblockLadder:
         run_repo_value = _value(run, "worktree", "cwd", default=None)
         run_repo = Path(str(run_repo_value)) if run_repo_value else None
         authority_repo = run_repo if run_repo is not None and run_repo.is_dir() else self.repo_path
+
+        # A builder that blocks again on a question the operator already has
+        # open must not open, comment, notify or resume anything new.
+        repeat = self._open_repeat(ticket_id, question)
+        if repeat is not None:
+            return self._park_repeat(ticket_id, run_id, kind, question, repeat)
 
         # Whether Harbor itself observed the worktree's changed paths.  Without
         # that observation protection is unknown, and auto-accept fails closed.
