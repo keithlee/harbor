@@ -5,6 +5,7 @@ Run ``uv run pytest tests/test_ticket_lifecycle_e2e.py -s`` to print the timelin
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -82,6 +83,14 @@ def test_low_risk_ticket_is_unblocked_reworked_three_times_and_merged(play):
     assert mock.builder.rounds == MAX_ROUNDS and mock.builder.round_channels == ["github", "linear", "github"]
     kinds = [row[0] for row in db.connection.execute("SELECT kind FROM reengagement_events WHERE ticket=?", (TICKET,))]
     assert "linear-comment" in kinds, kinds
+    # The builder answers on Linear with `harbor linear comment`, which receipts its reply,
+    # so Harbor re-engages it for the owner's comment and never for its own reply.
+    woken_for = [json.loads(row[0])["comment"]["id"] for row in db.connection.execute(
+        "SELECT payload_json FROM reengagement_events WHERE ticket=? AND kind='linear-comment'", (TICKET,))]
+    builder_replies = [c["id"] for c in world.issues[TICKET]["comments"]["nodes"] if c["user"]["name"] == "builder"]
+    assert builder_replies and not set(woken_for) & set(builder_replies), (woken_for, builder_replies)
+    assert woken_for == [c["id"] for c in world.issues[TICKET]["comments"]["nodes"] if c["user"]["name"] == "owner"]
+    assert sum("resumes the builder: a Linear comment" in line for line in world.timeline) == 1, world.timeline
     assert mock.main_log()[:4] == [
         f"{TICKET}: address feedback, round 3", f"{TICKET}: address feedback, round 2",
         f"{TICKET}: address feedback, round 1", f"{TICKET}: add the banner",

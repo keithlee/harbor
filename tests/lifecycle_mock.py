@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from harbor.cli import build_parser
+from harbor.cli import _async_main as harbor_cli, build_parser
 from harbor.config.profile import PipelineProfile
 from harbor.config.projects import ProjectConfig
 from harbor.config.workflow import load_workflow
@@ -214,6 +214,35 @@ class World:
 
         return MockLinear
 
+    def builder_linear_client(self) -> type:
+        """The Linear transport behind the builder's ``harbor linear comment``.
+
+        It answers ``commentCreate`` in Linear's shape, so the real command
+        sees the created comment's id exactly as it would in production.
+        """
+
+        world = self
+
+        class BuilderLinear:
+            token = "mock-linear-key"
+
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+            async def create_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+                assert issue_id == TICKET, issue_id
+                stamp = world.now()
+                comment = {"id": world._id("lc"), "body": body, "createdAt": stamp, "updatedAt": stamp,
+                           "user": {"id": "user-builder", "name": "builder"}}
+                world.issues[TICKET]["comments"]["nodes"].append(comment)
+                world.issues[TICKET]["updatedAt"] = stamp
+                return {"success": True, "comment": {"id": comment["id"], "body": body, "createdAt": stamp}}
+
+            async def close(self) -> None:
+                pass
+
+        return BuilderLinear
+
     def github_client(self) -> type:
         world = self
 
@@ -286,6 +315,15 @@ class Builder:
                 found.append(("linear", item["marker"]))
         return found
 
+    async def linear_reply(self, body: str) -> None:
+        """Reply on Linear the way a real builder does: ``harbor linear comment``."""
+
+        args = build_parser().parse_args(["linear", "comment", TICKET, "--body", body])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = await harbor_cli(args)
+        assert code == 0 and err.getvalue() == "", (code, out.getvalue(), err.getvalue())
+
     async def turn(self, request: dict[str, Any]) -> dict[str, Any]:
         self.turns += 1
         world, prompt, worktree = self.world, request["prompt"], Path(request["cwd"])
@@ -325,7 +363,7 @@ class Builder:
             if channel == "github":
                 world.github_comment(f"Fixed in {head[:7]}.\n{marker}", author=DELIVERY, association="OWNER", log=False)
             else:
-                world.linear_comment(f"Fixed in {head[:7]}.\n{marker}", author="builder", log=False)
+                await self.linear_reply(f"Fixed in {head[:7]}.\n{marker}")
             world.post_verdict(self.reviewer_risk)
         ready, reason = await self.mock.merge_gate()
         self.gate_reasons.append(reason)
@@ -385,6 +423,9 @@ class Mock:
         monkeypatch.setattr("harbor.clients.github.GitHubClient", github_class)
         # The gate fetches the PR's commits from GitHub to look for a [builder] sandbox edit.
         monkeypatch.setattr("harbor.device_proof.builder_sandbox_change", lambda *args, **kwargs: False)
+        # The builder's `harbor linear comment` runs the real command against this ledger.
+        monkeypatch.setattr("harbor.cli.LinearClient", self.world.builder_linear_client())
+        monkeypatch.setenv("HARBOR_DB_PATH", str(self.db_path))
 
         linear = linear_class()
         processor = PREventProcessor(db, project=PROJECT, profile=profile)
