@@ -14,6 +14,7 @@ Cases come from two sources:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -22,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from harbor.db import ticket_pr_head
 from harbor.runner.quota import runner_identity
 from harbor.ticket_states import is_stopped
 
@@ -101,6 +103,10 @@ def initialize(connection) -> None:
         )"""
     )
     connection.execute("CREATE TABLE IF NOT EXISTS first_mate_flags_seen (event_id INTEGER PRIMARY KEY)")
+    # The run state First Mate last looked at, per run (see ``fingerprint``).
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS first_mate_checks (run_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, at REAL NOT NULL)"
+    )
 
 
 @dataclass
@@ -121,6 +127,7 @@ class Case:
     flag_ids: list = field(default_factory=list)  # every pending watchdog flag folded into this case
     provider: str = ""  # the run's recorded builder provider (normally "codex" or "claude"); "" when unknown
     parked_for_human: bool = False  # the final was parked waiting on a human merge
+    fingerprint: str = ""  # the run's status, final result and PR heads when found (see ``fingerprint``)
 
     @property
     def attempts(self) -> int:
@@ -205,6 +212,37 @@ def backoff_seconds(settings: Mapping[str, Any], recent: list[dict]) -> float:
     return base * (1, 1, 3, 6)[min(streak, 3)]
 
 
+def fingerprint(connection, ticket: str, status: Any, final_json: Any, activity: Any = None) -> str:
+    """What First Mate would see of a run: status, final result and PR heads.
+
+    A running run also includes its last activity, so a builder that worked
+    and then stalled again is a new stall rather than the one already seen.
+    """
+    status_text = str(status or "").casefold()
+    parts = [status_text, str(final_json or ""), str(activity or "") if status_text == "running" else "",
+             ticket_pr_head(connection, ticket)]
+    return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+
+
+def last_checked(connection, run_id: str) -> str | None:
+    initialize(connection)
+    row = connection.execute("SELECT fingerprint FROM first_mate_checks WHERE run_id=?", (run_id,)).fetchone()
+    return str(row[0]) if row else None
+
+
+def mark_checked(connection, case: "Case") -> None:
+    """Record that First Mate's model looked at the run in this state."""
+    if not case.fingerprint:
+        return
+    initialize(connection)
+    with connection:
+        connection.execute(
+            "INSERT INTO first_mate_checks(run_id, fingerprint, at) VALUES (?,?,?) "
+            "ON CONFLICT(run_id) DO UPDATE SET fingerprint=excluded.fingerprint, at=excluded.at",
+            (case.run_id, case.fingerprint, time.time()),
+        )
+
+
 def find_cases(connection, project: str, settings: Mapping[str, Any], *, now: float | None = None,
                in_scope=None, stopped_states: Iterable[str] = ()) -> list[Case]:
     """Runs First Mate should look at now (respecting the per-run recheck delay).
@@ -248,7 +286,8 @@ def find_cases(connection, project: str, settings: Mapping[str, Any], *, now: fl
         cases[run_id] = Case(project, ticket, run_id, trigger, status, blocker,
                              str(final.get("summary") or ""), str(session or ""), str(linear_id or ""), str(title or ""),
                              history(connection, run_id), provider=builder_provider(connection, run_id),
-                             parked_for_human=_parked_for_human(final))
+                             parked_for_human=_parked_for_human(final),
+                             fingerprint=fingerprint(connection, ticket, status, final_json, activity))
     for event_id, ticket, payload in connection.execute(
         "SELECT e.id, e.identifier, e.payload_json FROM events e LEFT JOIN first_mate_flags_seen s ON s.event_id = e.id "
         "WHERE e.project = ? AND e.event_type = 'watchdog.flag' AND s.event_id IS NULL ORDER BY e.id", (project,)
@@ -283,6 +322,11 @@ def find_cases(connection, project: str, settings: Mapping[str, Any], *, now: fl
     for case in cases.values():
         last = case.history[-1]["at"] if case.history else None
         if case.flag_id is None and last is not None and now - last < backoff_seconds(settings, case.history):
+            continue
+        if case.flag_id is None and case.fingerprint and last_checked(connection, case.run_id) == case.fingerprint:
+            # Nothing about the run changed since First Mate last looked at it:
+            # asking again would only spend a model call (a watchdog flag is new
+            # information and is always shown).
             continue
         ready.append(case)
     return ready
