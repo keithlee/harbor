@@ -1589,8 +1589,8 @@ class UnblockLadder:
             )
 
         # Rung 2 is the first point where Harbor parks the ticket, comments on
-        # Linear, and pages the operator.  The reason includes every source it
-        # checked so an operator can answer without repeating the search.
+        # Linear, and pages the operator.  The ledger row keeps the reason and
+        # every source it checked (``/why``); the comment stays readable.
         searched = triage_result.searched
         reason = triage_result.reason or "no authoritative answer found"
         # Record before any external write or notification: the row's id is
