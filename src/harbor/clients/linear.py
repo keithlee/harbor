@@ -91,6 +91,15 @@ mutation HarborComment($issueId: String!, $body: String!) {
 }
 """
 
+LINEAR_COMMENT_UPDATE_MUTATION = """
+mutation HarborCommentUpdate($id: String!, $body: String!) {
+  commentUpdate(id: $id, input: {body: $body}) {
+    success
+    comment { id body updatedAt }
+  }
+}
+"""
+
 LINEAR_STATE_MUTATION = """
 mutation HarborProgress($issueId: String!, $stateId: String!) {
   issueUpdate(id: $issueId, input: {stateId: $stateId}) {
@@ -491,6 +500,28 @@ class LinearClient:
 
     post_comment = create_comment
     add_comment = create_comment
+
+    async def update_comment(self, comment_id: str, body: str) -> dict[str, Any]:
+        """Replace the body of one existing Linear comment and return the API payload.
+
+        Like ``create_comment`` it performs exactly one request.  A deleted
+        comment, a GraphQL error or ``success: false`` raises
+        ``LinearClientError`` so the caller can fall back to a new comment.
+        """
+
+        comment = str(comment_id).strip()
+        text = str(body)
+        if not comment:
+            raise ValueError("Linear comment id is required")
+        if not text.strip():
+            raise ValueError("Linear comment body is required")
+        data = await self._post(LINEAR_COMMENT_UPDATE_MUTATION, {"id": comment, "body": text})
+        result = data.get("commentUpdate")
+        if not isinstance(result, dict):
+            raise LinearClientError("Linear comment update response was malformed")
+        if result.get("success") is False:
+            raise LinearClientError("Linear comment was not updated")
+        return result
 
     async def create_comment_once(
         self,
