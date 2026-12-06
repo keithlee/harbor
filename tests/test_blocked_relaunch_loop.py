@@ -231,7 +231,7 @@ def test_blocked_waiting_on_human_is_not_relaunched_each_poll(tmp_path: Path) ->
             await _poll_and_settle(supervisor)
             assert _launches(tmp_path) == 1
             assert _escalations(db) == [("env_blocker", "open")], supervisor.last_error
-            assert len(linear.posted) == 1 and linear.posted[0].startswith("[harbor] Blocked SAMPLE-7")
+            assert len(linear.posted) == 1 and linear.posted[0].startswith("**SAMPLE-7 is blocked and needs your answer")
 
             # Nothing new except Harbor's own block comment: no relaunch and
             # no superseding escalation for the same question.

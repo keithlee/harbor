@@ -64,7 +64,8 @@ def render(
     under the recommendation (for example why Harbor did not apply it).
     """
 
-    lines = [f"**{ticket_id} is blocked and needs your answer.**", "", f"**Question:** {question.strip()}"]
+    label = f" (escalation #{escalation_id})" if escalation_id is not None else ""
+    lines = [f"**{ticket_id} is blocked and needs your answer{label}.**", "", f"**Question:** {question.strip()}"]
     options = _options(blocker)
     if options:
         lines += ["", "**Options:**", *(f"{number}. {option}" for number, option in enumerate(options, start=1))]
