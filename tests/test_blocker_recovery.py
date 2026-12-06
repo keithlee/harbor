@@ -291,7 +291,11 @@ def test_committed_protected_path_parks_with_full_context(tmp_path):
     result = asyncio.run(ladder.handle({"identifier":"MOCK-5", "id":"uuid-5"}, {"id":"retained-5", "worktree":str(repo)},
                                       {"blocker":{"kind":"product_decision", "question":"Which option?", "options":["A","B"], "recommendation":"A", "evidence":"Partial auth code committed"}}))
     assert not result.resumed and result.reason == "protected path"
-    assert comments and all(word in comments[0] for word in ["Options:","Recommendation:","Evidence:","Prior attempts:"])
+    assert comments and all(word in comments[0] for word in ["**Options:**","**Recommended:**","**Evidence:**"])
+    # The reason and prior attempts are in the ledger (`/why`), not the comment.
+    from harbor.escalation_comment import explain
+    details = explain(db, str(result.escalation["id"]))
+    assert "Reason: protected path" in details and "Prior attempts:" in details
     db.close()
 
 

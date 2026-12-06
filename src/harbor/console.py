@@ -254,7 +254,7 @@ class Console:
     def help_text(self) -> str:
         return (
             "/status [--full]  /pause [reason]  /hold on|off <ticket>  /resume  "
-            "/answer <escalation-id> <answer>  /retry <ticket>  "
+            "/answer <escalation-id> <answer>  /why <escalation-id>  /retry <ticket>  "
             "/kill [run-id]  /exit  /help"
         )
 
@@ -528,6 +528,12 @@ class Console:
                 return f"Harbor: answer not recorded: {exc}"
             resumed = " · same builder resume queued" if result.get("queued") else " · same builder resumed" if result.get("resumed") else " · builder session not available"
             return f"Harbor: answer recorded for escalation {escalation_id}{resumed}"
+        if command == "/why":
+            if not argument.strip():
+                return "Usage: /why <escalation-id> (ids are listed by /status)"
+            from harbor.escalation_comment import explain
+
+            return explain(getattr(self.supervisor, "db", None), argument.strip())
         if command == "/retry":
             identifier = argument.strip()
             if not identifier:
