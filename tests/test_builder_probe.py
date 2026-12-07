@@ -696,3 +696,38 @@ def test_the_cache_misses_when_a_pipeline_file_github_setting_changes(tmp_path, 
     pipeline.write_text(pipeline.read_text() + line + "\n")
     assert "(cached)" not in _gate(project.config, workflow, project.db_path)
     assert len(runs) == 2
+
+
+def test_a_hanging_device_command_fails_its_own_check_promptly(tmp_path, monkeypatch) -> None:
+    import time
+    pidfile = tmp_path / "adb.pid"
+    fake = tmp_path / "fakebin" / "adb"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 600\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("harbor.device_boot.prepare_devices", lambda platforms: [])
+    monkeypatch.setattr(builder_probe, "CHECK_TIMEOUT_SECONDS", 2.0, raising=False)
+    monkeypatch.setattr(builder_probe, "PROBE_DEADLINE_SECONDS", 40.0)  # bounds the run without the fix
+    project = Project(tmp_path, monkeypatch, provider="claude", workflow='[builder]\ndevice_proof = ["android"]\n')
+    began = time.monotonic()
+    report = project.probe()
+    assert time.monotonic() - began < 30, report.lines()
+    assert failed(report) == ["device:android"], report.lines()
+    assert "adb timed out after 2s" in check(report, "device:android").detail
+    assert check(report, "device:android").fix.startswith("[builder] device_proof android")
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+    assert_clean(project)
+
+
+def test_a_turn_that_ends_early_names_the_first_unreported_check(tmp_path) -> None:
+    (tmp_path / ".harbor-probe").mkdir()
+    (tmp_path / ".harbor-probe" / "result.tsv.tmp").write_text(
+        "HARBOR-PROBE\tharbor\tok\t/bin/harbor\nHARBOR-PROBE\tgithub\tok\tskipped\n")
+    result = SimpleNamespace(status="failed", error="deadline exceeded", summary="")
+    checks = builder_probe._checks(tmp_path, result, "claude", (), {}, (), ("android",))
+    assert [(c.name, c.ok) for c in checks] == [
+        ("launch", True), ("harbor", True), ("github", True), ("edit", False), ("device:android", False)]
+    assert "deadline exceeded" in checks[3].detail and checks[3].fix == builder_probe.fix_for("edit", "claude")
+    assert checks[4].detail == "not reached" and checks[4].fix.startswith("[builder] device_proof android")

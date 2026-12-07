@@ -1,23 +1,10 @@
 """``harbor doctor PROJECT --probe``: launch the real builder once and check its environment.
 
-A sandbox or permission problem otherwise shows up mid-ticket, as a blocked
-builder and an escalation. The probe finds it before any ticket is dispatched:
-it builds the builder exactly as a dispatch does (the production runner
-factory, so the same provider, model, sandbox, permissions, environment and
-launch argv), runs it once in a throwaway worktree, and asks it to run a fixed
-check script. Each check that fails names the config key or OS permission that
-fixes it.
-
-The probe never writes to GitHub or Linear: the script's GitHub check is a
-``GET`` through the builder's own helper, and nothing here talks to Linear.
-The throwaway worktree and its branch are removed afterwards, whether the probe
-passes, fails or crashes. The run is recorded in a throwaway ledger, so the
-project's ledger gets no run row for it.
-
-``harbor start`` runs the probe only when ``[builder] probe_on_start = true``
-(off by default: it is a real, paid builder turn). A pass is cached by config
-digest and Harbor version (see :func:`config_digest`), so a restart with
-nothing changed does not run it again.
+The builder comes from the production runner factory (same provider, sandbox,
+permissions, environment and argv as a dispatch) and runs a fixed, read-only
+check script in a throwaway worktree, which is removed on pass, fail or crash.
+Each failed check names the setting that fixes it. ``harbor start`` runs it only
+with ``[builder] probe_on_start = true``; a pass is cached (see ``config_digest``).
 """
 from __future__ import annotations
 
@@ -44,6 +31,8 @@ PROBE_DEADLINE_SECONDS = 15 * 60
 RESULT_MARKER = "HARBOR-PROBE\t"
 # How long an install or test command must stay up to count as started; then its process group is stopped.
 START_WINDOW_SECONDS = 3.0
+# The most any other command in the probe script may take (adb, simctl, harbor, the helper, curl).
+CHECK_TIMEOUT_SECONDS = 20.0
 LAUNCH_FAILURES = (126, 127)  # the shell's "not executable" and "not found"
 CACHE_FILE = "probe-cache.json"
 
@@ -113,7 +102,7 @@ def fix_for(name: str, provider: str) -> str:
                 "[builder] sandbox = true only listed hosts are reachable")
     if name == "device:android":
         return ("[builder] device_proof android: start an emulator or attach a device so `adb devices` lists it "
-                "(adb must be on PATH)")
+                "(adb must be on PATH); with [builder] sandbox = true, adb needs the local-port grant device_proof adds")
     if name == "device:ios":
         return ("[builder] device_proof ios: boot an iOS Simulator (macOS with Xcode only); with [builder] sandbox = "
                 "true the sandbox needs the CoreSimulator Mach services device_proof grants")
@@ -123,15 +112,13 @@ def fix_for(name: str, provider: str) -> str:
     return "see docs/configurable-workflows.md#builder-probe"
 
 
-# Harbor's own set-up errors before the builder can launch, matched by the text
-# of the messages Harbor raises (harbor.cli, harbor.builder_env,
-# harbor.github_token, harbor.runner.claude): (text, check, fix).
+# (text, check, fix) for the set-up errors Harbor raises before the builder can launch, matched by message.
 SETUP_FAILURES: tuple[tuple[str, str, str], ...] = (
     ("no GitHub token", "github",
      "github_token_env: export the variable it names (without github_token_env, GITHUB_TOKEN or GH_TOKEN), "
      "with read access to github_repository; or remove github_repository"),
-    ("github_token_env", "github", "github_token_env must name an environment variable, such as SAMPLE_GITHUB_TOKEN"),
-    ("HARBOR_GITHUB_TOKEN_ENV", "github", "github_token_env must name an environment variable, such as SAMPLE_GITHUB_TOKEN"),
+    *((text, "github", "github_token_env must name an environment variable, such as SAMPLE_GITHUB_TOKEN")
+      for text in ("github_token_env", "HARBOR_GITHUB_TOKEN_ENV")),
     ('github.transport = "mcp" requires', "github",
      '[github] transport = "rest" in .harbor/workflow/workflow.toml, or builder_provider: claude'),
     ("github.mcp_url", "github", "[github] mcp_url in .harbor/workflow/workflow.toml (required for GitHub Enterprise Server)"),
@@ -186,39 +173,35 @@ def _argv(command: Any) -> tuple[str, ...]:
     return tuple(str(item) for item in command or ())
 
 
-def start_command(argv: list[str], *, window: float = START_WINDOW_SECONDS, cwd: str | None = None) -> tuple[bool, str]:
-    """Start ``argv`` in its own process group and say whether it launched.
+def _bounded(argv: list[str], seconds: float, *, cwd: str | None = None, quiet: bool = True,
+             always_stop: bool = True) -> tuple[int | None, str]:
+    """Run ``argv`` in its own process group for at most ``seconds`` (standard library only).
 
-    It counts as started when the process launches and does not die within
-    ``window`` seconds with a launch failure (not found, not executable, exit
-    126/127). It is then stopped: the whole process group gets SIGTERM, then
-    SIGKILL, so nothing it spawned outlives the probe. Uses the standard
-    library only, because the probe script runs it with ``python -I``.
+    Returns (exit code, None if still running at the deadline; launch error or ""). At the deadline, and
+    after it exits with ``always_stop``, the whole group gets SIGTERM then SIGKILL, so nothing outlives it.
     """
 
     import signal
     import time
-    if not argv:
-        return False, "empty command"
+    out = subprocess.DEVNULL if quiet else None
     try:
-        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                   start_new_session=True)
     except FileNotFoundError:
-        return False, f"{argv[0]} not found on PATH"
+        return 127, f"{argv[0]} not found on PATH"
     except PermissionError:
-        return False, f"{argv[0]} is not executable"
+        return 126, f"{argv[0]} is not executable"
     except OSError as exc:
-        return False, f"{argv[0]} could not start ({exc.strerror or exc})"
+        return 126, f"{argv[0]} could not start ({exc.strerror or exc})"
     try:
-        try:
-            code = process.wait(timeout=window)
-        except subprocess.TimeoutExpired:
-            code = None
-    finally:
-        for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+        code = process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        code = None
+    if code is None or always_stop:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, sig)
-            deadline = time.monotonic() + grace
+            deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 try:
                     os.killpg(process.pid, 0)
@@ -229,6 +212,18 @@ def start_command(argv: list[str], *, window: float = START_WINDOW_SECONDS, cwd:
                 time.sleep(0.05)
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=2.0)
+    return code, ""
+
+
+def start_command(argv: list[str], *, window: float = START_WINDOW_SECONDS, cwd: str | None = None) -> tuple[bool, str]:
+    """Start ``argv`` and say whether it launched: it did unless it failed to (not found, not
+    executable, exit 126/127) within ``window`` seconds. It is then stopped, with its whole group."""
+
+    if not argv:
+        return False, "empty command"
+    code, error = _bounded(argv, window, cwd=cwd)
+    if error:
+        return False, error
     if code is None:
         return True, f"{argv[0]} started (running after {window:g}s; stopped)"
     if code in LAUNCH_FAILURES:
@@ -237,28 +232,32 @@ def start_command(argv: list[str], *, window: float = START_WINDOW_SECONDS, cwd:
 
 
 def _main(args: list[str]) -> int:
-    """``python -I probe.py --start SECONDS -- ARGV...``: the probe script's command starter."""
+    """``--start|--run SECONDS -- ARGV``: print whether ARGV started; or run it, exit 124 on timeout."""
 
-    if len(args) < 3 or args[0] != "--start" or args[2] != "--":
-        print("usage: probe.py --start SECONDS -- ARGV...")
+    if len(args) < 3 or args[0] not in ("--start", "--run") or args[2] != "--":
+        print("usage: probe.py --start|--run SECONDS -- ARGV...", file=sys.stderr)
         return 2
-    ok, detail = start_command(args[3:], window=float(args[1]), cwd=os.getcwd())
-    print(detail)
-    return 0 if ok else 1
+    seconds, argv = float(args[1]), args[3:]
+    if args[0] == "--start":
+        ok, detail = start_command(argv, window=seconds, cwd=os.getcwd())
+        print(detail)
+        return 0 if ok else 1
+    code, error = _bounded(argv, seconds, quiet=False, always_stop=False) if argv else (2, "empty command")
+    if error or code is None:
+        print(error or f"{argv[0]} timed out after {seconds:g}s", file=sys.stderr)
+    return 124 if code is None else code
 
 
 def probe_script(*, project: str, edit_token: str, helper: str, repository: str,
                  install: tuple[str, ...], checks: dict[str, tuple[str, ...]], domains: tuple[str, ...],
                  devices: tuple[str, ...], python: str | None = None,
-                 window: float = START_WINDOW_SECONDS) -> str:
-    """A POSIX ``sh`` script: one ``HARBOR-PROBE<TAB>name<TAB>ok|fail<TAB>detail`` line per check.
-
-    It writes the lines to ``.harbor-probe/result.tsv`` and to stdout (Harbor
-    reads the file, or the builder's summary when the file could not be
-    written). Every command in it reads; none writes outside the worktree.
-    """
+                 window: float = START_WINDOW_SECONDS, timeout: float = CHECK_TIMEOUT_SECONDS) -> str:
+    """A read-only POSIX ``sh`` script printing, and writing to ``result.tsv``, one
+    ``HARBOR-PROBE<TAB>name<TAB>ok|fail<TAB>detail`` line per check. A command that could hang runs
+    through ``bounded`` (``_main --run``), so it fails its own check after ``timeout`` seconds."""
 
     q = shlex.quote
+    me = f"{q(python or sys.executable)} -I {q(str(Path(__file__).resolve()))}"
     lines = [
         "#!/bin/sh",
         "# Written by harbor doctor --probe. Read-only checks of the builder's environment.",
@@ -269,16 +268,17 @@ def probe_script(*, project: str, edit_token: str, helper: str, repository: str,
         'printf "%s\\n" "$line"; ( printf "%s\\n" "$line" >> "$result.tmp" ) 2>/dev/null; }',
         # Writes run in a subshell: a failed redirection must not end the script.
         '( : > "$result.tmp" ) 2>/dev/null',
+        f'bounded() {{ {me} --run {timeout:g} -- "$@"; }}',
         # (a) harbor runs, with this project's registry and ledger.
         'found=$(command -v harbor 2>/dev/null)',
         'if [ -z "$found" ]; then emit harbor fail "harbor is not on the builder PATH";',
-        f'elif out=$(harbor status {q(project)} --json 2>&1 >/dev/null); then emit harbor ok "$found";',
+        f'elif out=$(bounded harbor status {q(project)} --json 2>&1 >/dev/null); then emit harbor ok "$found";',
         'else emit harbor fail "harbor status exited non-zero: $out"; fi',
     ]
     # (b) the GitHub helper can read (GET only).
     if helper and repository:
         lines += [
-            f"if out=$({helper} api GET {q('/repos/' + repository)} 2>&1 >/dev/null); "
+            f"if out=$(bounded {helper} api GET {q('/repos/' + repository)} 2>&1 >/dev/null); "
             f"then emit github ok {q('read ' + repository)};",
             'else emit github fail "$out"; fi',
         ]
@@ -293,7 +293,7 @@ def probe_script(*, project: str, edit_token: str, helper: str, repository: str,
     ]
     # (d) the install and test commands start: each is launched in this throwaway
     # worktree and stopped (its whole process group) after a short window.
-    starter = f"{q(python or sys.executable)} -I {q(str(Path(__file__).resolve()))} --start {window:g} --"
+    starter = f"{me} --start {window:g} --"
     commands = ([("install", install)] if install else []) + [(f"check:{name}", argv) for name, argv in checks.items()]
     for name, argv in commands:
         lines.append(f"if out=$({starter} {' '.join(q(item) for item in argv)} 2>&1); "
@@ -303,23 +303,22 @@ def probe_script(*, project: str, edit_token: str, helper: str, repository: str,
         name = f"domain:{domain}"
         lines += [
             f'if ! command -v curl >/dev/null 2>&1; then emit {q(name)} fail "curl not found on PATH";',
-            f"elif out=$(curl -sS -o /dev/null --max-time 10 {q('https://' + domain + '/')} 2>&1); "
+            f"elif out=$(bounded curl -sS -o /dev/null --max-time 10 {q('https://' + domain + '/')} 2>&1); "
             f"then emit {q(name)} ok reachable;",
             f'else emit {q(name)} fail "$out"; fi',
         ]
     for device in devices:
         name = f"device:{device}"
         if device == "android":
-            test = "adb devices 2>&1 | grep -q '[[:space:]]device$'"
-            missing = "adb lists no attached device"
+            run, pattern, missing = "adb devices", "[[:space:]]device$", "adb lists no attached device"
         elif device == "ios":
-            test = "xcrun simctl list devices booted 2>&1 | grep -q Booted"
-            missing = "no booted iOS Simulator is visible"
+            run, pattern, missing = "xcrun simctl list devices booted", "Booted", "no booted iOS Simulator is visible"
         else:
-            test = ("python3 -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen()' "
-                    ">/dev/null 2>&1")
-            missing = "cannot bind a local port"
-        lines.append(f"if {test}; then emit {q(name)} ok available; else emit {q(name)} fail {q(missing)}; fi")
+            run = ("python3 -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen(); "
+                   "print(\"bound\")'")
+            pattern, missing = "^bound$", "cannot bind a local port"
+        lines.append(f"out=$(bounded {run} 2>&1); if printf '%s\\n' \"$out\" | grep -q {q(pattern)}; "
+                     f'then emit {q(name)} ok available; else emit {q(name)} fail {q(missing + ": ")}"$out"; fi')
     lines += ['( mv "$result.tmp" "$result" ) 2>/dev/null', "exit 0", ""]
     return "\n".join(lines)
 
@@ -360,11 +359,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def discard_worktree(repo: Path, root: Path, path: Path, branch: str) -> None:
-    """Remove the probe's own worktree and branch, whatever the builder left in it.
-
-    Only a directory directly under the worktree root whose name carries the
-    probe prefix is touched, so this can never remove a ticket's worktree.
-    """
+    """Remove the probe's worktree and branch, whatever is in it; only a probe directory under ``root``."""
 
     root, target = Path(root).resolve(), Path(path)
     if target.parent.resolve() != root or not target.name.startswith(PROBE_PREFIX) or target.is_symlink():
@@ -392,10 +387,7 @@ def _commands(config: Any, workflow: Any) -> tuple[tuple[str, ...], dict[str, tu
 
 
 async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None = None) -> ProbeReport:
-    """Launch the configured builder once in a throwaway worktree and check its environment.
-
-    ``before_launch`` (a test seam) is called with the runner just before it starts.
-    """
+    """Launch the configured builder once in a throwaway worktree; ``before_launch`` is a test seam."""
 
     from harbor.cli import (
         _disk_floor_gb, _pipeline_setting, _worktree_root, build_production_dispatcher, builder_github,
@@ -448,7 +440,7 @@ async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None 
             (path / PROBE_DIR).mkdir()
             script = probe_script(
                 project=config.name, edit_token=token, helper=github["helper"], repository=github["repository"],
-                install=install, checks=checks, domains=domains, devices=devices,
+                install=install, checks=checks, domains=domains, devices=devices, timeout=CHECK_TIMEOUT_SECONDS,
             )
             (path / PROBE_DIR / "probe.sh").write_text(script, encoding="utf-8")
             if before_launch is not None:
@@ -466,22 +458,31 @@ async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None 
 def _checks(path: Path, result: Any, provider: str, install: tuple[str, ...], checks: dict[str, tuple[str, ...]],
             domains: tuple[str, ...], devices: tuple[str, ...]) -> list[Check]:
     status = str(getattr(result, "status", "") or "")
-    if status not in ("completed", "waiting", "blocked"):
-        detail = str(getattr(result, "error", None) or getattr(result, "summary", "") or status or "no result")
-        return [Check("launch", False, detail, fix_for("launch", provider))]
-    try:
-        text = (path / PROBE_DIR / "result.tsv").read_text(encoding="utf-8")
-    except OSError:
-        text = ""
+    finished = status in ("completed", "waiting", "blocked")
+    ended = str(getattr(result, "error", None) or getattr(result, "summary", "") or status or "no result")
+    # A turn that ended early (deadline, crash) may still have left partial results in result.tsv.tmp.
+    text = ""
+    for name in ("result.tsv", "result.tsv.tmp"):
+        with contextlib.suppress(OSError):
+            text = text or (path / PROBE_DIR / name).read_text(encoding="utf-8")
     found = parse_results(text) or parse_results(str(getattr(result, "summary", "") or ""))
+    if not finished and not found:
+        return [Check("launch", False, ended, fix_for("launch", provider))]
     if not found:
         return [Check("launch", True, f"{provider} builder ran"),
                 Check("script", False, "no probe result came back", fix_for("script", provider))]
     expected = ["harbor", "github", "edit", *(["install"] if install else []), *(f"check:{name}" for name in checks),
                 *(f"domain:{domain}" for domain in domains), *(f"device:{device}" for device in devices)]
-    items = [Check("launch", True, f"{provider} builder ran")]
+    items = [Check("launch", True, f"{provider} builder ran" + ("" if finished else f"; its turn ended early ({ended})"))]
+    first = True
     for name in expected:
-        ok, detail = found.get(name, (False, "not reported by the probe script"))
+        missing = "not reported by the probe script"
+        if not finished:
+            missing = (f"no result: the builder's turn ended ({ended}) while this check ran" if first
+                       else "not reached")
+        if name not in found:
+            first = False
+        ok, detail = found.get(name, (False, missing))
         items.append(Check(name, ok, detail, "" if ok else fix_for(name, provider)))
     return items
 
@@ -521,14 +522,9 @@ def _file_digest(path: Any) -> str:
 
 
 def config_digest(config: Any, workflow: Any) -> str:
-    """What the probe result depends on: every resolved setting it launches or checks with.
+    """Every resolved setting the probe launches or checks with (names and URLs, never a token value).
 
-    The project config, the pipeline file (``PipelineProfile.from_project``
-    reads GitHub settings such as ``github_api_url`` and ``github_token_env``
-    from it, not from the config), the resolved GitHub transport (names and
-    URLs, never a token value), the builder environment's registry, ledger and
-    shim paths, the base branch and remote (they have environment fallbacks),
-    the workflow package and the provider executable.
+    The pipeline file is hashed too: ``PipelineProfile`` reads GitHub settings from it, not from the config.
     """
 
     from harbor.cli import _builder_environment, _pipeline_setting, builder_github
@@ -628,10 +624,7 @@ async def probe_and_record(config: Any, workflow: Any, db_path: Path, *,
 
 async def startup_gate(config: Any, workflow: Any, db_path: Path, *,
                        out: Callable[[str], None] = print) -> None:
-    """``harbor start``: with ``[builder] probe_on_start = true``, refuse to dispatch unless the probe passes.
-
-    Raises ``ValueError`` (start's configuration-error path) on a failure.
-    """
+    """With ``[builder] probe_on_start = true``, raise ``ValueError`` (start refuses) unless the probe passes."""
 
     from harbor.config.workflow import builder_probe_on_start
     if not builder_probe_on_start(workflow.config):
