@@ -1322,15 +1322,18 @@ def _escalations_report(project: str | None, *, since: str | None, as_json: bool
         return 2
     path = _db_path()
     import sqlite3
-    # Read-only: reporting never creates, migrates or writes the ledger.
-    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) if path.is_file() else sqlite3.connect(":memory:")
+    connection = None
     try:
+        # Read-only: reporting never creates or migrates the ledger, or changes what it holds.
+        connection = (sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) if path.is_file()
+                      else sqlite3.connect(":memory:"))
         report = escalation_report.collect(connection, project=project, since=cutoff)
     except sqlite3.Error as exc:
         print(f"Harbor: cannot read the ledger {path}: {exc}", file=sys.stderr)
         return 2
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
     if as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

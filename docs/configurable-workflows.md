@@ -1571,8 +1571,10 @@ and how long it has waited.
 
 How to read it:
 
-- **Reached a human** counts questions that paged the operator at least once
-  (a rung-2 ladder result). The categories group the builder's blocker kinds:
+- **Reached a human** counts questions that paged the operator at least once:
+  a rung-2 ladder result, or a lower-rung result that was left open for the
+  operator or that the operator was notified about (a missing project GitHub
+  token is paged that way). The categories group the builder's blocker kinds:
   `product_decision` and `ambiguous_ac` are decisions; `env_blocker`,
   `missing_proof_capability` and `github_transport` are set-up faults;
   `conflicting_instruction` is a conflict. A high set-up count means builders
@@ -1591,9 +1593,11 @@ How to read it:
   asked earlier shows only its later rows. `PROJECT` keeps tickets the ledger
   observed in that project.
 
-The command opens the ledger read-only: it never creates, migrates or writes
-it, and it needs no token, registry or running supervisor. With no ledger it
-reports no escalations. It runs the same on macOS and Linux and does not
+The command opens the ledger read-only: it never creates or migrates it or
+changes what it holds, and it needs no token, registry or running supervisor.
+SQLite may still create its `-shm` and `-wal` side files beside a ledger that
+was closed cleanly, so the ledger's directory must be writable. With no ledger
+it reports no escalations; a ledger it cannot read is an error (exit 2). It runs the same on macOS and Linux and does not
 depend on the builder provider or the GitHub host.
 
 ## Progress watchdog

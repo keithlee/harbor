@@ -1,10 +1,13 @@
 """``harbor escalations report``: what blocked builders asked, who settled it, and how long it waited.
 
 Read-only. It is built from the ``escalations`` ledger table, which holds one
-row per unblock-ladder result: a rung-0 or rung-1 row was settled by Harbor
-itself (a deterministic fix or a cited source), and a rung-2 row paged a
-human. The same question asked again writes another row, so the report groups
-rows into distinct questions (one ticket, one normalised question text).
+row per unblock-ladder result. A row paged a human when it is a rung-2 result,
+when it is or was open for an operator (``open`` or ``answered``), or when the
+operator was notified about it: the ladder's GitHub-token path pages the
+operator from rung 0. Any other rung-0 or rung-1 row was settled by Harbor
+itself (a deterministic fix or a cited source). The same question asked again
+writes another row, so the report groups rows into distinct questions (one
+ticket, one normalised question text).
 
 The ``kind`` of a blocker is the one the builder reported. Harbor does not
 verify it; the report says so.
@@ -107,6 +110,7 @@ def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None,
     # A ledger from before the escalation-state migration has no status or answered_at.
     status = "status" if "status" in columns else "NULL"
     answered_at = "answered_at" if "answered_at" in columns else "NULL"
+    notified = "notified" if "notified" in columns else "0"
     where, args = [], []
     if project:
         if "tickets" not in tables:
@@ -116,16 +120,18 @@ def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None,
     if since:
         where.append("created_at >= ?")
         args.append(since)
-    sql = (f"SELECT id, ticket, kind, question, rung_resolved, {status}, created_at, {answered_at} FROM escalations"
-           + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id")
+    sql = (f"SELECT id, ticket, kind, question, rung_resolved, {status}, created_at, {answered_at}, {notified} "
+           "FROM escalations" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id")
     out = []
-    for row_id, ticket, kind, question, rung, row_status, created_at, row_answered_at in connection.execute(sql, args):
+    for row_id, ticket, kind, question, rung, row_status, created_at, row_answered_at, row_notified in connection.execute(sql, args):
         rung = int(rung or 0)
+        # Same rule as the ledger: a legacy row with no status was a page (rung 2) or settled (rung 0/1).
+        row_status = str(row_status or ("open" if rung >= 2 else "resolved")).casefold()
         out.append({
             "id": int(row_id), "ticket": str(ticket or ""), "kind": str(kind or ""), "question": str(question or ""),
-            "rung": rung,
-            # Same rule as the ledger: a legacy row with no status was a page (rung 2) or settled (rung 0/1).
-            "status": str(row_status or ("open" if rung >= 2 else "resolved")).casefold(),
+            "status": row_status,
+            # The ledger's own test for "waiting on an operator" is the open status, whatever the rung.
+            "paged": rung >= 2 or row_status in ("open", "answered") or bool(row_notified),
             "created_at": _moment(created_at), "answered_at": _moment(row_answered_at),
         })
     return out
@@ -139,16 +145,16 @@ def _question(rows: Sequence[dict], auto_accepted: set[int], now: datetime) -> d
     waited: float | None = None          # how long the most recent human answer took
     human = harbor = False
     for row in rows:
-        if row["rung"] >= 2 and paged_since is None:
+        if row["paged"] and paged_since is None:
             paged_since = row["created_at"]
-        if row["rung"] >= 2 and row["status"] == "answered":
+        if row["status"] == "answered":
             if row["id"] in auto_accepted:
                 harbor = True
             else:
                 human = True
                 waited = _seconds(paged_since, row["answered_at"])
             paged_since = None
-    if latest["rung"] >= 2 and latest["status"] == "open":
+    if latest["status"] == "open":
         outcome = "waiting"
     elif human:
         outcome = "answered"
@@ -159,7 +165,7 @@ def _question(rows: Sequence[dict], auto_accepted: set[int], now: datetime) -> d
     elif latest["status"] == "superseded":
         # Also a Harbor fix that was still pending when the builder asked something else.
         outcome = "superseded"
-    elif latest["rung"] < 2:
+    elif not latest["paged"]:
         outcome = "settled_by_harbor"
     else:
         outcome = "closed"
@@ -167,7 +173,7 @@ def _question(rows: Sequence[dict], auto_accepted: set[int], now: datetime) -> d
     return {
         "escalation": latest["id"], "ticket": latest["ticket"], "kind": latest["kind"],
         "category": category(latest["kind"]), "question": latest["question"], "rows": len(rows),
-        "reached_human": any(row["rung"] >= 2 for row in rows), "outcome": outcome,
+        "reached_human": any(row["paged"] for row in rows), "outcome": outcome,
         "answer_wait_seconds": waited if outcome == "answered" else None, "waiting_seconds": waiting,
     }
 

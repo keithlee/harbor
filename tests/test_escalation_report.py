@@ -162,6 +162,42 @@ def test_an_unreadable_timestamp_gives_an_unknown_wait(ledger):
     assert "waiting unknown" in report.format_report(result)
 
 
+def test_an_operator_page_recorded_below_rung_two_reaches_a_human(ledger):
+    """The ladder's GitHub-token path records rung 0 with status open and notifies the operator."""
+
+    ledger.ticket("SAMPLE-1")
+    ledger.ticket("SAMPLE-2")
+    page = ledger.ask("SAMPLE-1", "github_transport", "The builder cannot reach GitHub.", 0, asked=at(hours=6),
+                      status="open", answer="export the project's GitHub token; then retry this builder session.")
+    ledger.connection.execute("UPDATE escalations SET notified = 1 WHERE id = ?", (page,))
+    # A Harbor fix that completed without paging anyone stays settled by Harbor.
+    ledger.ask("SAMPLE-2", "github_transport", "The push was rejected.", 0, asked=at(hours=5), answer="re-pushed")
+
+    result = ledger.collect()
+    assert result["reached_human"] == 1 and result["settled_without_human"] == 1
+    assert result["outcomes"]["waiting"] == 1 and result["outcomes"]["settled_by_harbor"] == 1
+    [waiting] = result["waiting"]
+    assert (waiting["escalation"], waiting["ticket"], waiting["waiting_seconds"]) == (page, "SAMPLE-1", 6 * 3600)
+    assert f"#{page} SAMPLE-1 github_transport (set-up) · waiting 6h" in report.format_report(result)
+
+    ledger.answer(page, answered=at(hours=4))
+    result = ledger.collect()
+    assert result["outcomes"]["answered"] == 1 and result["outcomes"]["waiting"] == 0
+    assert result["outcomes"]["settled_by_harbor"] == 1 and result["reached_human"] == 1
+    assert result["answer_wait_seconds"] == {"median": 7200.0, "longest": 7200.0, "answers": 1}
+
+
+def test_a_notified_page_below_rung_two_still_counts_after_it_is_replaced(ledger):
+    ledger.ticket("SAMPLE-1")
+    page = ledger.ask("SAMPLE-1", "github_transport", "The builder cannot reach GitHub.", 0, asked=at(hours=6),
+                      status="open")
+    ledger.connection.execute("UPDATE escalations SET notified = 1 WHERE id = ?", (page,))
+    ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked=at(hours=1))   # supersedes the page
+
+    result = ledger.collect()
+    assert result["reached_human"] == 2 and result["outcomes"]["superseded"] == 1 and result["outcomes"]["waiting"] == 1
+
+
 def test_since_and_project_filters(ledger):
     populated(ledger)
 
@@ -262,6 +298,24 @@ def test_cli_without_a_ledger_reports_nothing_and_creates_none(tmp_path, monkeyp
     assert main(["escalations", "report"]) == 0
     assert capsys.readouterr().out.strip() == "No escalations recorded (all projects)."
     assert not path.exists() and not path.parent.exists()
+
+
+def test_cli_reports_a_ledger_it_may_not_open(tmp_path, monkeypatch, capsys):
+    import os
+    from harbor.cli import main
+
+    path = tmp_path / "harbor.db"
+    value = Ledger(path)
+    value.db.close()
+    path.chmod(0)
+    monkeypatch.setenv("HARBOR_DB_PATH", str(path))
+    try:
+        if os.access(path, os.R_OK):
+            pytest.skip("this user can read a mode-000 file")
+        assert main(["escalations", "report"]) == 2
+        assert "cannot read the ledger" in capsys.readouterr().err
+    finally:
+        path.chmod(0o600)
 
 
 def test_cli_reports_an_unreadable_ledger(tmp_path, monkeypatch, capsys):
