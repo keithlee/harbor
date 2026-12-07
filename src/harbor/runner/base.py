@@ -12,7 +12,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterable
 
 from contextvars import ContextVar
 
-from harbor.runner.stream import StreamEvent, extract_final, iter_stream
+from harbor.runner.stream import StreamEvent, extract_final, iter_stream, permission_denials
 from harbor.db import apply_phase9_migration, sql_statements
 from harbor.resources import runtime_asset
 
@@ -373,6 +373,10 @@ class RunResult:
     run_id: str | None = None
     session_id: str | None = None
     error: str | None = None
+    # The runner's structured permission denials for this turn (see
+    # harbor.runner.stream.permission_denials). Metadata only: it never enters
+    # the persisted final JSON, which is the builder's own result.
+    permission_denials: tuple[Mapping[str, Any], ...] | None = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any], **metadata: Any) -> "RunResult":
@@ -425,6 +429,8 @@ class RunResult:
                 value = getattr(self, key)
                 if value is not None:
                     result[key] = value
+            if self.permission_denials:
+                result["permission_denials"] = [dict(item) for item in self.permission_denials]
         return result
 
     @property
@@ -1214,6 +1220,9 @@ class BaseRunner:
             else:
                 if result.pr_url:
                     self.run_pr_urls[context.run_id] = str(result.pr_url)
+                denials = permission_denials(context.events)
+                if denials:
+                    result = replace(result, permission_denials=denials)
         status = result.status if result.status in RUN_STATUSES else RunState.FAILED.value
         waiting_on = result.waiting_on or "none"
         _call_store(self.db, ("finish_run", "complete_run"), context.run_id, status=status, waiting_on=waiting_on, final_json=result.final_json, cost_usd=context.cost_usd)

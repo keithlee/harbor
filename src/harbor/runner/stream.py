@@ -278,6 +278,27 @@ def extract_final(events: Iterable[StreamEvent]) -> Mapping[str, Any] | None:
     return result
 
 
+def permission_denials(events: Iterable[StreamEvent]) -> tuple[dict[str, Any], ...]:
+    """The runner's own record of the tool calls its permission layer denied.
+
+    Claude Code's terminal ``result`` event carries ``permission_denials``: one
+    ``{"tool_name", "tool_use_id", "tool_input"}`` object per refused call.
+    This is the runner's structured data, never the builder's prose. Codex's
+    ``exec --json`` stream has no equivalent field, so a Codex run yields
+    ``()``. Only the last terminal event that carries the field counts: each
+    invocation reports its own denials.
+    """
+
+    found: tuple[dict[str, Any], ...] = ()
+    for event in events:
+        if event.data is None or not _is_terminal_event(event):
+            continue
+        value = event.data.get("permission_denials")
+        if isinstance(value, list):
+            found = tuple(dict(item) for item in value if isinstance(item, Mapping))
+    return found
+
+
 async def iter_stream(
     reader: asyncio.StreamReader,
     *,
@@ -329,6 +350,7 @@ __all__ = [
     "parse_events",
     "parse_line",
     "parse_stream",
+    "permission_denials",
     "read_stream",
     "stream_events",
 ]
