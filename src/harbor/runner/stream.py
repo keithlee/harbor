@@ -299,6 +299,41 @@ def permission_denials(events: Iterable[StreamEvent]) -> tuple[dict[str, Any], .
     return found
 
 
+def _tool_use_ids(events: Iterable[StreamEvent]) -> list[str]:
+    """Every tool call's id, in stream order (Claude's ``assistant`` content blocks)."""
+
+    ids: list[str] = []
+    for event in events:
+        message = event.data.get("message") if event.data is not None else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, Mapping) and block.get("type") == "tool_use" and block.get("id"):
+                ids.append(str(block["id"]))
+    return ids
+
+
+def stopping_denials(events: Iterable[StreamEvent]) -> tuple[dict[str, Any], ...]:
+    """The denials the turn ended on: none of the builder's later tool calls was allowed.
+
+    A denial counts only when its ``tool_use_id`` appears as a tool call in the
+    stream and every tool call after it was itself denied. A denial the
+    builder worked past (any later tool call that was not denied) is
+    incidental, and a denial Harbor cannot place in the stream is not clearly
+    the cause: both are left out, so the turn goes to normal triage.
+    """
+
+    events = list(events)
+    denials = permission_denials(events)
+    if not denials:
+        return ()
+    denied = {str(item.get("tool_use_id")) for item in denials if item.get("tool_use_id")}
+    order = _tool_use_ids(events)
+    allowed = [index for index, tool_id in enumerate(order) if tool_id not in denied]
+    last_allowed = allowed[-1] if allowed else -1
+    stopping = {tool_id for index, tool_id in enumerate(order) if index > last_allowed and tool_id in denied}
+    return tuple(item for item in denials if str(item.get("tool_use_id")) in stopping)
+
+
 async def iter_stream(
     reader: asyncio.StreamReader,
     *,
@@ -352,5 +387,6 @@ __all__ = [
     "parse_stream",
     "permission_denials",
     "read_stream",
+    "stopping_denials",
     "stream_events",
 ]

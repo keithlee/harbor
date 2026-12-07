@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import platform
@@ -401,6 +402,23 @@ class ClaudeRunner(CodexRunner):
             "filesystem": {"allowWrite": writable},
             "network": {"allowedDomains": domains, **device_network},
         }
+
+    def capability_fixes(self) -> dict[str, dict[str, Any]]:
+        """With the Bash sandbox off, what ``[builder] sandbox = true`` would launch with.
+
+        Built from this runner's own argv with only that setting changed, so
+        the answer follows whatever ``_sandbox_settings`` actually grants.
+        """
+
+        if self.sandbox_enabled:
+            return {}
+        from harbor.capability_fault import launch_settings
+        variant = copy.copy(self)
+        variant.sandbox_enabled = True
+        try:
+            return {"[builder] sandbox = true": launch_settings(variant.command("", run_id="capability-check"))}
+        except (RunnerError, OSError, ValueError):
+            return {}
 
     def command(self, instruction: str, *, run_id: str, resume: bool = False) -> list[str]:
         del instruction

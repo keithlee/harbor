@@ -1,21 +1,31 @@
 """Capability faults: a runner permission denial is a project config fault, not a decision.
 
-When the builder's runner refuses a command, path or host, the builder often
-ends ``blocked`` and phrases the refusal as a question. Answering it from the
+When the builder's runner refuses a tool call, the builder often ends
+``blocked`` and phrases the refusal as a question. Answering it from the
 ticket (First Mate) or paging the owner once per ticket treats a project-wide
 configuration fault as a product decision. With ``[builder] capability_faults
-= true`` Harbor instead:
+= true`` Harbor instead parks the run without triage, posts one operator
+notice per distinct denial for the project naming the config key that would
+allow it, pauses dispatch for the project until the config digest changes,
+then re-runs the builder probe (``harbor.probe``) and, when it passes, resumes
+the parked runs in their existing sessions.
 
-* classifies the blocked turn from the runner's own structured
-  ``permission_denials`` (never from the builder's prose),
-* parks the run without triage and posts one operator notice per distinct
-  denial for the project, naming the denied thing and the config key that
-  would allow it,
-* pauses dispatch for the project until the config digest changes, then
-  re-runs the builder probe (``harbor.probe``) and, when it passes, resumes
-  the parked runs in their existing sessions.
+A turn is a capability fault only when all of these hold; anything else goes
+to normal triage, so an unclear case escalates rather than going quiet:
+
+* it ended ``blocked``, and its blocker is not a product question
+  (``product_decision``, ``ambiguous_ac``, ``conflicting_instruction``);
+* the runner reported the denials the turn *ended on* (see
+  :func:`harbor.runner.stream.stopping_denials`): a denial the builder worked
+  past is incidental;
+* for every one of those denials a Harbor setting really allows it. The
+  runner derives this from its own launch settings (:func:`launch_settings`
+  of the argv it would build with the setting changed; see
+  ``ClaudeRunner.capability_fixes``), not from a table here.
 
 Harbor never edits the config: allowing the denial is the operator's call.
+Only a minimal description is stored and shown: the tool and the command's
+executable, never its arguments, environment assignments or input.
 
 State lives in the ledger's existing ``events`` table (no migration):
 ``capability_fault.parked`` per parked run, ``capability_fault.probe`` per
@@ -28,32 +38,28 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping
-from urllib.parse import urlsplit
-
-from harbor.url_credentials import redact_userinfo
 
 PARKED = "capability_fault.parked"
 PROBE = "capability_fault.probe"
 CLEARED = "capability_fault.cleared"
 CONFIG_FILE = ".harbor/workflow/workflow.toml"
-_MAX_TARGET = 100
-_SECRET = re.compile(r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization)(\s*[=:]\s*|\s+)(bearer\s+)?\S+")
-_TMP = (PurePosixPath("/tmp"), PurePosixPath("/private/tmp"))
+# Blocker kinds that are the builder's own question: never hidden behind a denial.
+DECISION_KINDS = frozenset({"product_decision", "ambiguous_ac", "conflicting_instruction"})
+ALLOW_KEY = "harbor_allowed_by"  # set by the runner on each stopping denial
+_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 
 
 @dataclass(frozen=True)
 class Denial:
     tool: str
-    kind: str  # command, path, host or tool
+    kind: str  # "command" (with its executable) or "tool"
     target: str
     config_key: str
-
-    def describe(self) -> str:
-        return f"{self.kind} `{self.target}` ({self.tool}); the key that would allow it: {self.config_key}"
 
 
 @dataclass(frozen=True)
@@ -66,56 +72,92 @@ class Fault:
         items = sorted({(d.kind, d.target, d.config_key) for d in self.denials})
         return hashlib.sha256(json.dumps(items).encode()).hexdigest()[:16]
 
-    def describe(self) -> str:
-        return "; ".join(dict.fromkeys(d.describe() for d in self.denials))
-
     def as_dict(self) -> list[dict[str, str]]:
         return [{"tool": d.tool, "kind": d.kind, "target": d.target, "config_key": d.config_key} for d in self.denials]
 
 
-def _clean(text: Any) -> str:
-    """One line, credentials redacted, bounded: the denial is shown to the operator."""
-    value = " ".join(redact_userinfo(str(text or "")).split())
-    value = _SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", value)
-    return value if len(value) <= _MAX_TARGET else value[: _MAX_TARGET - 1] + "…"
+def _safe_word(value: Any, fallback: str) -> str:
+    text = str(value or "")
+    if "://" in text or "@" in text:
+        return fallback  # a URL, possibly with credentials: never shown
+    text = text.rsplit("/", 1)[-1]
+    return text if _WORD.fullmatch(text) else fallback
 
 
-def _under_tmp(path: str) -> bool:
-    candidate = PurePosixPath(path)
-    return any(candidate == root or root in candidate.parents for root in _TMP)
+def executable(command: str) -> str:
+    """The command's executable name only: no arguments, environment assignments or path."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    word = next((item for item in words if not _ASSIGNMENT.fullmatch(item)), "")
+    return _safe_word(word, "a shell command")
 
 
-def denial(item: Mapping[str, Any]) -> Denial:
-    """Map one runner denial to what was denied and the config key that would allow it."""
-    tool = _clean(item.get("tool_name") or item.get("tool") or "unknown tool")
+def denial(item: Mapping[str, Any], config_key: str = "") -> Denial:
+    """A minimal, safe description of one runner denial (never its input values)."""
+    tool = _safe_word(item.get("tool_name") or item.get("tool"), "a tool")
     data = item.get("tool_input") if isinstance(item.get("tool_input"), Mapping) else {}
-    url = data.get("url")
-    if isinstance(url, str) and url.strip():
-        host = urlsplit(url.strip()).hostname or url
-        return Denial(tool, "host", _clean(host), "[builder] allowed_domains")
-    path = next((data[key] for key in ("file_path", "notebook_path", "path") if isinstance(data.get(key), str)), None)
-    if path:
-        key = "[builder] allow_tmp" if _under_tmp(path) else "[builder] permission_mode"
-        return Denial(tool, "path", _clean(path), key)
     command = data.get("command")
     if isinstance(command, str) and command.strip():
-        return Denial(tool, "command", _clean(command), "[builder] permission_mode")
-    return Denial(tool, "tool", tool, "[builder] permission_mode")
+        return Denial(tool, "command", executable(command), config_key)
+    return Denial(tool, "tool", tool, config_key)
+
+
+# ---------------------------------------------------------------------------
+# What a setting would allow (computed from the runner's real launch argv)
+# ---------------------------------------------------------------------------
+
+def launch_settings(argv: Iterable[str]) -> dict[str, Any]:
+    """The permission facts a Claude Code argv sets: mode, Bash sandbox, sandboxed-Bash auto-approval."""
+    argv = [str(item) for item in argv]
+    mode = argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv[:-1] else None
+    try:
+        settings = json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv[:-1] else {}
+    except ValueError:
+        settings = {}
+    sandbox = settings.get("sandbox") if isinstance(settings, Mapping) else None
+    sandbox = sandbox if isinstance(sandbox, Mapping) else {}
+    return {
+        "permission_mode": mode,
+        "sandbox": sandbox.get("enabled") is True,
+        "auto_allow_bash": sandbox.get("enabled") is True and sandbox.get("autoAllowBashIfSandboxed") is True,
+    }
+
+
+def allows(launch: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+    """Whether a launch with these settings lets the denied tool call run without a permission check.
+
+    Only one grant is modelled, and only because Harbor's own launch settings
+    turn it on: ``autoAllowBashIfSandboxed`` approves every sandboxed Bash
+    command. Nothing Harbor configures approves an Edit or Write outside the
+    worktree, another tool, or a network host for a non-Bash tool.
+    """
+    return str(item.get("tool_name") or "") == "Bash" and bool(launch.get("auto_allow_bash"))
+
+
+def allowing_key(item: Mapping[str, Any], current: Mapping[str, Any],
+                 alternatives: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """The setting whose launch would allow this denial, or ``None`` (no Harbor setting can)."""
+    if allows(current, item):
+        return None  # allowed already, yet denied: no setting explains it
+    return next((key for key, launch in alternatives.items() if allows(launch, item)), None)
 
 
 def classify(result: Mapping[str, Any]) -> Fault | None:
-    """A blocked turn with runner-reported denials, or ``None``.
-
-    Only the runner's ``permission_denials`` metadata counts. A builder that
-    merely says it lacked permission has none, and goes to normal triage.
-    """
+    """A capability fault, or ``None`` for normal triage (see the module docstring)."""
     if str(result.get("status") or "").casefold() != "blocked":
         return None
-    raw = result.get("permission_denials")
-    if not isinstance(raw, (list, tuple)):
+    blocker = result.get("blocker")
+    if isinstance(blocker, Mapping) and str(blocker.get("kind") or "") in DECISION_KINDS:
         return None
-    denials = tuple(denial(item) for item in raw if isinstance(item, Mapping))
-    return Fault(denials) if denials else None
+    raw = result.get("permission_denials")
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    items = [item for item in raw if isinstance(item, Mapping)]
+    if len(items) != len(raw) or not all(item.get(ALLOW_KEY) for item in items):
+        return None  # a denial no Harbor setting allows is not a config fault
+    return Fault(tuple(denial(item, str(item[ALLOW_KEY])) for item in items))
 
 
 def notice(project: str, ticket: str, fault: Fault) -> str:
@@ -123,11 +165,12 @@ def notice(project: str, ticket: str, fault: Fault) -> str:
     first = fault.denials[0]
     more = len({(d.kind, d.target) for d in fault.denials}) - 1
     keys = ", ".join(dict.fromkeys(d.config_key for d in fault.denials))
+    what = f"the {first.tool} command `{first.target}`" if first.kind == "command" else f"the {first.tool} tool"
     return (
-        f"{project} paused: the builder's runner denied {first.kind} `{first.target}`"
+        f"{project} paused: the builder's runner denied {what}"
         + (f" (+{more} more)" if more > 0 else "")
-        + f". Allow it with {keys} in {CONFIG_FILE}. Harbor changed no config; a config change re-runs the "
-        f"builder probe and resumes the parked runs (first: {ticket})."
+        + f". Setting {keys} in {CONFIG_FILE} would allow it. Harbor changed no config; a config change re-runs "
+        f"the builder probe and resumes the parked runs (first: {ticket})."
     )
 
 
@@ -184,6 +227,11 @@ def record_park(connection: Any, project: str, *, ticket: str, run_id: str, faul
     return not seen
 
 
+def restore_park(connection: Any, project: str, park: Mapping[str, Any]) -> None:
+    """Re-park a run whose resume was refused (Harbor stopped or paused after the probe passed)."""
+    _insert(connection, project, PARKED, dict(park))
+
+
 def probed(connection: Any, project: str, digest: str) -> bool:
     """Whether the probe already ran for this config digest since the last clear."""
     for _, kind, payload in reversed(_rows(connection, project, (PROBE, CLEARED))):
@@ -201,6 +249,6 @@ def record_probe(connection: Any, project: str, digest: str, passed: bool) -> No
 
 
 __all__ = [
-    "CLEARED", "Denial", "Fault", "PARKED", "PROBE", "classify", "denial", "notice", "open_parks", "probed",
-    "record_park", "record_probe",
+    "ALLOW_KEY", "CLEARED", "Denial", "Fault", "PARKED", "PROBE", "allowing_key", "allows", "classify", "denial",
+    "executable", "launch_settings", "notice", "open_parks", "probed", "record_park", "record_probe", "restore_park",
 ]

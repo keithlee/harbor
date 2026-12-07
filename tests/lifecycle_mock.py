@@ -33,6 +33,7 @@ from harbor.linear_feedback import pending as pending_linear_feedback
 from harbor.poll.github_poller import GitHubPoller
 from harbor.poll.linear_poller import LinearPoller
 from harbor.pr_events import PREventProcessor, risk_analysis_marker
+from harbor.runner.claude import ClaudeRunner
 from harbor.runner.codex import CodexRunner
 from harbor.supervisor import Supervisor, WorktreeDispatcher
 from harbor.unblock import UnblockLadder
@@ -50,6 +51,7 @@ MAX_ROUNDS = 3  # the delivery skill's rule: stop after three rounds and report 
 QUESTION = "Which greeting should the banner show?"
 ANSWER = "The banner must say Welcome aboard."
 SESSION = "mock-session-1"
+CLAUDE_SESSION = "00000000-0000-4000-8000-00000000c1a0"  # Claude Code resumes only a UUID session
 
 # What Harbor's instruction says, in the order to test for it.
 WAKE_REASONS = (
@@ -76,8 +78,11 @@ while not reply.exists():
     time.sleep(0.01)
 print(json.dumps({{"type": "thread.started", "thread_id": {session!r}}}), flush=True)
 result = json.loads(reply.read_text())
-# A reply may carry the runner's own permission denials, as Claude Code's result event does.
+# A reply may carry the runner's own permission denials, as Claude Code's result event does,
+# and the stream events (tool calls) printed before the result.
 denials = result.pop("permission_denials", None) if isinstance(result, dict) else None
+for item in (result.pop("stream_events", None) if isinstance(result, dict) else None) or ():
+    print(json.dumps(item), flush=True)
 event = {{"type": "result", "result": result}}
 if denials is not None:
     event["permission_denials"] = denials
@@ -400,7 +405,10 @@ class Pager:
 class Mock:
     """The assembled system.  ``cycle()`` is one Harbor poll with everything it triggers."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: Any, *, reviewer_risk: str = "low") -> None:
+    def __init__(self, tmp_path: Path, monkeypatch: Any, *, reviewer_risk: str = "low", provider: str = "codex",
+                 claude_settings: dict[str, Any] | None = None) -> None:
+        """``provider="claude"`` launches the shim through the real ``ClaudeRunner`` argv (``claude_settings``
+        sets its ``permission_mode``/``sandbox_enabled``)."""
         remote, checkout = tmp_path / "origin.git", tmp_path / "checkout"
         subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
         subprocess.run(["git", "clone", str(remote), str(checkout)], check=True, capture_output=True)
@@ -414,7 +422,8 @@ class Mock:
         self.box = tmp_path / "builder-box"
         self.box.mkdir()
         shim = tmp_path / "mock-codex"
-        shim.write_text(SHIM.format(python=sys.executable, box=str(self.box), session=SESSION))
+        self.session = CLAUDE_SESSION if provider == "claude" else SESSION
+        shim.write_text(SHIM.format(python=sys.executable, box=str(self.box), session=self.session))
         shim.chmod(0o755)
 
         # Low-risk PRs may merge without a person; nothing else may.
@@ -443,6 +452,12 @@ class Mock:
 
         def factory(worktree: Any, wake: Any) -> CodexRunner:
             ticket = str(wake.ticket.get("identifier") or TICKET)
+            if provider == "claude":
+                runner = ClaudeRunner(getattr(worktree, "path", worktree), db=db, ticket=ticket, run_id=wake.run_id,
+                                      executable=str(shim), deadline_seconds=120, model="claude-test-model")
+                for key, value in (claude_settings or {}).items():
+                    setattr(runner, key, value)
+                return runner
             return CodexRunner(getattr(worktree, "path", worktree), db=db, ticket=ticket, run_id=wake.run_id,
                                executable=str(shim), deadline_seconds=120)
 
@@ -536,4 +551,4 @@ class Mock:
         return git(self.remote, "log", "--format=%s", "main").splitlines()
 
 
-__all__ = ["ANSWER", "MAX_ROUNDS", "Mock", "QUESTION", "SESSION", "TICKET"]
+__all__ = ["ANSWER", "CLAUDE_SESSION", "MAX_ROUNDS", "Mock", "QUESTION", "SESSION", "TICKET"]

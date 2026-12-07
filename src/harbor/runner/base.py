@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterable
 
 from contextvars import ContextVar
 
-from harbor.runner.stream import StreamEvent, extract_final, iter_stream, permission_denials
+from harbor.runner.stream import StreamEvent, extract_final, iter_stream, stopping_denials
 from harbor.db import apply_phase9_migration, sql_statements
 from harbor.resources import runtime_asset
 
@@ -373,9 +373,10 @@ class RunResult:
     run_id: str | None = None
     session_id: str | None = None
     error: str | None = None
-    # The runner's structured permission denials for this turn (see
-    # harbor.runner.stream.permission_denials). Metadata only: it never enters
-    # the persisted final JSON, which is the builder's own result.
+    # The runner's structured permission denials the turn ended on (see
+    # harbor.runner.stream.stopping_denials), each marked with the setting that
+    # would allow it (harbor.capability_fault.ALLOW_KEY). Metadata only: it
+    # never enters the persisted final JSON, which is the builder's own result.
     permission_denials: tuple[Mapping[str, Any], ...] | None = None
 
     @classmethod
@@ -849,6 +850,15 @@ class BaseRunner:
                 return value.strip()
         return None
 
+    def capability_fixes(self) -> dict[str, dict[str, Any]]:
+        """Per Harbor setting a changed value would grant: the launch settings it would produce.
+
+        Empty here: only a provider whose runner reports structured denials
+        (Claude) can name a fix. See ``harbor.capability_fault``.
+        """
+
+        return {}
+
     def command(self, instruction: str, *, run_id: str, resume: bool = False) -> list[str]:
         raise NotImplementedError
 
@@ -1220,9 +1230,12 @@ class BaseRunner:
             else:
                 if result.pr_url:
                     self.run_pr_urls[context.run_id] = str(result.pr_url)
-                denials = permission_denials(context.events)
+                denials = stopping_denials(context.events)
                 if denials:
-                    result = replace(result, permission_denials=denials)
+                    from harbor.capability_fault import ALLOW_KEY, allowing_key, launch_settings
+                    current, fixes = launch_settings(command), self.capability_fixes()
+                    result = replace(result, permission_denials=tuple(
+                        {**item, ALLOW_KEY: allowing_key(item, current, fixes)} for item in denials))
         status = result.status if result.status in RUN_STATUSES else RunState.FAILED.value
         waiting_on = result.waiting_on or "none"
         _call_store(self.db, ("finish_run", "complete_run"), context.run_id, status=status, waiting_on=waiting_on, final_json=result.final_json, cost_usd=context.cost_usd)
