@@ -28,7 +28,7 @@ SECTIONS = {
     "evidence": {"feedback", "ci"},
     "states": {"ready", "paused", "terminal"},
     "github": {"transport", "mcp_url"},
-    "builder": {"sandbox", "permission_mode", "device_proof", "allowed_domains", "allow_tmp"},
+    "builder": {"sandbox", "permission_mode", "device_proof", "allowed_domains", "allow_tmp", "probe_on_start"},
 }
 DEVICE_PROOF_PLATFORMS = ("android", "ios", "web")
 CLAUDE_SANDBOX_DEFAULT = False
@@ -99,6 +99,15 @@ def builder_allow_tmp(data) -> bool:
     value = section.get("allow_tmp", False)
     if type(value) is not bool:
         raise ValueError("builder.allow_tmp must be true or false")
+    return value
+
+
+def builder_probe_on_start(data) -> bool:
+    """Whether ``harbor start`` probes the builder before dispatching (``harbor.probe``); False when absent."""
+    section = dict((data or {}).get("builder") or {})
+    value = section.get("probe_on_start", False)
+    if type(value) is not bool:
+        raise ValueError("builder.probe_on_start must be true or false")
     return value
 GITHUB_TRANSPORTS = {"rest", "mcp"}
 DEFAULT_GITHUB_MCP_URL = "https://api.githubcopilot.com/mcp/"
@@ -388,6 +397,7 @@ def load_workflow(path: Path) -> Workflow:
     device_proof_settings(data)
     builder_allowed_domains(data)
     builder_allow_tmp(data)
+    builder_probe_on_start(data)
     deadline = data.get("execution",{}).get("deadline_minutes",90)
     if isinstance(deadline,bool) or not isinstance(deadline,(int,float)) or not math.isfinite(deadline) or deadline <= 0:
         raise ValueError("deadline must be positive and finite")

@@ -157,7 +157,7 @@ model = "gpt-6-luna"
 | `[hooks.*]` | readiness at `pre_handoff`/`pre_merge`, decision policy at `blocker` | script or skill hooks |
 | `[checks.*]` | none | optional repository commands the skill runs with `harbor workflow checks` |
 | `[github]` | `transport = "rest"` | how the builder reads and writes GitHub: `rest` (built-in helper) or opt-in `mcp` |
-| `[builder]` | `sandbox = false`, `permission_mode = "auto"` | Claude Bash sandbox and tool approval mode, plus optional `device_proof`, `allowed_domains`, and `allow_tmp` |
+| `[builder]` | `sandbox = false`, `permission_mode = "auto"` | Claude Bash sandbox and tool approval mode, plus optional `device_proof`, `allowed_domains`, `allow_tmp` and `probe_on_start` |
 
 Readiness gates only on facts Harbor can verify itself: fresh evidence, hold
 state, PR identity, mergeability and CI (plus feedback when set to `required`).
@@ -1343,6 +1343,61 @@ the running emulator and simulator. Not verified:
 - Linux;
 - an Intel Mac (the `SimLaunchHost-x86` name);
 - Harbor cold-booting an emulator or simulator (both were already running).
+
+### Builder probe (`harbor doctor --probe`, `[builder] probe_on_start`)
+
+A sandbox or permission problem otherwise shows up mid-ticket, as a blocked builder and an
+escalation. `harbor doctor PROJECT --probe` finds it before any ticket is dispatched. It builds the
+builder the way a dispatch does (Harbor's production runner factory, so the same provider, model,
+sandbox, permission mode, environment and launch argv) and runs it once in a throwaway worktree
+`HARBOR-PROBE-<id>` under `worktree_root`. The builder is told to write one file with its file tool
+and run one script, `.harbor-probe/probe.sh`, which Harbor wrote. The script checks:
+
+| Check | Passes when | A failure names |
+| --- | --- | --- |
+| `launch` | the provider CLI starts and returns a schema-valid result | `builder_provider`, `HARBOR_<PROVIDER>_EXECUTABLE`, the CLI's sign-in |
+| `harbor` | plain `harbor status PROJECT --json` runs in the builder's shell | the shell startup file that changes `PATH`, `HARBOR_PROJECTS_FILE` |
+| `github` | the builder's GitHub helper can `GET /repos/<github_repository>` (skipped without a repository) | `github_token_env`, `github_api_url`, the sandbox host list |
+| `edit` | the file tool and Bash can both write in the worktree | `worktree_root`, the permission mode or sandbox, macOS Full Disk Access |
+| `install` | the `install_command` executable is on Harbor's PATH, and the command starts in the builder | `install_command` |
+| `check:<name>` | each `[checks.<name>] command` starts in the builder | `[checks.<name>] command` |
+| `worktree` | Harbor can create the throwaway worktree | `git_remote`, `base_branch`, `disk_floor_gb`, `worktree_root` |
+| `domain:<host>` | `curl https://<host>/` connects, for each `[builder] allowed_domains` host | `[builder] allowed_domains`, DNS or proxy |
+| `device:<platform>` | for a Claude builder with `device_proof`: `adb devices` lists a device, a simulator is booted, or a local port can be bound | `[builder] device_proof` and the device to start |
+| `script` | the builder ran the script at all | `[builder] permission_mode` / `sandbox` (dontAsk refuses unsandboxed Bash) |
+
+"Starts" means the builder launches the full command in the throwaway worktree, with no input, and
+it does not fail to launch (not found, not executable, exit 126 or 127) within 3 seconds. A command
+that exits sooner with another status (a failing test run) still started. After 3 seconds its whole
+process group is stopped (SIGTERM, then SIGKILL), so the probe never runs your full install or test
+suite; what it did write is removed with the worktree. Every other command the script runs
+(`harbor`, the GitHub helper, `curl`, `adb`, `simctl`) is stopped after 20 seconds and fails its own
+check, so a command that hangs in the sandbox cannot stall `harbor start`. The probe is read-only
+against GitHub and Linear: its only GitHub request is that `GET`, through the same helper and token
+the builder uses, and it does not call Linear at all. Its run is recorded in a throwaway ledger, not
+the project's. The worktree and its `harbor/HARBOR-PROBE-<id>` branch are removed when the probe
+passes, fails or crashes. Device checks run after Harbor's usual device preparation, so a probe with
+`device_proof = ["android"]` may boot the emulator like a real dispatch does.
+
+The probe is a real builder turn on your provider account: it costs one short model call. That is
+why `harbor start` does not run it unless you opt in:
+
+```toml
+[builder]
+probe_on_start = true   # absent or false means off
+```
+
+With it on, `harbor start` runs the probe before its first poll and refuses to start (exit 2,
+nothing dispatched) when any check fails. A pass is cached in `probe-cache.json` beside the ledger
+(`HARBOR_DB_PATH`'s directory), keyed by a digest of the resolved settings the probe uses (project
+config, pipeline file, GitHub API URL, repository and token variable name, registry, ledger and shim
+paths, base branch and remote, workflow package including `config.toml`, provider executable) and
+Harbor's version. A restart with none of those changed reuses the pass; a failure is never cached.
+Changes outside configuration (a token you exported, a shell startup file, an emulator you stopped)
+are not part of the digest: run `harbor doctor PROJECT --probe` after changing them, which also
+refreshes the cache. Plain `harbor doctor` prints `Startup probe: on` or `off`, and never launches a
+builder. Verified on macOS with shim builders for both providers; see the PR that added it for which
+real-provider runs were possible.
 
 ### Editing mid-run
 

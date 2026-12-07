@@ -172,6 +172,14 @@ it like any other file the runner account owns; see
 `doctor` prints these
 settings (never a token value) and checks that `harbor` resolves to the shim in
 plain, login and interactive shells.
+`harbor doctor SampleProject --probe` goes one step further: it launches the
+configured builder once in a throwaway worktree and checks that `harbor`, the
+GitHub helper (read-only), file edits, starting the install and test commands, and each
+allowed domain and device work from inside it, naming the config key or OS
+permission that fixes each failure. Set `[builder] probe_on_start = true` to
+have `start` run it (once per configuration, cached) and refuse to dispatch on
+failure; it is off by default because it is a real model call. See
+[Builder probe](docs/configurable-workflows.md#builder-probe-harbor-doctor---probe-builder-probe_on_start).
 See [Delivery runtime binding](docs/configurable-workflows.md#delivery-runtime-binding).
 
 Linear and GitHub API credentials are external-service credentials, not model
