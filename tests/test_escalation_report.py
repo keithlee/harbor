@@ -138,6 +138,38 @@ def test_an_auto_accepted_answer_is_not_counted_as_a_human_answer(ledger):
     result = ledger.collect()
     assert result["outcomes"]["auto_accepted"] == 1 and result["outcomes"]["answered"] == 1
     assert result["answer_wait_seconds"] == {"median": 7200.0, "longest": 7200.0, "answers": 1}
+    # The ladder records a rung-2 row and auto-accepts it in the same call without paging anyone, so
+    # only the question that was handed back reached a human.
+    assert result["reached_human"] == 1 and result["settled_without_human"] == 1
+    assert result["reached_human_by_category"]["decision"] == 1
+
+
+def test_the_real_ladders_auto_accept_reaches_nobody(tmp_path):
+    """Drive the real unblock ladder: a low-risk first option is accepted with no page and no notification."""
+
+    from test_auto_accept_first_option import Harness, blocker
+
+    harness = Harness(tmp_path)
+    try:
+        harness.block(blocker("Option 1"))
+        result = report.collect(harness.db.connection, now=datetime.now(timezone.utc))
+    finally:
+        harness.db.close()
+    assert result["questions"] == 1 and result["outcomes"]["auto_accepted"] == 1
+    assert result["reached_human"] == 0 and result["settled_without_human"] == 1
+
+
+def test_the_outcome_is_how_the_latest_ask_ended_not_an_earlier_answer(ledger):
+    ledger.ticket("SAMPLE-1")
+    first = ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked=at(hours=20))
+    ledger.answer(first, answered=at(hours=19))
+    ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked=at(hours=5))       # asked again
+    ledger.ask("SAMPLE-1", "env_blocker", "May the builder write /tmp?", asked=at(hours=1))    # then replaced
+
+    result = ledger.collect()
+    assert result["outcomes"]["answered"] == 0 and result["outcomes"]["superseded"] == 1
+    assert result["outcomes"]["waiting"] == 1 and result["answer_wait_seconds"]["answers"] == 0
+    assert result["reached_human"] == 2
 
 
 def test_a_pending_harbor_fix_and_one_replaced_before_it_finished(ledger):
@@ -316,6 +348,47 @@ def test_cli_reports_a_ledger_it_may_not_open(tmp_path, monkeypatch, capsys):
         assert "cannot read the ledger" in capsys.readouterr().err
     finally:
         path.chmod(0o600)
+
+
+def test_cli_reports_a_ledger_in_a_directory_it_may_not_enter(tmp_path, monkeypatch, capsys):
+    import os
+    from harbor.cli import main
+
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    value = Ledger(folder / "harbor.db")
+    populated(value)
+    value.db.close()
+    monkeypatch.setenv("HARBOR_DB_PATH", str(folder / "harbor.db"))
+    folder.chmod(0)
+    try:
+        if os.access(folder, os.X_OK):
+            pytest.skip("this user can enter a mode-000 directory")
+        assert main(["escalations", "report"]) == 2    # not "No escalations recorded"
+        captured = capsys.readouterr()
+        assert "cannot read the ledger" in captured.err and "No escalations" not in captured.out
+    finally:
+        folder.chmod(0o700)
+
+
+def test_cli_reports_a_ledger_path_that_is_not_a_file(tmp_path, monkeypatch, capsys):
+    from harbor.cli import main
+
+    monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path))                     # a directory
+    assert main(["escalations", "report"]) == 2
+    assert "cannot read the ledger" in capsys.readouterr().err
+    (tmp_path / "file").write_text("x")
+    monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "file" / "harbor.db"))  # under a file, not a directory
+    assert main(["escalations", "report"]) == 2
+    assert "cannot read the ledger" in capsys.readouterr().err
+
+
+def test_cli_rejects_a_since_value_too_large_to_be_a_date(tmp_path, monkeypatch, capsys):
+    from harbor.cli import main
+
+    monkeypatch.setenv("HARBOR_DB_PATH", str(tmp_path / "harbor.db"))
+    assert main(["escalations", "report", "--since", "4000000d"]) == 2
+    assert "--since" in capsys.readouterr().err
 
 
 def test_cli_reports_an_unreadable_ledger(tmp_path, monkeypatch, capsys):

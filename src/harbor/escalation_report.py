@@ -1,13 +1,15 @@
 """``harbor escalations report``: what blocked builders asked, who settled it, and how long it waited.
 
 Read-only. It is built from the ``escalations`` ledger table, which holds one
-row per unblock-ladder result. A row paged a human when it is a rung-2 result,
-when it is or was open for an operator (``open`` or ``answered``), or when the
-operator was notified about it: the ladder's GitHub-token path pages the
-operator from rung 0. Any other rung-0 or rung-1 row was settled by Harbor
-itself (a deterministic fix or a cited source). The same question asked again
-writes another row, so the report groups rows into distinct questions (one
-ticket, one normalised question text).
+row per unblock-ladder result. A row paged a human when the operator was
+notified about it, when it is still open for an operator, or when it is a
+rung-2 result or an answered row that Harbor did not auto-accept. The ladder's
+GitHub-token path pages the operator from rung 0, and its auto-accept writes a
+rung-2 row that it answers itself without paging anyone. Any other row was
+settled by Harbor (a deterministic fix, a cited source or an auto-accept). The
+same question can have several rows, so the report groups rows into distinct
+questions (one ticket, one normalised question text) and reports how the
+latest ask of each ended.
 
 The ``kind`` of a blocker is the one the builder reported. Harbor does not
 verify it; the report says so.
@@ -105,7 +107,8 @@ def _auto_accepted(connection: sqlite3.Connection, tables: set[str]) -> set[int]
     return {int(row[0]) for row in rows if row[0] is not None}
 
 
-def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None, since: str | None) -> list[dict]:
+def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None, since: str | None,
+          auto_accepted: set[int]) -> list[dict]:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(escalations)")}
     # A ledger from before the escalation-state migration has no status or answered_at.
     status = "status" if "status" in columns else "NULL"
@@ -127,39 +130,38 @@ def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None,
         rung = int(rung or 0)
         # Same rule as the ledger: a legacy row with no status was a page (rung 2) or settled (rung 0/1).
         row_status = str(row_status or ("open" if rung >= 2 else "resolved")).casefold()
+        auto = int(row_id) in auto_accepted
         out.append({
             "id": int(row_id), "ticket": str(ticket or ""), "kind": str(kind or ""), "question": str(question or ""),
-            "status": row_status,
+            "status": row_status, "auto_accepted": auto,
             # The ledger's own test for "waiting on an operator" is the open status, whatever the rung.
-            "paged": rung >= 2 or row_status in ("open", "answered") or bool(row_notified),
+            # An auto-accepted row is rung 2 and answered, yet nobody was paged for it.
+            "paged": bool(row_notified) or row_status == "open" or (not auto and (rung >= 2 or row_status == "answered")),
             "created_at": _moment(created_at), "answered_at": _moment(row_answered_at),
         })
     return out
 
 
-def _question(rows: Sequence[dict], auto_accepted: set[int], now: datetime) -> dict[str, Any]:
-    """One distinct question from its ledger rows, oldest first."""
+def _question(rows: Sequence[dict], now: datetime) -> dict[str, Any]:
+    """One distinct question from its ledger rows, oldest first.
+
+    The outcome is how the latest ask ended: an earlier answer does not stand
+    for a question that was asked again and then replaced, closed or left open.
+    """
 
     latest = rows[-1]
-    paged_since: datetime | None = None  # when the page a human has not yet answered began
-    waited: float | None = None          # how long the most recent human answer took
-    human = harbor = False
+    paged_since: datetime | None = None  # when the page that is still unanswered began
+    waited: float | None = None          # how long the latest row's human answer took
     for row in rows:
         if row["paged"] and paged_since is None:
             paged_since = row["created_at"]
         if row["status"] == "answered":
-            if row["id"] in auto_accepted:
-                harbor = True
-            else:
-                human = True
-                waited = _seconds(paged_since, row["answered_at"])
-            paged_since = None
+            waited = None if row["auto_accepted"] else _seconds(paged_since, row["answered_at"])
+            paged_since = None           # a later row starts a new ask
     if latest["status"] == "open":
         outcome = "waiting"
-    elif human:
-        outcome = "answered"
-    elif harbor:
-        outcome = "auto_accepted"
+    elif latest["status"] == "answered":
+        outcome = "auto_accepted" if latest["auto_accepted"] else "answered"
     elif latest["status"] == "resume_pending":
         outcome = "harbor_pending"
     elif latest["status"] == "superseded":
@@ -189,12 +191,11 @@ def collect(connection: sqlite3.Connection, *, project: str | None = None, since
 
     now = now or datetime.now(timezone.utc)
     tables = _tables(connection)
-    rows = _rows(connection, tables, project, since) if "escalations" in tables else []
-    auto_accepted = _auto_accepted(connection, tables)
+    rows = _rows(connection, tables, project, since, _auto_accepted(connection, tables)) if "escalations" in tables else []
     grouped: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         grouped.setdefault((row["ticket"], question_hash(row["question"])), []).append(row)
-    questions = [_question(group, auto_accepted, now) for group in grouped.values()]
+    questions = [_question(group, now) for group in grouped.values()]
     reached = [item for item in questions if item["reached_human"]]
     waits = [item["answer_wait_seconds"] for item in questions if item["answer_wait_seconds"] is not None]
     waiting = sorted((item for item in questions if item["outcome"] == "waiting"),

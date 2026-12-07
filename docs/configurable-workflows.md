@@ -1544,8 +1544,10 @@ harbor escalations report [PROJECT] [--since 7d|12h|30m|ISO-DATE] [--json]
 The report answers one question: how often does a blocked builder need a
 human, and for what? It reads the `escalations` table, which holds one row per
 unblock-ladder result, and groups the rows into distinct questions (the same
-ticket and the same question text, ignoring case and spacing). A question a
-builder asked five times is one question with five rows.
+ticket and the same question text, ignoring case and spacing). A question
+gets another row when it is asked again after it was answered, replaced or
+closed (and, in ledgers written by older Harbor versions, each time it was
+repeated), so one question can have several rows.
 
 ```
 Escalations (SampleProject): 8 recorded for 6 distinct questions
@@ -1572,9 +1574,11 @@ and how long it has waited.
 How to read it:
 
 - **Reached a human** counts questions that paged the operator at least once:
-  a rung-2 ladder result, or a lower-rung result that was left open for the
-  operator or that the operator was notified about (a missing project GitHub
-  token is paged that way). The categories group the builder's blocker kinds:
+  the operator was notified, the question is still open for them, or it is a
+  rung-2 ladder result or an answered row that Harbor did not auto-accept. A
+  missing project GitHub token is paged from rung 0 and counts; a first option
+  Harbor auto-accepted paged nobody and does not. The categories group the
+  builder's blocker kinds:
   `product_decision` and `ambiguous_ac` are decisions; `env_blocker`,
   `missing_proof_capability` and `github_transport` are set-up faults;
   `conflicting_instruction` is a conflict. A high set-up count means builders
@@ -1583,6 +1587,9 @@ How to read it:
 - **The kind is self-reported.** It is the kind the builder put in its result,
   and a blocker with no kind is recorded as `env_blocker`. Harbor does not
   verify it, and the report says so.
+- **How a question ended** is how its latest ask ended. A question a human
+  answered that was then asked again and replaced counts as replaced, not as
+  answered.
 - **Waiting time** runs from the first page for a question to its human
   answer, or to now for a question still open. Re-asking does not restart it.
   A question asked again after its answer starts a new wait.
@@ -1597,7 +1604,8 @@ The command opens the ledger read-only: it never creates or migrates it or
 changes what it holds, and it needs no token, registry or running supervisor.
 SQLite may still create its `-shm` and `-wal` side files beside a ledger that
 was closed cleanly, so the ledger's directory must be writable. With no ledger
-it reports no escalations; a ledger it cannot read is an error (exit 2). It runs the same on macOS and Linux and does not
+it reports no escalations; a ledger it cannot reach or read (no permission,
+not a file, not a database) is an error (exit 2), never an empty report. It runs the same on macOS and Linux and does not
 depend on the builder provider or the GitHub host.
 
 ## Progress watchdog

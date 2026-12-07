@@ -1317,18 +1317,30 @@ def _escalations_report(project: str | None, *, since: str | None, as_json: bool
 
     try:
         cutoff = parse_since(since)
+    except OverflowError:
+        print(f"Harbor: --since is too far in the past to be a date: {since!r}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         print(f"Harbor: {exc}", file=sys.stderr)
         return 2
     path = _db_path()
     import sqlite3
+    import stat
     connection = None
     try:
+        # Only a ledger that is known not to exist reports nothing. One that cannot be
+        # reached (no permission) or is not a file is an error, never an empty report.
+        try:
+            exists = stat.S_ISREG(os.stat(path).st_mode)
+            if not exists:
+                raise OSError("it is not a file")
+        except FileNotFoundError:
+            exists = False
         # Read-only: reporting never creates or migrates the ledger, or changes what it holds.
-        connection = (sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) if path.is_file()
+        connection = (sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) if exists
                       else sqlite3.connect(":memory:"))
         report = escalation_report.collect(connection, project=project, since=cutoff)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         print(f"Harbor: cannot read the ledger {path}: {exc}", file=sys.stderr)
         return 2
     finally:
