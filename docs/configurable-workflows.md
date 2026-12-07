@@ -1374,7 +1374,9 @@ executable, exit 126 or 127) within 3 seconds. A command that exits sooner
 with another status (a failing test run) still started. After 3 seconds its
 whole process group is stopped (SIGTERM, then SIGKILL), so the probe never
 runs your full install or test suite; what it did write is removed with the
-worktree. The probe is read-only against
+worktree. Every other command the script runs (`harbor`, the GitHub helper,
+`curl`, `adb`, `simctl`) is stopped after 20 seconds and fails its own check, so
+a command that hangs in the sandbox cannot stall `harbor start`. The probe is read-only against
 GitHub and Linear: its only GitHub request is that `GET`, through the same
 helper and token the builder uses, and it does not call Linear at all. Its
 run is recorded in a throwaway ledger, not the project's. The worktree and its
