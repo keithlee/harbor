@@ -157,7 +157,7 @@ model = "gpt-6-luna"
 | `[hooks.*]` | readiness at `pre_handoff`/`pre_merge`, decision policy at `blocker` | script or skill hooks |
 | `[checks.*]` | none | optional repository commands the skill runs with `harbor workflow checks` |
 | `[github]` | `transport = "rest"` | how the builder reads and writes GitHub: `rest` (built-in helper) or opt-in `mcp` |
-| `[builder]` | `sandbox = false`, `permission_mode = "auto"` | Claude Bash sandbox and tool approval mode, plus optional `device_proof`, `allowed_domains`, `allow_tmp` and `probe_on_start` |
+| `[builder]` | `sandbox = false`, `permission_mode = "auto"` | Claude Bash sandbox and tool approval mode, plus optional `device_proof`, `allowed_domains`, `allow_tmp`, `probe_on_start` and `capability_faults` |
 
 Readiness gates only on facts Harbor can verify itself: fresh evidence, hold
 state, PR identity, mergeability and CI (plus feedback when set to `required`).
@@ -1397,6 +1397,72 @@ file, an emulator you stopped) are not part of the digest: run
 cache. Plain `harbor doctor` prints `Startup probe: on` or `off`, and never
 launches a builder. Verified on macOS with shim builders for both providers;
 see the PR that added it for which real-provider runs were possible.
+
+### Capability faults (`[builder] capability_faults`)
+
+When the builder's runner refuses a command, a path or a host, the builder
+usually ends `blocked` and phrases the refusal as a question. By default that
+blocker is triaged like any other: First Mate tries to answer it from the
+ticket, and otherwise the owner gets a per-ticket escalation. A denial is not
+a product decision, though; it is a configuration fault for the whole
+project. Opt in to treat it as one:
+
+```toml
+[builder]
+capability_faults = true   # absent or false means off: today's behaviour
+```
+
+With it on, a builder turn that ends `blocked` **and** whose runner reported
+structured permission denials is a capability fault. Harbor then:
+
+1. parks the run without triage: First Mate, the protected-path check and
+   the per-ticket escalation are skipped;
+2. sends one operator notice (through the same notifier as Harbor's other
+   operator notices) naming the denied command, path or host and the config
+   key that would allow it. Several tickets that hit the same denial share one
+   notice; a different denial gets its own;
+3. pauses dispatch for the project: no new builds, PR-event or answer
+   resumes, crash recovery or First Mate recovery, until the config digest
+   changes (the digest the [builder probe](#builder-probe-harbor-doctor---probe-builder-probe_on_start)
+   caches by: the project configuration, the workflow package and the
+   provider executable). A digest change from editing the workflow copy is
+   seen on the next poll; registry or pipeline edits need a restart;
+4. after a change, re-runs the builder probe once for that digest. If it
+   passes, the parked runs resume in their existing builder sessions and
+   dispatch reopens. If it fails, Harbor says so and stays paused until the
+   next change.
+
+Harbor never widens a permission itself; allowing the denial is your call.
+The key the notice names follows from what was denied:
+
+| Denied | Example | Key the notice names |
+| --- | --- | --- |
+| a host (a tool call with a URL) | `WebFetch https://docs.example.invalid/` | `[builder] allowed_domains` |
+| a path under `/tmp` or `/private/tmp` | `Write /tmp/out.txt` | `[builder] allow_tmp` |
+| any other path | `Edit /etc/hosts` | `[builder] permission_mode` |
+| a command | `Bash curl ...` | `[builder] permission_mode` (see [Claude builder permissions and sandbox](#claude-builder-permissions-and-sandbox) for `sandbox`) |
+| any other tool | an MCP tool | `[builder] permission_mode` |
+
+The notice shows the denied target with URL credentials and token-like
+values redacted, cut to 100 characters.
+
+Classification uses only the runner's structured data, never the builder's
+prose: a builder that merely says it lacked permission goes to normal triage.
+Claude Code reports denials in its final `result` event as
+`permission_denials` (one entry per refused tool call). Codex's `exec --json`
+stream has no equivalent field, so with a Codex builder the setting has no
+effect and `harbor doctor` says so (`Capability faults: on but inactive for
+codex builders`). Denials on a turn that did not end `blocked` are the
+builder working around them and are ignored.
+
+The pause lives in the ledger's `events` table (`capability_fault.parked`,
+`capability_fault.probe`, `capability_fault.cleared`), so it survives a
+restart. Turning the setting off releases the pause; parked runs are then
+ordinary blocked runs and First Mate's recovery monitor picks them up. The
+probe is a real builder turn, as with `probe_on_start`. Plain `harbor doctor`
+prints `Capability faults: on` or `off`. Verified on macOS with the mock
+lifecycle (shim builder emitting Claude's `permission_denials` shape); not
+verified against a live Claude or Codex denial, or on Linux.
 
 ### Editing mid-run
 
