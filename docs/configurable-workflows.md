@@ -1581,11 +1581,14 @@ When either differs, Harbor resumes each ticket whose latest run:
 
 - is `blocked` with a blocker kind of `env_blocker`,
   `missing_proof_capability` or `github_transport`;
-- blocked before the change. A change found at `harbor start` is dated from
-  that start, so a run that blocked afterwards already ran under the current
-  set-up and is left alone; a workflow edit made while Harbor runs is dated
-  when the next poll sees it;
-- has a retained session, and its ticket is not held, shelved or closed; and
+- blocked before the change. A change found by the first comparison after
+  `harbor start` is dated from that start, so a run that blocked afterwards
+  already ran under the current set-up and is left alone. A workflow edit made
+  while Harbor runs is dated when the next poll sees it, including an edit
+  that puts back the workflow Harbor started with;
+- has a retained session whose provider Harbor recorded, and its ticket is not
+  held, shelved or closed. A run with no recorded provider could only continue
+  in a fresh session, and this setting never starts one; and
 - has not already been resumed for this change.
 
 The builder is resumed in its retained session and worktree and told only that
@@ -1593,19 +1596,25 @@ the set-up changed: to re-test the blocked step, continue if it now works, and
 otherwise report the same blocker again, word for word. Harbor answers no
 question, and no model decides whether to resume. A builder that reports the
 same blocker again pages nobody a second time, because its question is still
-open. Harbor posts a `[Harbor set-up change]` Linear comment when the
-builder launches, notifies the operator of the result, and records the attempt
-in the `setup_resumes` ledger table. The recorded outcome is one of:
+open. Harbor posts a `[Harbor set-up change]` Linear comment once the
+builder process has started (never for an attempt that did not start one),
+notifies the operator of the result, and records the attempt in the
+`setup_resumes` ledger table. The recorded outcome is one of:
 
-- `resumed: the builder got past the blocked step`. Harbor then closes the
-  escalation that held that question open (status `resolved`, with no answer
-  recorded), so the ticket stops showing as waiting on a human. A different
-  question the builder raised in the same turn stays open;
+- `resumed: the builder got past the blocked step`, when the turn ended
+  `waiting` or `completed`. Harbor then closes the escalation that held that
+  question open (status `resolved`, with no answer recorded), so the ticket
+  stops showing as waiting on a human. A different question the builder
+  raised in the same turn stays open;
 - `resumed: the builder is blocked again`. The escalation stays open and the
   ticket waits as before;
-- `not resumed: <why>`, when the retained session could not be resumed or the
-  ticket was held, shelved, closed or superseded first;
-- `resumed, then failed: <why>`, when the builder's turn raised an error;
+- `resumed, then failed: the builder's turn ended <status> (<reason>)`, when
+  the turn crashed, ran out of time or usage, or was stopped. Nothing is known
+  about the fault, so the escalation stays open;
+- `not resumed: <why>`, when the retained session could not be rebuilt, the
+  builder could not be started (no time left on the run, or its executable is
+  missing), or the ticket was held, shelved, closed or superseded first. When
+  the attempt itself ended the run, the notification says to `/retry` it;
 - `interrupted: Harbor stopped before the builder finished`.
 
 What it does not do:
@@ -1627,8 +1636,10 @@ What it does not do:
   OS permission, a booted simulator, a newly exported token value) is not a
   change: answer the escalation, for example `harbor answer <id> "fixed, try
   again"`.
-- The first poll after you turn it on only records the current set-up. A
-  ticket that was already blocked is resumed at the next change, not at once.
+- The first poll after you turn it on for a project only records the current
+  set-up. A ticket that was already blocked is resumed at the next change, not
+  at once. If you turn it off and on again, the set-up recorded before still
+  stands, so a change made while it was off counts when it comes back on.
 
 The registry and `pipeline.md` are read once per `harbor start`, so a change to
 them takes effect at the restart they already need; a workflow edit is seen on

@@ -11,6 +11,7 @@ import pytest
 from harbor import setup_change
 from harbor.config.workflow import load_workflow
 from harbor.poll.linear_poller import PollResult
+from harbor.runner.quota import bind_runner_identity
 from harbor.setup_change import Setup
 from harbor.supervisor import Supervisor, WorktreeDispatcher
 
@@ -21,6 +22,12 @@ ON = "[recovery]\nresume_on_setup_change = true\n"
 BLOCKED = {**HAN86, "summary": "The harbor CLI was refused.",
            "blocker": {"kind": "env_blocker", "question": "May this run use the harbor CLI?"}}
 OLD, NEW, NEWER = Setup("config-1", "build-1"), Setup("config-2", "build-1"), Setup("config-2", "build-2")
+
+
+def identify(db, *run_ids):
+    """Record the provider each run's session belongs to, as a real builder launch does."""
+    for run_id in run_ids:
+        bind_runner_identity(db.connection, run_id, "codex", "test-model", "medium")
 
 
 class Notices:
@@ -36,6 +43,7 @@ class Harness:
 
     def __init__(self, tmp_path, *, final=BLOCKED, workflow=ON, shadow=False, ticket=None, mate_answer=None, db=None):
         self.db = db if db is not None else ledger(tmp_path, final=final)   # ``db``: a restart over the same ledger
+        identify(self.db, "run-HAN-86")
         self.setup = OLD
         loaded = load_workflow(config(tmp_path, extra=workflow))
         dispatcher = WorktreeDispatcher(SimpleNamespace(), lambda *a: None, db=self.db, project="Demo", ticket_scope=ticket)
@@ -183,6 +191,7 @@ def test_only_runs_blocked_before_the_change_are_found(tmp_path):
                finished=120)
     db.connection.execute("UPDATE tickets SET state_type = 'completed' WHERE identifier = 'HAN-92'")  # a closed ticket
     db.connection.commit()
+    identify(db, *(f"run-HAN-{number}" for number in (86, 90, 91, 92, 93, 94)))
     hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
     change = setup_change.Change(NEW, "the project configuration", hour_ago)
 
@@ -203,6 +212,10 @@ def test_only_runs_blocked_before_the_change_are_found(tmp_path):
 def test_a_run_with_no_session_or_no_finish_time_is_skipped(tmp_path):
     db = ledger(tmp_path, final=BLOCKED, finished=120)
     change = setup_change.Change(NEW, "the project configuration", datetime.now(timezone.utc))
+    # No recorded provider: nothing can rebuild the session, so a resume would start a fresh one.
+    assert setup_change.find_cases(db.connection, "Demo", change) == []
+    identify(db, "run-HAN-86")
+    assert len(setup_change.find_cases(db.connection, "Demo", change)) == 1
     db.connection.execute("UPDATE runs SET finished_at = 'not a time'")
     assert setup_change.find_cases(db.connection, "Demo", change) == []
     db.connection.execute("UPDATE runs SET finished_at = ?, session_id = NULL", (iso(120),))
@@ -358,17 +371,151 @@ def test_an_unavailable_session_is_reported_once_and_not_retried(tmp_path):
     harness.db.close()
 
 
-def test_a_builder_that_fails_after_launch_is_recorded_as_such(tmp_path):
+# --------------------------------------------------------------------------
+# Through the real runner: a local script stands in for the builder CLI
+# --------------------------------------------------------------------------
+
+def real_runner(harness, tmp_path, body=None, *, executable=None):
+    """Use Supervisor.resume_session, the real dispatcher and a real CodexRunner on a local script."""
+
+    import sys
+    from harbor.runner.codex import CodexRunner
+
+    if executable is None:
+        executable = tmp_path / "builder"
+        executable.write_text(f"#!{sys.executable}\nimport json, sys\nsys.stdin.read()\n{body}\n")
+        executable.chmod(0o755)
+    del harness.supervisor.resume_session
+    harness.supervisor.dispatcher.runner_factory = lambda worktree, wake: CodexRunner(
+        worktree, db=harness.db, ticket="HAN-86", run_id=wake.run_id, executable=str(executable))
+    return harness.db.record_escalation("HAN-86", "run-HAN-86", "env_blocker", BLOCKED["blocker"]["question"], 2)["id"]
+
+
+def run_state(harness):
+    return tuple(harness.db.connection.execute("SELECT status, terminal_reason, session_id FROM runs").fetchone())
+
+
+def test_a_real_builder_that_gets_past_the_fault_closes_its_question(tmp_path):
     harness = Harness(tmp_path)
+    final = {"type": "result", "result": {"status": "waiting", "outcome": "no_pr", "waiting_on": "human",
+                                         "summary": "the CLI works now", "next_action": "wait", "pr_url": None,
+                                         "blocker": None}}
+    escalation = real_runner(harness, tmp_path, (
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'native-1'}), flush=True)\n"
+        f"print(json.dumps({final!r}), flush=True)"))
     harness.poll()
     harness.setup = NEW
-    harness.result = RuntimeError("the builder crashed")
     harness.poll()
-    assert harness.rows() == [("run-HAN-86", "the project configuration", "resumed, then failed: the builder crashed")]
-    assert len(harness.linear.comments) == 1          # it did launch, so the ticket says why it resumed
+    assert run_state(harness) == ("waiting", None, "native-1")          # the same session continued
+    assert harness.rows() == [("run-HAN-86", "the project configuration", "resumed: the builder got past the blocked step")]
+    assert harness.db.open_escalations() == [] and len(harness.linear.comments) == 1
+    assert harness.db.connection.execute("SELECT status FROM escalations WHERE id = ?", (escalation,)).fetchone()[0] == "resolved"
+    harness.db.close()
+
+
+def test_a_real_builder_whose_turn_crashes_is_not_recorded_as_past_the_fault(tmp_path):
+    harness = Harness(tmp_path)
+    escalation = real_runner(harness, tmp_path, "raise SystemExit(1)")
+    harness.poll()
+    harness.setup = NEW
+    harness.poll()
+    assert run_state(harness)[:2] == ("failed", "unexpected_exit")
+    assert harness.rows() == [("run-HAN-86", "the project configuration",
+                               "resumed, then failed: the builder's turn ended failed (unexpected_exit)")]
+    # The operator's question is still open and answerable; nothing claims the fault is fixed.
+    assert [row["id"] for row in harness.db.open_escalations()] == [escalation]
+    assert len(harness.linear.comments) == 1                             # the process did start
     assert harness.notices.sent == [
         "Harbor resumed HAN-86 after a set-up change (the project configuration changed), but the builder's turn "
-        "failed: the builder crashed."]
+        "ended failed (unexpected_exit). Its escalation is still open."]
+    harness.db.close()
+
+
+def test_a_real_builder_with_no_time_left_is_not_announced_as_resumed(tmp_path):
+    harness = Harness(tmp_path)
+    escalation = real_runner(harness, tmp_path, "raise SystemExit(0)")
+    harness.db.connection.execute("UPDATE runs SET deadline_seconds = 0")
+    harness.db.connection.commit()
+    harness.poll()
+    harness.setup = NEW
+    harness.poll()
+    assert harness.linear.comments == []                                 # no builder process started
+    assert harness.rows() == [("run-HAN-86", "the project configuration",
+                               "not resumed: the builder did not start (deadline exceeded)")]
+    assert [row["id"] for row in harness.db.open_escalations()] == [escalation]
+    assert run_state(harness)[:2] == ("failed", "deadline exceeded")     # the attempt ended the run
+    assert harness.notices.sent == [
+        "HAN-86 builder failed: deadline exceeded. Run /retry HAN-86 to resume the same session.",   # Harbor's own
+        "Harbor could not resume HAN-86 after a set-up change (the project configuration changed): the builder did "
+        "not start (deadline exceeded). Fix the cause, then /retry HAN-86."]
+    harness.db.close()
+
+
+def test_a_real_builder_that_cannot_be_started_is_not_announced_as_resumed(tmp_path):
+    harness = Harness(tmp_path)
+    escalation = real_runner(harness, tmp_path, executable=tmp_path / "no-such-builder")
+    harness.poll()
+    harness.setup = NEW
+    harness.poll()
+    assert harness.linear.comments == []
+    [(_, _, outcome)] = harness.rows()
+    assert outcome.startswith("not resumed: the builder did not start")
+    assert [row["id"] for row in harness.db.open_escalations()] == [escalation]
+    assert harness.notices.sent[-1].startswith("Harbor could not resume HAN-86 after a set-up change")
+    assert "Resuming the builder" not in " ".join(harness.notices.sent)
+    notices = len(harness.notices.sent)
+    harness.poll()
+    assert len(harness.rows()) == 1 and len(harness.notices.sent) == notices   # one attempt for this change
+    harness.db.close()
+
+
+def test_a_run_with_no_recorded_provider_is_never_given_a_fresh_session(tmp_path):
+    """Such a run cannot be rebuilt, and a resume would be delivered into a new session."""
+
+    harness = Harness(tmp_path)
+    harness.db.connection.execute("DELETE FROM runner_identity")
+    harness.db.connection.commit()
+    started = []
+    del harness.supervisor.resume_session
+
+    class Runner:
+        async def start(self, instruction, *, run_id=None):
+            started.append(instruction)
+            return {"status": "completed", "outcome": "no_pr", "summary": "fresh", "run_id": run_id}
+
+        async def resume(self, run_id, instruction):
+            started.append(instruction)
+            return {"status": "completed", "outcome": "no_pr", "summary": "resumed", "run_id": run_id}
+
+    harness.supervisor.dispatcher.runner_factory = lambda worktree, wake: Runner()
+    harness.poll()
+    harness.setup = NEW
+    harness.poll()
+    assert started == [] and harness.rows() == [] and harness.linear.comments == []
+    assert run_state(harness)[2] == "native-1"
+    assert "first_mate_recoveries" not in harness.tables()               # no fresh-session recovery was recorded
+    harness.db.close()
+
+
+def test_reverting_a_live_edit_is_a_change_dated_when_harbor_sees_it(tmp_path):
+    harness = Harness(tmp_path)
+    harness.supervisor._setup_since = datetime.now(timezone.utc) - timedelta(hours=2)   # Harbor started two hours ago
+    harness.poll()
+    package = harness.supervisor.dispatcher.workflow.package
+    original = (package / "workflow.toml").read_text()
+    (package / "workflow.toml").write_text(original + "\n# a bad live edit\n")
+    harness.setup = NEW
+    harness.db.connection.execute("UPDATE runs SET finished_at = ?", (iso(-60),))        # not blocked yet
+    harness.db.connection.commit()
+    harness.poll()                                    # Harbor sees the edit; nothing is blocked before it
+    assert harness.resumed == []
+    harness.db.connection.execute("UPDATE runs SET finished_at = ?", (iso(30),))         # blocks under the edit
+    harness.db.connection.execute("UPDATE setup_state SET changed_at = ?", (iso(45),))   # (the edit was seen 45 min ago)
+    harness.db.connection.commit()
+    (package / "workflow.toml").write_text(original)  # the operator reverts it: the start-up workflow again
+    harness.setup = OLD
+    harness.poll()
+    assert [run_id for run_id, _ in harness.resumed] == ["run-HAN-86"]
     harness.db.close()
 
 

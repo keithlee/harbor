@@ -215,6 +215,11 @@ def find_cases(connection: sqlite3.Connection, project: str, change: Change, *,
             continue  # it blocked under the current set-up: nothing changed for it
         if _resumed_for(connection, str(run_id)) == change.setup:
             continue  # one resume per change, whether or not it worked
+        from harbor.runner.quota import runner_identity
+        if runner_identity(connection, str(run_id)) is None:
+            # No recorded provider: nothing can rebuild this session, and a resume would be
+            # delivered into a fresh one. This step only ever continues the retained session.
+            continue
         from harbor.unblock import _question
         cases.append(Case(project, str(ticket), str(run_id), str(session), str(linear_id or ""),
                           str(blocker.get("kind")), _question(blocker)))
