@@ -1412,6 +1412,11 @@ class Supervisor:
         # Ledger handoffs (run id + finish time) already checked by this
         # process; a restart re-derives parked handoffs from the runs table.
         self._handoffs_seen: set[str] = set()
+        # Opt-in ``[builder] capability_faults``: the probe that re-checks a
+        # changed config before parked runs resume (``harbor.probe`` when None;
+        # tests inject one), and the task running it.
+        self.capability_prober: Callable[[Any, Any], Awaitable[bool]] | None = None
+        self._capability_task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.heartbeat = heartbeat or Heartbeat(
@@ -3096,6 +3101,7 @@ class Supervisor:
             if isinstance(result, Mapping):
                 await self._report_result(wake, result)
                 await self._cleanup_merged_worktree(wake, result)
+                await self._park_capability_fault(wake, result)
             return
         if not isinstance(result, Mapping):
             return
@@ -3103,6 +3109,10 @@ class Supervisor:
             self._record_observed_push(wake, result)
         await self._report_result(wake, result)
         await self._cleanup_merged_worktree(wake, result)
+        if await self._park_capability_fault(wake, result):
+            # A runner permission denial is a project config fault: it never
+            # reaches citation triage or the protected-path check.
+            return
         status = str(result.get("status", "")).casefold()
         if status != "blocked" and not isinstance(result.get("blocker"), Mapping):
             return
@@ -3164,6 +3174,137 @@ class Supervisor:
         except BaseException as exc:
             self._end_cancelled_triage(run_id, exc)
             raise
+
+    # -- capability faults ([builder] capability_faults, harbor.capability_fault) --
+
+    def _capability_workflow(self) -> Any | None:
+        """The current workflow when ``[builder] capability_faults`` is on, else ``None``."""
+
+        workflow = getattr(self.dispatcher, "workflow", None)
+        if workflow is None:
+            return None
+        from harbor.config.workflow import builder_capability_faults
+        try:
+            # Read the operator's current copy without swapping the
+            # dispatcher's snapshot, so the feature off changes nothing.
+            reload = getattr(workflow, "reload", None)
+            if callable(reload):
+                workflow = reload()
+            return workflow if builder_capability_faults(workflow.config) else None
+        except (OSError, ValueError):
+            return None  # an unreadable workflow fails dispatch on its own
+
+    def _capability_digest(self, workflow: Any) -> str:
+        """The probe's config digest (``harbor.probe.config_digest``), or the workflow digest."""
+
+        config = getattr(self.poller, "config", None)
+        if config is None:
+            return str(getattr(workflow, "digest", "") or "")
+        from harbor.probe import config_digest
+        return config_digest(config, workflow)
+
+    def _capability_paused(self) -> bool:
+        connection = getattr(self.db, "connection", None) if self.db is not None else None
+        if connection is None or self._capability_workflow() is None:
+            return False
+        from harbor import capability_fault
+        return bool(capability_fault.open_parks(connection, self.project))
+
+    async def _park_capability_fault(self, wake: Wake, result: Mapping[str, Any]) -> bool:
+        """Park a blocked turn the runner denied; True when it was a capability fault.
+
+        One notice per distinct denial for the project: a second ticket hitting
+        the same denial joins the pause silently. Nothing is triaged, resumed
+        or written to the config.
+        """
+
+        from harbor import capability_fault
+        fault = capability_fault.classify(result)
+        connection = getattr(self.db, "connection", None) if self.db is not None else None
+        if fault is None or self.shadow or self.read_only or connection is None:
+            return False
+        workflow = self._capability_workflow()
+        if workflow is None:
+            return False
+        if wake.run_id and result.get("run_id") and str(result["run_id"]) != str(wake.run_id):
+            return False  # a result claiming another run changes nothing here
+        identifier = self._ticket_key(wake.ticket)
+        run_id = self._run_id_for_result(wake, result) or str(result.get("run_id") or wake.run_id or "")
+        digest = self._capability_digest(workflow)
+        new = capability_fault.record_park(connection, self.project, ticket=identifier, run_id=run_id,
+                                           fault=fault, digest=digest)
+        if new:
+            await self._notify_operator(
+                f"capability-fault:{fault.signature}:{digest}",
+                capability_fault.notice(self.project, identifier, fault),
+            )
+        return True
+
+    def _check_capability_faults(self) -> None:
+        """Probe once per changed config digest while paused; never twice at once."""
+
+        if self._capability_task is not None and not self._capability_task.done():
+            return
+        workflow = self._capability_workflow()
+        connection = getattr(self.db, "connection", None) if self.db is not None else None
+        if workflow is None or connection is None:
+            return
+        from harbor import capability_fault
+        digest = self._capability_digest(workflow)
+        parks = capability_fault.open_parks(connection, self.project)
+        if not parks or all(item.get("config_digest") == digest for item in parks):
+            return  # nothing changed since the runs parked
+        if capability_fault.probed(connection, self.project, digest):
+            return  # this config was already probed and failed; wait for another change
+        self._capability_task = asyncio.create_task(
+            self._probe_and_resume(workflow, digest), name=f"harbor-capability-probe-{self.project}",
+        )
+
+    async def _probe_and_resume(self, workflow: Any, digest: str) -> None:
+        from harbor import capability_fault
+        connection = self.db.connection
+        config = getattr(self.poller, "config", None)
+        prober = self.capability_prober
+        try:
+            if prober is None:
+                from harbor.probe import run_probe
+                report = await run_probe(config)
+                passed = report.passed
+                detail = "; ".join(line for line in report.lines() if "FAILED" in line)
+            else:
+                passed, detail = bool(await prober(config, workflow)), ""
+        except Exception as exc:  # a crashed probe is a failed probe
+            passed, detail = False, f"the probe crashed: {type(exc).__name__}: {exc}"
+        parks = capability_fault.open_parks(connection, self.project)
+        capability_fault.record_probe(connection, self.project, digest, passed)
+        if not passed:
+            await self._notify_operator(
+                f"capability-probe-failed:{digest}",
+                f"{self.project}: the config changed but the builder probe failed, so dispatch stays paused. "
+                f"{detail or 'Run harbor doctor ' + self.project + ' --probe to see why.'}",
+            )
+            return
+        for park in parks:
+            identifier, run_id = str(park.get("ticket") or ""), str(park.get("run_id") or "")
+            if not identifier or not run_id or not self._in_scope(identifier):
+                continue
+            denied = "; ".join(f"{d.get('kind')} {d.get('target')}" for d in park.get("denials") or ())
+            prompt = (f"Continue ticket {identifier} in the existing builder session. Your runner denied {denied}. "
+                      "The project's builder configuration changed and Harbor's builder probe passed. Rerun the "
+                      "denied operation; if it is still denied, report it as blocked again. Then continue your "
+                      "workflow; do not load the skill again and do not create a replacement session.")
+
+            async def resume(identifier: str = identifier, run_id: str = run_id, prompt: str = prompt) -> None:
+                if not await self.resume_session(run_id, prompt):
+                    await self._notify_operator(
+                        f"capability-resume-failed:{run_id}",
+                        f"{identifier}: the builder probe passed but the parked run could not be resumed; "
+                        f"run /retry {identifier}.",
+                    )
+
+            task = asyncio.create_task(resume(), name=f"harbor-recovery-capability-{identifier}")
+            self._dispatch_tasks[identifier] = task
+            task.add_done_callback(lambda done, key=identifier: self._dispatch_finished(key, done))
 
     def _retry_first_mate_failure(self, run_id: Any, exc: BaseException) -> bool:
         """Give a failed First Mate invocation its automatic triage retry.
@@ -3869,6 +4010,9 @@ class Supervisor:
             self.github_error = github_error
 
         self.last_pr_facts = tuple(github_facts)
+        # A capability fault pauses every dispatch path for the project:
+        # builds, PR-event and answer resumes, recovery and First Mate.
+        capability_paused = not self.shadow and self._capability_paused()
         grouped = self._github_facts_by_ticket(result.tickets, github_facts)
         self.last_wakes = []
         fleet_tickets: list[dict[str, Any]] = []
@@ -3903,7 +4047,7 @@ class Supervisor:
             # foreign ticket must never even enter ``decide``.
             if not self._in_scope(ticket):
                 continue
-            if facts:
+            if facts and not capability_paused:
                 try:
                     await self._process_pr_events(ticket, facts, is_current=is_current)
                 except PREventDeliveryExhausted as exc:
@@ -3933,7 +4077,8 @@ class Supervisor:
                         ticket["handoff"] = handoff
             pending_run = self._latest_run(identifier) or {}
             quota_wait = pending_run.get("terminal_reason") == "usage_limit_exceeded"
-            wake = self.decider.decide(ticket, facts) if self.decider is not None and not quota_wait else None
+            wake = (self.decider.decide(ticket, facts)
+                    if self.decider is not None and not quota_wait and not capability_paused else None)
             take_stops = getattr(self.decider, "take_stops", None)
             for stop in (take_stops() if callable(take_stops) else ()):
                 await self._notify_redelivery_cap(stop)
@@ -3942,7 +4087,10 @@ class Supervisor:
         if not is_current():
             return result
         self._fleet_tickets = tuple(fleet_tickets)
-        if not self.shadow:
+        if not self.shadow and capability_paused:
+            await self._retry_pending_handoffs()
+            self._check_capability_faults()
+        elif not self.shadow:
             await self._retry_pending_handoffs()
             from harbor.answer_queue import drain
             drain(self)
@@ -4257,7 +4405,7 @@ class Supervisor:
         ladder = self.unblock_ladder
         checker = getattr(ladder, "can_retry_deterministically", None) if ladder is not None else None
         connection = getattr(self.db, "connection", None) if self.db is not None else None
-        if not callable(checker) or connection is None or self.shadow:
+        if not callable(checker) or connection is None or self.shadow or self._capability_paused():
             return []
         tickets = {
             str(item.get("identifier")): item

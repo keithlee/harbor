@@ -75,7 +75,13 @@ while not reply.exists():
         sys.exit("mock builder got no reply")
     time.sleep(0.01)
 print(json.dumps({{"type": "thread.started", "thread_id": {session!r}}}), flush=True)
-print(json.dumps({{"type": "result", "result": json.loads(reply.read_text())}}), flush=True)
+result = json.loads(reply.read_text())
+# A reply may carry the runner's own permission denials, as Claude Code's result event does.
+denials = result.pop("permission_denials", None) if isinstance(result, dict) else None
+event = {{"type": "result", "result": result}}
+if denials is not None:
+    event["permission_denials"] = denials
+print(json.dumps(event), flush=True)
 '''
 
 
@@ -436,7 +442,8 @@ class Mock:
                                        disk_usage=lambda _: 100.0, install_command="none")
 
         def factory(worktree: Any, wake: Any) -> CodexRunner:
-            return CodexRunner(getattr(worktree, "path", worktree), db=db, ticket=TICKET, run_id=wake.run_id,
+            ticket = str(wake.ticket.get("identifier") or TICKET)
+            return CodexRunner(getattr(worktree, "path", worktree), db=db, ticket=ticket, run_id=wake.run_id,
                                executable=str(shim), deadline_seconds=120)
 
         dispatcher = WorktreeDispatcher(self.manager, factory, db=db, project=PROJECT)
@@ -498,6 +505,11 @@ class Mock:
                 break
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.supervisor._drain_recoveries()
+        probe = self.supervisor._capability_task
+        if probe is not None and not probe.done():
+            await probe  # a capability-fault probe, then the resumes it scheduled
+            for task in [t for t in self.supervisor._dispatch_tasks.values() if not t.done()]:
+                await asyncio.gather(task, return_exceptions=True)
         if self._serving is not None and self._serving.done():
             self._serving.result()  # surface a builder failure instead of hanging
 
