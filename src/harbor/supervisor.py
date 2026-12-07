@@ -303,6 +303,17 @@ class WorktreeDispatcher:
 
         return self.ticket_scope.matches(value)
 
+    def forget_runner(self, identifier: str) -> None:
+        """Drop an idle builder's in-memory handle, so the next resume rebuilds it from the ledger.
+
+        A handle carries the builder settings the factory gave it when it was
+        built; the session and worktree are in the ledger and are not touched.
+        """
+
+        key = self._live_runner_key(identifier)
+        if key is not None and not self._run_is_running(identifier):
+            self.runners.pop(key, None)
+
     def _retained_runners(self) -> tuple[Any, ...]:
         """Return only builders owned by this invocation's ticket scope."""
 
@@ -5005,6 +5016,11 @@ class Supervisor:
                     return
                 # The escalation that holds this blocker's question open, if any.
                 parked_on = open_escalation_id(connection, case.ticket, case.question)
+                # A handle kept from an earlier turn has that turn's builder
+                # settings: rebuild it, or the builder re-tests under the old set-up.
+                forget = getattr(self.dispatcher, "forget_runner", None)
+                if callable(forget):
+                    forget(case.ticket)
                 delivered = await self.resume_session(case.run_id, setup_change.instruction(case, change),
                                                       before_launch=before_launch)
                 # A resume seam that never reached a Harbor runner can only report success.
@@ -5014,6 +5030,12 @@ class Supervisor:
                 run = self._latest_run(case.ticket) or {}
                 status = str(run.get("status") or "").casefold() if run.get("id") == case.run_id else ""
                 why = " ".join(str(run.get("terminal_reason") or "").split()) if status else ""
+                try:
+                    final = json.loads(str(run.get("final_json") or "{}")) if status else {}
+                except ValueError:
+                    final = {}
+                if status in {"waiting", "completed"} and isinstance(final, Mapping) and isinstance(final.get("blocker"), Mapping):
+                    status = "blocked"  # a result that carries a blocker is a block, whatever its status says
                 if not delivered:
                     reason = self.resume_failure_reason(case.run_id) or "the retained builder session is not available"
                     outcome = f"not resumed: {reason}"
@@ -5067,8 +5089,8 @@ class Supervisor:
                 # could not be started): the run needs a retry, not an answer.
                 message = (f"Harbor could not resume {case.ticket} after {what}: {detail}. "
                            f"Fix the cause, then /retry {case.ticket}.")
-            await self._notify_operator(f"setup-resume:{case.run_id}:{change.setup.config[:12]}:{change.setup.build[:12]}",
-                                        message)
+            # One notice per attempt: the change's time tells a set-up that recurs apart.
+            await self._notify_operator(f"setup-resume:{case.run_id}:{change.at.isoformat()}", message)
 
         task = asyncio.create_task(run(), name=f"harbor-recovery-setup-{case.ticket}")
         # Tracked like a delivery, so no second builder starts for this ticket.

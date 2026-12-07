@@ -1591,6 +1591,11 @@ When either differs, Harbor resumes each ticket whose latest run:
   in a fresh session, and this setting never starts one; and
 - has not already been resumed for this change.
 
+Harbor rebuilds the builder's handle for this resume, so `[builder]` settings
+edited while Harbor runs (sandbox, permission mode, allowed domains, device
+proof) apply to the re-test. Each attempt has its own Linear comment, which
+gives the time the change was seen, and its own notification.
+
 The builder is resumed in its retained session and worktree and told only that
 the set-up changed: to re-test the blocked step, continue if it now works, and
 otherwise report the same blocker again, word for word. Harbor answers no
@@ -1602,12 +1607,13 @@ notifies the operator of the result, and records the attempt in the
 `setup_resumes` ledger table. The recorded outcome is one of:
 
 - `resumed: the builder got past the blocked step`, when the turn ended
-  `waiting` or `completed`. Harbor then closes the escalation that held that
+  `waiting` or `completed` and its result carries no blocker. Harbor then closes the escalation that held that
   question open (status `resolved`, with no answer recorded), so the ticket
   stops showing as waiting on a human. A different question the builder
   raised in the same turn stays open;
-- `resumed: the builder is blocked again`. The escalation stays open and the
-  ticket waits as before;
+- `resumed: the builder is blocked again`, when the turn ended `blocked` or
+  its result still carries a blocker. The escalation stays open and the ticket
+  waits as before;
 - `resumed, then failed: the builder's turn ended <status> (<reason>)`, when
   the turn crashed, ran out of time or usage, or was stopped. Nothing is known
   about the fault, so the escalation stays open;

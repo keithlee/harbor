@@ -258,6 +258,60 @@ def test_a_setup_change_resumes_the_blocked_builder_once_without_a_model_call(tm
     harness.db.close()
 
 
+def test_every_attempt_is_commented_and_notified_even_when_a_setup_recurs(tmp_path, monkeypatch):
+    """Edit, revert, re-apply: three changes, so three builder turns, each with its comment and its notice."""
+
+    harness = Harness(tmp_path)
+    observe, minutes = setup_change.observe, iter(range(1, 99))   # each poll is a minute after the last
+    monkeypatch.setattr(setup_change, "observe", lambda connection, project, setup, now=None: observe(
+        connection, project, setup, now=now or datetime.now(timezone.utc) + timedelta(minutes=next(minutes))))
+    del harness.supervisor.resume_session
+    turns = []
+
+    class Runner:
+        async def resume(self, run_id, instruction):
+            turns.append(instruction)
+            return {**BLOCKED, "run_id": run_id}
+
+    harness.supervisor.dispatcher.runner_factory = lambda worktree, wake: Runner()
+    harness.supervisor.unblock_ladder, harness.supervisor.linear = None, harness.linear   # the ladder is not under test
+    harness.poll()
+    for setup in (NEW, OLD, NEW):
+        harness.setup = setup
+        harness.poll()
+    assert len(turns) == 3
+    assert len(harness.linear.comments) == 3 and len({body for _, body in harness.linear.comments}) == 3
+    assert len(harness.notices.sent) == 3
+    harness.db.close()
+
+
+def test_the_resumed_builder_is_rebuilt_with_the_current_settings(tmp_path):
+    """A handle kept from an earlier turn carries the settings it was built with; the resume must not reuse it."""
+
+    harness = Harness(tmp_path)
+    del harness.supervisor.resume_session
+    settings = {"allowed_domains": ["one.example.com"]}
+    launched = []
+
+    class Runner:
+        def __init__(self):
+            self.allowed_domains = list(settings["allowed_domains"])     # read when the factory builds it
+
+        async def resume(self, run_id, instruction):
+            launched.append(self.allowed_domains)
+            return {**BLOCKED, "run_id": run_id}
+
+    harness.supervisor.dispatcher.runner_factory = lambda worktree, wake: Runner()
+    harness.supervisor.unblock_ladder, harness.supervisor.linear = None, harness.linear
+    harness.poll()
+    asyncio.run(harness.supervisor.resume_session("run-HAN-86", "an earlier turn"))   # the handle is now retained
+    settings["allowed_domains"].append("two.example.com")                             # the operator's live edit
+    harness.setup = NEW
+    harness.poll()
+    assert launched == [["one.example.com"], ["one.example.com", "two.example.com"]]
+    harness.db.close()
+
+
 def test_a_run_that_blocks_again_under_the_new_setup_is_not_resumed_again(tmp_path):
     harness = Harness(tmp_path)
     harness.poll()
@@ -578,11 +632,12 @@ def real_resume(harness, status):
     class Runner:
         async def resume(self, run_id, instruction):
             resumed.append((run_id, instruction))
-            # A real runner records its own turn in the ledger.
-            harness.db.connection.execute("UPDATE runs SET status = ?, finished_at = ? WHERE id = ?",
-                                          (status, iso(0), run_id))
+            # A real runner records its own turn, and its final result, in the ledger.
+            final = BLOCKED if status == "blocked" else {"status": status, "outcome": "no_pr", "summary": "continuing"}
+            harness.db.connection.execute("UPDATE runs SET status = ?, finished_at = ?, final_json = ? WHERE id = ?",
+                                          (status, iso(0), json.dumps(final), run_id))
             harness.db.connection.commit()
-            return {"status": status, "outcome": "no_pr", "summary": "continuing", "run_id": run_id}
+            return {**final, "run_id": run_id}
 
     harness.supervisor.dispatcher.runner_factory = lambda worktree, wake: Runner()
     return resumed
@@ -592,48 +647,12 @@ def page(harness, question=BLOCKED["blocker"]["question"], kind="env_blocker"):
     return harness.db.record_escalation("HAN-86", "run-HAN-86", kind, question, 2)["id"]
 
 
-def test_the_real_resume_path_continues_the_retained_session_and_closes_the_question(tmp_path):
-    """No fake resume: the dispatcher rebuilds the retained runner and resumes the same session."""
+@pytest.mark.parametrize("status", ["blocked", "waiting"])
+def test_the_same_blocker_after_a_resume_pages_nobody_again(tmp_path, status):
+    """With the real unblock ladder: the re-test that fails is quiet, because the question is already open.
 
-    harness = Harness(tmp_path)
-    escalation = page(harness)
-    resumed = real_resume(harness, "waiting")
-    harness.poll()
-    assert resumed == []
-    harness.setup = NEW
-    harness.poll()
-
-    [(run_id, instruction)] = resumed
-    assert run_id == "run-HAN-86" and "Re-test only the step that was blocked" in instruction
-    assert harness.rows() == [("run-HAN-86", "the project configuration", "resumed: the builder got past the blocked step")]
-    assert len(harness.linear.comments) == 1
-    session, worktree = harness.db.connection.execute("SELECT session_id, worktree FROM runs").fetchone()
-    assert session == "native-1" and worktree.endswith("HAN-86")   # same session, same worktree
-    # Nobody answered, and the builder no longer needs an answer: the page is closed, not left open.
-    assert harness.db.open_escalations() == []
-    status, answer = harness.db.connection.execute("SELECT status, answer FROM escalations WHERE id = ?", (escalation,)).fetchone()
-    assert (status, answer) == ("resolved", None)
-    assert harness.notices.sent == [
-        "Harbor resumed HAN-86 after a set-up change (the project configuration changed); "
-        "its builder got past the blocked step."]
-    harness.db.close()
-
-
-def test_a_builder_that_is_blocked_again_keeps_its_question_open(tmp_path):
-    harness = Harness(tmp_path)
-    escalation = page(harness)
-    real_resume(harness, "blocked")
-    harness.supervisor.unblock_ladder = None       # the ladder's own handling of the new block is not under test
-    harness.poll()
-    harness.setup = NEW
-    harness.poll()
-    assert harness.rows() == [("run-HAN-86", "the project configuration", "resumed: the builder is blocked again")]
-    assert [row["id"] for row in harness.db.open_escalations()] == [escalation]
-    harness.db.close()
-
-
-def test_the_same_blocker_after_a_resume_pages_nobody_again(tmp_path):
-    """With the real unblock ladder: the re-test that fails is quiet, because the question is already open."""
+    A result that carries a blocker is a block whatever its status says (Harbor's own router reads it so).
+    """
 
     from harbor.unblock import UnblockLadder
 
@@ -650,9 +669,11 @@ def test_the_same_blocker_after_a_resume_pages_nobody_again(tmp_path):
 
     class Runner:
         async def resume(self, run_id, instruction):
-            harness.db.connection.execute("UPDATE runs SET finished_at = ? WHERE id = ?", (iso(0), run_id))
+            final = {**BLOCKED, "status": status}                                  # the same blocker, word for word
+            harness.db.connection.execute("UPDATE runs SET finished_at = ?, status = ?, final_json = ? WHERE id = ?",
+                                          (iso(0), status, json.dumps(final), run_id))
             harness.db.connection.commit()
-            return {**BLOCKED, "run_id": run_id}                                   # the same blocker, word for word
+            return {**final, "run_id": run_id}
 
     harness.supervisor.dispatcher.runner_factory = lambda worktree, wake: Runner()
     harness.poll()

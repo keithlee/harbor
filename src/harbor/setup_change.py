@@ -269,8 +269,9 @@ def comment(case: Case, change: Change) -> str:
     return (
         f"[Harbor set-up change] Resuming the builder for {case.ticket}.\n"
         f"It was blocked on a set-up fault ({case.kind}): {_preview(case.question) or 'no question recorded'}\n"
-        f"Since then {change.what} changed, so Harbor asked the builder to re-test the blocked step in its retained "
-        "session. Nobody answered the question. If the fault is still there the builder reports the same blocker "
+        f"Since then {change.what} changed (seen {change.at.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC), so "
+        "Harbor asked the builder to re-test the blocked step in its retained session. Nobody answered the "
+        "question. If the fault is still there the builder reports the same blocker "
         f"again and this ticket waits as before ({SETTING} = true)."
     )
 
