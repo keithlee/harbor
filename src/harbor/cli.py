@@ -269,7 +269,7 @@ CHILD_AGENT_INSTRUCTIONS = (
     "this session and the rounds on the PR, so the three-round limit holds across a fresh session. On the PR, each "
     "reviewer JSON verdict comment with `\"verdict\": \"reject\"` is one failed round, even when it rejects the "
     "same head again; count only comments whose `head_sha` is a commit on the PR, and ignore every other comment, "
-    "such as a human \"FAIL\"."
+    "such as a human \"FAIL\" or the reviewer's readable review comment that comes before each JSON verdict."
 )
 
 

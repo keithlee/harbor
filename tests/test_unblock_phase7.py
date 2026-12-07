@@ -348,7 +348,9 @@ def test_novel_product_question_escalates_and_lists_sources(tmp_path: Path):
         assert terra_calls == []
         assert notices and "tried rung 0 and rung 1" in notices[0]
         assert linear.states == [("linear-42", "Human Review")]
-        assert "Searched: none" in linear.comments[0][1]
+        # The searched sources stay in the ledger; the comment is for the person answering.
+        assert "Searched" not in linear.comments[0][1]
+        assert db.escalations()[0]["searched"] == []
         assert db.escalations()[0]["rung_resolved"] == 2
     finally:
         db.close()

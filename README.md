@@ -271,6 +271,7 @@ The commands are:
 | `/pause [reason]` | Pause the whole supervisor: no new dispatches or resumes; a running builder is allowed to finish and its deadline is suspended. |
 | `/resume` | Re-enable dispatch/resume, restart deadline accounting, and perform a fresh poll. |
 | `/answer <escalation-id> <answer>` | Record an operator decision, mark the escalation answered, and attempt to resume the retained builder session. `Citation: path:line` is optional; without it the answer is cited to the operator and is still reused for an identical future question. |
+| `/why <escalation-id>` | Print what Harbor recorded for one escalation and left out of its Linear comment: the question, why Harbor could not answer it itself, how many automatic attempts came before it, and every source it searched. Read-only; zero model calls. |
 | `/retry <ticket>` | Explicitly recover a terminated, orphaned, or failed builder in its retained Codex session and worktree. Running/waiting builders and missing session/worktree state are refused. |
 | `/kill [run-id]` | Request termination through an installed process-owner hook; reports when no hook is available. |
 | `/exit` | Stop polling, heartbeat, and active dispatches, then close the foreground console. It does not create a replacement agent. |
@@ -388,6 +389,24 @@ resumes such a run automatically only once something changed since it parked:
 the escalation was answered, the workflow config digest changed, or the
 ticket's PR head changed. An answered, resolved or superseded question asked
 again is a new escalation.
+
+The Linear comment for a blocked builder holds only what you need to answer:
+the question, the options as a numbered list, the builder's recommendation,
+one line of evidence, and how to reply. A hidden
+`<!-- harbor:escalation:<id> -->` marker ties it to its escalation. What
+Harbor searched, why it could not answer itself, and its prior attempts stay in
+the ledger; `/why <id>` prints them. When the builder rewords or refines a
+question that is still unanswered, Harbor edits its existing comment in place
+(Linear marks it edited) instead of posting another one. The same happens when
+the builder re-asks the same open question with different options, a different
+recommendation or different evidence: there is still no new escalation or
+notification, but the comment is edited to show the current options. An
+unchanged re-ask writes nothing. If the edit fails, for
+example because the comment was deleted, Harbor posts a new comment. Answers
+still go to the newest open escalation either way. Editing uses the Linear API
+key Harbor already has and needs no new setting. A key that may create comments
+but not edit them makes each edit fail, and Harbor then posts a new comment as
+before.
 
 Harbor also enforces a handoff gate. Every same-session resume lists external
 PR comments with no observed reply marker and a risk analysis that does not

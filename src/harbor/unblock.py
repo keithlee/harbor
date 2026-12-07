@@ -28,6 +28,7 @@ from typing import Any, Literal
 from harbor import auto_accept as auto_accept_policy
 from harbor.auto_accept import AutoAcceptPolicy
 from harbor import decision_risk
+from harbor import escalation_comment
 from harbor.db import apply_phase7_migration
 from harbor.facts.remediation import RemediationResult, execute_remediation
 from harbor.resources import runtime_asset
@@ -995,12 +996,19 @@ def _reply_instruction(escalation_id: Any) -> str:
 
 
 async def _linear_comment(linear: Any, db: Any, issue_id: str, body: str) -> bool:
+    posted, _ = await _linear_comment_result(linear, db, issue_id, body)
+    return posted
+
+
+async def _linear_comment_result(linear: Any, db: Any, issue_id: str, body: str) -> tuple[bool, Any]:
+    """Post one Linear comment; ``(written, API result)``."""
+
     if linear is None:
-        return False
+        return False, None
     if db is not None:
         exists = getattr(db, "comment_receipt_exists", None)
         if callable(exists) and exists(issue_id, body=body):
-            return False
+            return False, None
     target = None
     for name in ("create_comment_once", "create_comment", "post_comment", "add_comment", "comment"):
         candidate = getattr(linear, name, None)
@@ -1010,7 +1018,7 @@ async def _linear_comment(linear: Any, db: Any, issue_id: str, body: str) -> boo
     if target is None and callable(linear):
         target = linear
     if target is None:
-        return False
+        return False, None
     try:
         signature = inspect.signature(target)
     except (TypeError, ValueError):
@@ -1023,12 +1031,12 @@ async def _linear_comment(linear: Any, db: Any, issue_id: str, body: str) -> boo
     if result is None and getattr(target, "__name__", "") == "create_comment_once":
         # ``create_comment_once`` uses None as its duplicate receipt signal;
         # do not report a Linear write when the HTTP request was suppressed.
-        return False
+        return False, None
     if db is not None:
         record = getattr(db, "record_comment_receipt", None)
         if callable(record) and not getattr(target, "__name__", "").endswith("_once"):
             record(issue_id, _extract_comment_id(result), body)
-    return True
+    return True, result
 
 
 async def _linear_state(linear: Any, issue_id: str, state: str, *, state_id: str | None = None) -> bool:
@@ -1235,6 +1243,33 @@ class UnblockLadder:
             ticket_id, run_id, kind, question, int(_value(escalation, "rung_resolved", default=2) or 2), "park", False,
             reason=f"the same question is already open as escalation #{escalation_id}; not escalated again",
             escalation=dict(escalation),
+        )
+
+    async def _refresh_comment(
+        self, ticket: Mapping[str, Any], ticket_id: str, escalation: Mapping[str, Any], blocker_value: Mapping[str, Any],
+    ) -> str:
+        """Edit the open escalation's comment when its rendered body changed.
+
+        Only an escalation Harbor already commented on is refreshed, rendered
+        with its recorded question and its earlier note, so an identical
+        re-ask writes nothing.  ``""`` when nothing was written.
+        """
+
+        escalation_id = _value(escalation, "id", default=None)
+        issue_id = _issue_id(ticket)
+        shown = escalation_comment.last_posted(self.db, issue_id, escalation_id)
+        if shown is None:
+            return ""
+        body = escalation_comment.render(
+            ticket_id, escalation_id, blocker_value, question=str(_value(escalation, "question", default="")),
+            reply=_reply_instruction(escalation_id), note=shown["note"],
+        )
+        if escalation_comment.unchanged(self.db, issue_id, escalation_id, body):
+            return ""
+        return await escalation_comment.post(
+            self.linear, self.db, issue_id, ticket_id, escalation_id, body,
+            lambda: _linear_comment_result(self.linear, self.db, issue_id, body), _extract_comment_id,
+            note=shown["note"],
         )
 
     def _mark_notified(self, escalation: Mapping[str, Any] | None) -> None:
@@ -1446,7 +1481,11 @@ class UnblockLadder:
         # open must not open, comment, notify or resume anything new.
         repeat = self._open_repeat(ticket_id, question)
         if repeat is not None:
-            return self._park_repeat(ticket_id, run_id, kind, question, repeat)
+            parked = self._park_repeat(ticket_id, run_id, kind, question, repeat)
+            # The options, recommendation or evidence may have changed: keep
+            # the comment showing what the builder is asking now.
+            written = await self._refresh_comment(ticket, ticket_id, repeat, blocker_value)
+            return dataclasses.replace(parked, linear_writes=(written,)) if written else parked
 
         # Whether Harbor itself observed the worktree's changed paths.  Without
         # that observation protection is unknown, and auto-accept fails closed.
@@ -1643,10 +1682,9 @@ class UnblockLadder:
             )
 
         # Rung 2 is the first point where Harbor parks the ticket, comments on
-        # Linear, and pages the operator.  The reason includes every source it
-        # checked so an operator can answer without repeating the search.
+        # Linear, and pages the operator.  The ledger row keeps the reason and
+        # every source it checked (``/why``); the comment stays readable.
         searched = triage_result.searched
-        searched_text = ", ".join(searched) if searched else "none"
         reason = triage_result.reason or "no authoritative answer found"
         # Record before any external write or notification: the row's id is
         # what the operator answers, and a failed notifier must never leave an
@@ -1753,21 +1791,22 @@ class UnblockLadder:
                 return accepted
             _audit_escalated(self.db, audit_id, accepted)
             assessment = dataclasses.replace(assessment, status="refused", reason=accepted)
-        body = (
-            f"[harbor] Blocked {ticket_id} after deterministic remediation and rung-1 triage ({label}).\n"
-            f"Question: {question}\n"
-            f"Reason: {reason}\n"
-            f"Searched: {searched_text}\n"
-            f"Options: {json.dumps(blocker_value.get('options', []))}\n"
-            f"Recommendation: {blocker_value.get('recommendation') or 'No supported recommendation'}\n"
-            f"Evidence: {json.dumps(blocker_value.get('evidence', []))}\n"
-            f"Prior attempts: {self._prior_rung_zero(ticket_id, kind) + self._prior_rung_one(ticket_id, kind)}\n"
-            + (auto_accept_policy.refusal_line(assessment) if assessment.status == "refused" else "")
-            + _reply_instruction(escalation_id)
+        # Only what a person needs to answer.  The reason, the searched
+        # sources and the prior attempts stay in the ledger (``/why``).
+        note = auto_accept_policy.refusal_line(assessment) if assessment.status == "refused" else ""
+        body = escalation_comment.render(
+            ticket_id, escalation_id, blocker_value, question=question,
+            reply=_reply_instruction(escalation_id), note=note,
         )
         writes: list[str] = []
-        if await _linear_comment(self.linear, self.db, _issue_id(ticket), body):
-            writes.append("comment")
+        issue_id = _issue_id(ticket)
+        written = await escalation_comment.post(
+            self.linear, self.db, issue_id, ticket_id, escalation_id, body,
+            lambda: _linear_comment_result(self.linear, self.db, issue_id, body), _extract_comment_id,
+            note=note,
+        )
+        if written:
+            writes.append(written)
         human = is_product_decision(blocker_value) or _kind(blocker_value) in {
             "product_decision",
             "new_product_decision",

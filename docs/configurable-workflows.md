@@ -517,9 +517,17 @@ Rationale: documentation-only change; reverting is one commit.
 <!-- harbor:risk-sha:0123456789abcdef0123456789abcdef01234567 -->
 ```
 
+The reviewer posts two PR comments. The first is a readable review for
+people: per-criterion PASS/FAIL with evidence, findings, and the risk tier with
+its rationale, in plain Markdown with no JSON. Harbor never parses it. The
+second is the verdict, whose whole body is the JSON object with only the
+required fields:
+
 ```json
 {"review":{"head_sha":"0123456789abcdef0123456789abcdef01234567","verdict":"approve","proof_verified":true,"feedback_digest":"…","risk":"low","risk_rationale":"docs only; one-commit revert"}}
 ```
+
+Only the verdict comment counts, and the two comments must agree.
 
 Harbor counts a reviewer verdict only when all of these hold:
 
@@ -1391,7 +1399,8 @@ both providers:
 - Both providers stop after three failed review rounds. The count is the
   larger of the rounds the builder counted in its session and the rounds on
   the PR, so the limit holds across a fresh session. The review skill posts
-  its exact JSON verdict object as a PR comment. Each such comment with
+  a readable review comment and then its exact JSON verdict object as a
+  separate PR comment; only the JSON verdict comments count. Each such comment with
   `"verdict": "reject"` is one failed round, even when it rejects the same
   head again (for example after a fix failed to push). Only comments whose
   `head_sha` is a commit on the PR count. Other comments, such as a human

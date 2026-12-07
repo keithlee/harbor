@@ -143,7 +143,8 @@ def test_review_fixes_and_planner_continuation_have_a_claude_path():
     review = (SKILL.parent.parent / "review" / "SKILL.md").read_text(encoding="utf-8")
     assert "retained implementor (Codex)" in review and "fresh implementor" in review and "(Claude Code)" in review
     # The PR count only works if the reviewer posts the machine-readable verdict, not prose.
-    assert "PR comment whose body is exactly that JSON verdict object" in review
+    assert "The comment body is exactly the bare JSON object" in review
+    assert "Only the verdict comment counts" in review
 
 
 def test_launch_rules_override_older_installed_skill_copies(tmp_path, monkeypatch):
