@@ -9,6 +9,7 @@ without Harbor learning the skill's name or internals.  Harbor only emits a
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -3275,6 +3276,10 @@ class Supervisor:
                 passed, detail = bool(await prober(config, workflow)), ""
         except Exception as exc:  # a crashed probe is a failed probe
             passed, detail = False, f"the probe crashed: {type(exc).__name__}: {exc}"
+        if self._capability_halted():
+            # Stopped or paused by the operator while the probe ran: record
+            # nothing, so the next running poll probes this config again.
+            return
         parks = capability_fault.open_parks(connection, self.project)
         capability_fault.record_probe(connection, self.project, digest, passed)
         if not passed:
@@ -3294,7 +3299,11 @@ class Supervisor:
                       "denied operation; if it is still denied, report it as blocked again. Then continue your "
                       "workflow; do not load the skill again and do not create a replacement session.")
 
-            async def resume(identifier: str = identifier, run_id: str = run_id, prompt: str = prompt) -> None:
+            async def resume(identifier: str = identifier, run_id: str = run_id, prompt: str = prompt,
+                             park: Mapping[str, Any] = park) -> None:
+                if self._capability_halted():
+                    capability_fault.restore_park(connection, self.project, park)  # stays parked
+                    return
                 if not await self.resume_session(run_id, prompt):
                     await self._notify_operator(
                         f"capability-resume-failed:{run_id}",
@@ -3305,6 +3314,12 @@ class Supervisor:
             task = asyncio.create_task(resume(), name=f"harbor-recovery-capability-{identifier}")
             self._dispatch_tasks[identifier] = task
             task.add_done_callback(lambda done, key=identifier: self._dispatch_finished(key, done))
+
+    def _capability_halted(self) -> bool:
+        """Stopping, or paused by the operator: no probe result may resume a builder."""
+
+        return (self._stop.is_set() or self._dispatch_suspended
+                or self.lifecycle not in {Lifecycle.RUNNING, Lifecycle.STARTING})
 
     def _retry_first_mate_failure(self, run_id: Any, exc: BaseException) -> bool:
         """Give a failed First Mate invocation its automatic triage retry.
@@ -4519,6 +4534,12 @@ class Supervisor:
             value = stop_heartbeat()
             if inspect.isawaitable(value):
                 await value
+        # A capability-fault probe must not outlive stop() and resume a builder.
+        probe, self._capability_task = self._capability_task, None
+        if probe is not None and not probe.done():
+            probe.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await probe
         # Terminate retained runner processes before cancelling the poll task:
         # that task may itself be awaiting a long PR-event resume.  Waiting on
         # it first makes `/exit` hang until the model finishes.
