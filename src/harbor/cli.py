@@ -77,6 +77,16 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--since", default=None, help="only decisions since 7d, 12h, 30m or an ISO date/time")
     audit.add_argument("--risk", choices=("low", "medium", "high"), default=None, help="only this risk level")
     audit.add_argument("--json", action="store_true", help="print the records as JSON")
+    escalations = commands.add_parser(
+        "escalations", help="report what blocked builders asked, who settled it and how long it waited",
+    )
+    escalation_commands = escalations.add_subparsers(dest="escalations_command", required=True)
+    report = escalation_commands.add_parser(
+        "report", help="summarise the recorded escalations by kind, outcome and waiting time (read-only)",
+    )
+    report.add_argument("project", nargs="?", default=None, help="only this Harbor project (default: all)")
+    report.add_argument("--since", default=None, help="only escalations recorded since 7d, 12h, 30m or an ISO date/time")
+    report.add_argument("--json", action="store_true", help="print the report as JSON")
     answer = commands.add_parser("answer")
     answer.add_argument("escalation")
     answer.add_argument("text", nargs="+", help="the answer; include Citation: path:line when you have one")
@@ -1299,6 +1309,50 @@ def _decisions_audit(project: str | None, *, since: str | None, risk: str | None
     return 0
 
 
+def _escalations_report(project: str | None, *, since: str | None, as_json: bool) -> int:
+    """``harbor escalations report``: recorded escalations by kind, outcome and waiting time."""
+
+    from harbor import escalation_report
+    from harbor.decision_risk import parse_since
+
+    try:
+        cutoff = parse_since(since)
+    except OverflowError:
+        print(f"Harbor: --since is out of range for a date: {since!r}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Harbor: {exc}", file=sys.stderr)
+        return 2
+    path = _db_path()
+    import sqlite3
+    import stat
+    connection = None
+    try:
+        # Only a ledger that is known not to exist reports nothing. One that cannot be
+        # reached (no permission) or is not a file is an error, never an empty report.
+        try:
+            exists = stat.S_ISREG(os.stat(path).st_mode)
+            if not exists:
+                raise OSError("it is not a file")
+        except FileNotFoundError:
+            exists = False
+        # Read-only: reporting never creates or migrates the ledger, or changes what it holds.
+        connection = (sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) if exists
+                      else sqlite3.connect(":memory:"))
+        report = escalation_report.collect(connection, project=project, since=cutoff)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Harbor: cannot read the ledger {path}: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if connection is not None:
+            connection.close()
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(escalation_report.format_report(report))
+    return 0
+
+
 async def _answer(escalation_id: str, text: str, *, project_name: str | None = None) -> int:
     """Record a cited operator answer and resume the same builder session.
 
@@ -1595,6 +1649,8 @@ async def _async_main(args: argparse.Namespace) -> int:
         return await _facts(args.project, as_json=getattr(args, "json", True))
     if args.command == "decisions":
         return _decisions_audit(args.project, since=args.since, risk=args.risk, as_json=args.json)
+    if args.command == "escalations":
+        return _escalations_report(args.project, since=args.since, as_json=args.json)
     if args.command == "answer":
         return await _answer(args.escalation, " ".join(args.text), project_name=args.project)
     if args.command == "linear" and args.linear_command == "show":

@@ -1535,6 +1535,85 @@ operator and is stored in `first_mate_recoveries`. The cite-or-escalate ladder
 for ticket questions is unchanged. A verified merge resolves that run's open
 escalations, not those of newer runs on the same ticket.
 
+### Escalation report (`harbor escalations report`)
+
+```
+harbor escalations report [PROJECT] [--since 7d|12h|30m|ISO-DATE] [--json]
+```
+
+The report answers one question: how often does a blocked builder need a
+human, and for what? It reads the `escalations` table, which holds one row per
+unblock-ladder result, and groups the rows into distinct questions (the same
+ticket and the same question text, ignoring case and spacing). A question
+gets another row when it is asked again after it was answered, replaced or
+closed (and, in ledgers written by older Harbor versions, each time it was
+repeated), so one question can have several rows.
+
+```
+Escalations (SampleProject): 8 recorded for 6 distinct questions
+Reached a human: 5 of 6 questions
+  decision    1   a product or acceptance-criteria choice
+  set-up      3   access, environment, proof capability or GitHub transport
+  conflict    1   conflicting instructions
+  other       0   any other kind
+Never reached a human: 1
+How the questions ended:
+  Answered by a human: 2 (median wait 2h 15m, longest 4h)
+  Auto-accepted first option: 0
+  Settled by Harbor (its own fix or a cited source): 1
+  Harbor fix in progress: 0
+  Replaced by a different question before any answer: 1
+  Closed without an answer: 1
+  Waiting on a human now: 1 (oldest 1d 6h)
+```
+
+It then lists the same counts per blocker kind, and every question still
+waiting on a human with its escalation number (the one `harbor answer` takes)
+and how long it has waited.
+
+How to read it:
+
+- **Reached a human** counts questions that paged the operator at least once.
+  The ledger keeps each row's current status, not its history, so a page is
+  read from what the row still shows: the operator was notified, the question
+  is still open for them, it is a rung-2 ladder result or an answered row, or
+  it is the page for a missing project GitHub token (recorded at rung 0). The
+  one exception is a first option the unblock ladder auto-accepted as it
+  recorded the question: nobody was paged for that, unless an operator
+  answered it afterwards. A question First Mate auto-accepted later had
+  already been parked for a human and counts. None of this depends on whether
+  a desktop notification could be delivered, so the count is the same on
+  macOS and Linux. The categories group the builder's blocker kinds:
+  `product_decision` and `ambiguous_ac` are decisions; `env_blocker`,
+  `missing_proof_capability` and `github_transport` are set-up faults;
+  `conflicting_instruction` is a conflict. A high set-up count means builders
+  are stopping on their environment, not on judgment calls: run
+  `harbor doctor PROJECT --probe` and fix what it names.
+- **The kind is self-reported.** It is the kind the builder put in its result,
+  and a blocker with no kind is recorded as `env_blocker`. Harbor does not
+  verify it, and the report says so.
+- **How a question ended** is how its latest ask ended. A question a human
+  answered that was then asked again and replaced counts as replaced, not as
+  answered.
+- **Waiting time** runs from the first page for a question to its human
+  answer, or to now for a question still open. Re-asking does not restart it.
+  A question asked again after its answer starts a new wait.
+- **Auto-accepted** answers are Harbor's own (see "Auto-accepting the
+  builder's first option"). One that never reached the builder and was then
+  answered by a human counts as a human answer, and so does one an operator
+  overrode with `harbor answer`.
+- `--since` keeps rows recorded at or after that time, so a question first
+  asked earlier shows only its later rows. `PROJECT` keeps tickets the ledger
+  observed in that project.
+
+The command opens the ledger read-only: it never creates or migrates it or
+changes what it holds, and it needs no token, registry or running supervisor.
+SQLite may still create its `-shm` and `-wal` side files beside a ledger that
+was closed cleanly, so the ledger's directory must be writable. With no ledger
+it reports no escalations; a ledger it cannot reach or read (no permission,
+not a file, not a database) is an error (exit 2), never an empty report. It runs the same on macOS and Linux and does not
+depend on the builder provider or the GitHub host.
+
 ## Progress watchdog
 
 ```sh

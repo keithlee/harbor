@@ -54,6 +54,9 @@ QUESTION_WORDS = {
     "does",
     "will",
 }
+# How the ladder ends the reason of a page whose fix only the operator can make (the
+# project's GitHub token). ``harbor.escalation_report`` recognises such a page by it.
+OPERATOR_FIX_NEXT_STEP = "; then retry this builder session."
 _PRODUCT_RE = re.compile(
     r"\b(?:new\s+product|product\s+decision|user[- ]facing|ux\s+decision|design\s+decision)\b",
     re.IGNORECASE,
@@ -1568,7 +1571,7 @@ class UnblockLadder:
             plan = remediation.plan
             reason = (
                 plan.operator_fix or plan.failure_fix or "the project's GitHub token could not be verified"
-            ) + "; then retry this builder session."
+            ) + OPERATOR_FIX_NEXT_STEP
             escalation = self._decide(progress, ticket_id, run_id, kind, question, 0, answer=reason, status="open", reason=reason)
             escalation_id = _value(escalation, "id", default=None) if isinstance(escalation, Mapping) else None
             label = f" (escalation #{escalation_id})" if escalation_id is not None else ""
