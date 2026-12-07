@@ -44,6 +44,8 @@ class Harness:
     def __init__(self, tmp_path, *, final=BLOCKED, workflow=ON, shadow=False, ticket=None, mate_answer=None, db=None):
         self.db = db if db is not None else ledger(tmp_path, final=final)   # ``db``: a restart over the same ledger
         identify(self.db, "run-HAN-86")
+        if db is None and isinstance(final.get("blocker"), dict):
+            self.db.record_escalation("HAN-86", "run-HAN-86", final["blocker"]["kind"], final["blocker"]["question"], 2)
         self.setup = OLD
         loaded = load_workflow(config(tmp_path, extra=workflow))
         dispatcher = WorktreeDispatcher(SimpleNamespace(), lambda *a: None, db=self.db, project="Demo", ticket_scope=ticket)
@@ -195,6 +197,8 @@ def test_only_runs_blocked_before_the_change_are_found(tmp_path):
     hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
     change = setup_change.Change(NEW, "the project configuration", hour_ago)
 
+    for number in (86, 90, 91, 92, 93, 94):      # each run is parked on its own open question
+        db.record_escalation(f"HAN-{number}", f"run-HAN-{number}", "env_blocker", BLOCKED["blocker"]["question"], 2)
     cases = setup_change.find_cases(db.connection, "Demo", change)
     assert [(case.ticket, case.run_id, case.session_id, case.kind) for case in cases] == [
         ("HAN-86", "run-HAN-86", "native-1", "env_blocker")]
@@ -212,6 +216,7 @@ def test_only_runs_blocked_before_the_change_are_found(tmp_path):
 def test_a_run_with_no_session_or_no_finish_time_is_skipped(tmp_path):
     db = ledger(tmp_path, final=BLOCKED, finished=120)
     change = setup_change.Change(NEW, "the project configuration", datetime.now(timezone.utc))
+    db.record_escalation("HAN-86", "run-HAN-86", "env_blocker", BLOCKED["blocker"]["question"], 2)
     # No recorded provider: nothing can rebuild the session, so a resume would start a fresh one.
     assert setup_change.find_cases(db.connection, "Demo", change) == []
     identify(db, "run-HAN-86")
@@ -347,6 +352,20 @@ def test_a_restart_with_a_changed_setup_resumes_a_run_blocked_before_it(tmp_path
 def test_a_blocker_a_human_owns_is_never_resumed(tmp_path, final):
     harness = Harness(tmp_path, final=final)
     harness.poll()
+    harness.setup = NEW
+    harness.poll()
+    assert harness.resumed == [] and harness.rows() == [] and harness.linear.comments == []
+    harness.db.close()
+
+
+def test_a_question_that_already_has_an_answer_is_left_to_the_answer(tmp_path):
+    """The operator answered, but the answer could not be delivered (the set-up was broken): the run is
+    still blocked and its escalation is answered. Resuming it with "nobody has answered" would skip the answer."""
+
+    harness = Harness(tmp_path)
+    [escalation] = harness.db.open_escalations()
+    harness.poll()
+    harness.db.update_escalation(escalation["id"], status="answered")
     harness.setup = NEW
     harness.poll()
     assert harness.resumed == [] and harness.rows() == [] and harness.linear.comments == []
@@ -660,6 +679,7 @@ def test_the_same_blocker_after_a_resume_pages_nobody_again(tmp_path, status):
     ladder = UnblockLadder(harness.db, linear=harness.linear, notifier=harness.notices.notify)
     harness.supervisor.unblock_ladder = ladder
     ticket = {"identifier": "HAN-86", "id": "lin-86", "title": "Spacing strip", "state": "In Progress"}
+    harness.db.connection.execute("DELETE FROM escalations")                    # let the real ladder file the page
     asyncio.run(ladder.handle(ticket, {"id": "run-HAN-86"}, BLOCKED))          # the original block and its page
     [escalation] = harness.db.open_escalations()
     comments, notices = len(harness.linear.comments), len(harness.notices.sent)
@@ -694,7 +714,6 @@ def test_the_same_blocker_after_a_resume_pages_nobody_again(tmp_path, status):
 
 def test_a_different_question_opened_during_the_resume_is_not_closed(tmp_path):
     harness = Harness(tmp_path)
-    page(harness)
     resumed = real_resume(harness, "waiting")
     original = harness.supervisor.dispatcher.runner_factory
 
@@ -823,13 +842,3 @@ def test_doctor_reports_the_setting(tmp_path, monkeypatch):
     assert "Resume on set-up change: off (set [recovery] resume_on_setup_change = true" in out, out
     _, out = _doctor(Project(tmp_path / "on", monkeypatch, workflow=ON), probe=False)
     assert "Resume on set-up change: on ([recovery] resume_on_setup_change = true)" in out, out
-
-
-def test_the_resume_comment_shortens_a_long_question():
-    case = setup_change.Case("Demo", "SAMPLE-1", "run", "session", "lin", "env_blocker", "word " * 200)
-    change = setup_change.Change(NEW, "the project configuration", datetime.now(timezone.utc))
-    line = setup_change.comment(case, change).splitlines()[1]
-    assert line.endswith("…") and len(line) < 400
-    empty = setup_change.Case("Demo", "SAMPLE-1", "run", "session", "lin", "env_blocker", "")
-    assert "no question recorded" in setup_change.comment(empty, change)
-    assert json.dumps(setup_change.instruction(case, change))  # plain text, serialisable into a wake

@@ -1586,6 +1586,9 @@ When either differs, Harbor resumes each ticket whose latest run:
   already ran under the current set-up and is left alone. A workflow edit made
   while Harbor runs is dated when the next poll sees it, including an edit
   that puts back the workflow Harbor started with;
+- is still parked on its open question. A question that already has an
+  answer is left to that answer, even when the answer could not be delivered
+  (answer it again once the set-up works);
 - has a retained session whose provider Harbor recorded, and its ticket is not
   held, shelved or closed. A run with no recorded provider could only continue
   in a fresh session, and this setting never starts one; and

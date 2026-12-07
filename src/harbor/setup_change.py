@@ -10,9 +10,7 @@ that builder once, in its retained session, telling it to re-test the blocked
 step. No model is asked whether to resume: the change itself is the trigger,
 and the builder's own retry is the test.
 
-It never answers a question. A decision, a conflicting instruction, a blocker
-that mentions a sensitive area, and a run parked for a human merge are left
-for a human, as before.
+It never answers a question; anything a human owns is left for a human, as before.
 """
 from __future__ import annotations
 
@@ -207,8 +205,17 @@ def find_cases(connection: sqlite3.Connection, project: str, change: Change, *,
             continue
         if hold or is_stopped(state, state_type, workflow_states):
             continue
-        blocker = setup_blocker(_final(final_json))
+        final = _final(final_json)
+        blocker = setup_blocker(final)
         if blocker is None:
+            continue
+        from harbor.db import open_escalation_id
+        from harbor.unblock import _question
+        # The question as the ladder filed it (a blocker with none is filed under the run summary).
+        question = _question(blocker) or str(final.get("summary") or "")
+        if open_escalation_id(connection, str(ticket), question) is None:
+            # Not parked on an open question: it was answered (the answer path owns the run, even
+            # when its delivery failed), a Harbor fix is pending, or nothing was ever asked.
             continue
         blocked_at = _moment(finished)
         if blocked_at is None or blocked_at >= change.at:
@@ -220,9 +227,8 @@ def find_cases(connection: sqlite3.Connection, project: str, change: Change, *,
             # No recorded provider: nothing can rebuild this session, and a resume would be
             # delivered into a fresh one. This step only ever continues the retained session.
             continue
-        from harbor.unblock import _question
         cases.append(Case(project, str(ticket), str(run_id), str(session), str(linear_id or ""),
-                          str(blocker.get("kind")), _question(blocker)))
+                          str(blocker.get("kind")), question))
     return cases
 
 
