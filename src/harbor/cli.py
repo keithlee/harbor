@@ -898,6 +898,17 @@ async def _doctor(project_name: str, *, probe: bool = False) -> int:
     else:
         print("Startup probe: off (set [builder] probe_on_start = true to probe the builder at harbor start; "
               f"run harbor doctor {config.name} --probe to probe now)")
+    from harbor.config.workflow import builder_capability_faults
+    if not builder_capability_faults(workflow.config):
+        print("Capability faults: off (a runner permission denial goes to blocker triage like any blocker; set "
+              "[builder] capability_faults = true to pause the project on one instead)")
+    elif provider == "claude":
+        print("Capability faults: on ([builder] capability_faults = true) · a runner permission denial pauses "
+              "dispatch, posts one notice naming the config key, and resumes after a config change and a passing "
+              "builder probe")
+    else:
+        print(f"Capability faults: on but inactive for {provider} builders ({provider} reports no structured "
+              "permission denials, so its blockers go to triage as before)")
     if probe and not await builder_probe.probe_and_record(config, workflow, _db_path()):
         scope_ok = False
     return 0 if healthy and scope_ok else 1
