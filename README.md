@@ -181,9 +181,9 @@ have `start` run it (once per configuration, cached) and refuse to dispatch on
 failure; it is off by default because it is a real model call. See
 [Builder probe](docs/configurable-workflows.md#builder-probe-harbor-doctor---probe-builder-probe_on_start).
 Set `[builder] capability_faults = true` (off by default) to treat a runner
-permission denial as a project configuration fault instead of a blocker
-question: Harbor pauses the project's dispatch, sends one notice naming the
-denied command, path or host and the config key that would allow it, and
+permission denial that a project setting would allow as a configuration fault
+instead of a blocker question: Harbor pauses the project's dispatch, sends one
+notice naming the denied command and the setting that would allow it, and
 resumes the parked runs after you change the config and the probe passes. It
 never edits the config itself. See
 [Capability faults](docs/configurable-workflows.md#capability-faults-builder-capability_faults).

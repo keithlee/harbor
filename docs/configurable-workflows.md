@@ -1408,60 +1408,77 @@ see the PR that added it for which real-provider runs were possible.
 
 ### Capability faults (`[builder] capability_faults`)
 
-When the builder's runner refuses a command, a path or a host, the builder
-usually ends `blocked` and phrases the refusal as a question. By default that
-blocker is triaged like any other: First Mate tries to answer it from the
-ticket, and otherwise the owner gets a per-ticket escalation. A denial is not
-a product decision, though; it is a configuration fault for the whole
-project. Opt in to treat it as one:
+When the builder's runner refuses a tool call, the builder usually ends
+`blocked` and phrases the refusal as a question. By default that blocker is
+triaged like any other: First Mate tries to answer it from the ticket, and
+otherwise the owner gets a per-ticket escalation. A denial that a project
+setting would allow is not a product decision, though; it is a configuration
+fault for the whole project. Opt in to treat it as one:
 
 ```toml
 [builder]
 capability_faults = true   # absent or false means off: today's behaviour
 ```
 
-With it on, a builder turn that ends `blocked` **and** whose runner reported
-structured permission denials is a capability fault. Harbor then:
+With it on, a builder turn is a capability fault only when **all** of these
+hold. Anything else goes to normal triage, so an unclear case escalates rather
+than going quiet:
+
+1. it ended `blocked`, and its blocker kind is not a question of its own
+   (`product_decision`, `ambiguous_ac` or `conflicting_instruction`);
+2. the runner reported the denials the turn **ended on**. Harbor reads the
+   runner's own stream: a denial counts only when its tool call appears in the
+   stream and every tool call after it was also denied. A denial the builder
+   worked past (any later tool call that was allowed), or one Harbor cannot
+   place in the stream, is incidental;
+3. for every such denial a Harbor setting would really allow it. The runner
+   works this out from the launch settings it would build with the setting
+   changed, not from a fixed table.
+
+Then Harbor:
 
 1. parks the run without triage: First Mate, the protected-path check and
    the per-ticket escalation are skipped;
 2. sends one operator notice (through the same notifier as Harbor's other
-   operator notices) naming the denied command, path or host and the config
-   key that would allow it. Several tickets that hit the same denial share one
-   notice; a different denial gets its own;
+   operator notices) naming the denied tool and command and the setting that
+   would allow it. Several tickets that hit the same denial share one notice;
+   a different denial gets its own;
 3. pauses dispatch for the project: no new builds, PR-event or answer
-   resumes, crash recovery or First Mate recovery, until the config digest
-   changes (the digest the [builder probe](#builder-probe-harbor-doctor---probe-builder-probe_on_start)
-   caches by: the project configuration, the workflow package and the
-   provider executable). A digest change from editing the workflow copy is
-   seen on the next poll; registry or pipeline edits need a restart;
+   resumes, crash recovery, First Mate recovery or deterministic blocker
+   retries, until the config digest changes (the digest the
+   [builder probe](#builder-probe-harbor-doctor---probe-builder-probe_on_start)
+   caches by). A change to the workflow copy is seen on the next poll;
+   registry or pipeline edits need a restart;
 4. after a change, re-runs the builder probe once for that digest. If it
    passes, the parked runs resume in their existing builder sessions and
    dispatch reopens. If it fails, Harbor says so and stays paused until the
-   next change.
+   next change. A stop or an operator pause while the probe runs resumes
+   nothing; the next running poll probes again.
 
 Harbor never widens a permission itself; allowing the denial is your call.
-The key the notice names follows from what was denied:
+What a setting can allow today:
 
-| Denied | Example | Key the notice names |
+| Denied | Current settings | Named setting |
 | --- | --- | --- |
-| a host (a tool call with a URL) | `WebFetch https://docs.example.invalid/` | `[builder] allowed_domains` |
-| a path under `/tmp` or `/private/tmp` | `Write /tmp/out.txt` | `[builder] allow_tmp` |
-| any other path | `Edit /etc/hosts` | `[builder] permission_mode` |
-| a command | `Bash curl ...` | `[builder] permission_mode` (see [Claude builder permissions and sandbox](#claude-builder-permissions-and-sandbox) for `sandbox`) |
-| any other tool | an MCP tool | `[builder] permission_mode` |
+| a `Bash` command | `sandbox = false` (either `permission_mode`) | `[builder] sandbox = true`: sandboxed Bash is auto-approved (`autoAllowBashIfSandboxed`) |
+| a `Bash` command | `sandbox = true` | none: normal triage |
+| `Edit`/`Write` outside the ticket worktree, `Read`, `Skill`, `Agent`, MCP tools | any | none: normal triage |
 
-The notice shows the denied target with URL credentials and token-like
-values redacted, cut to 100 characters.
+`allow_tmp` and `allowed_domains` are never named: they only widen the Bash
+sandbox's file and network lists, and a command blocked by the sandbox fails
+as a command; it is not a permission denial. Turning the sandbox on also
+limits what Bash can write and reach, which is why the probe runs before
+anything resumes.
 
-Classification uses only the runner's structured data, never the builder's
-prose: a builder that merely says it lacked permission goes to normal triage.
+The notice and the ledger hold only the tool name and the command's
+executable (`curl`, `gh`): never its arguments, environment assignments, URLs
+or other input, so a token on the command line is not stored or sent.
+
 Claude Code reports denials in its final `result` event as
 `permission_denials` (one entry per refused tool call). Codex's `exec --json`
 stream has no equivalent field, so with a Codex builder the setting has no
 effect and `harbor doctor` says so (`Capability faults: on but inactive for
-codex builders`). Denials on a turn that did not end `blocked` are the
-builder working around them and are ignored.
+codex builders`).
 
 The pause lives in the ledger's `events` table (`capability_fault.parked`,
 `capability_fault.probe`, `capability_fault.cleared`), so it survives a
@@ -1469,8 +1486,9 @@ restart. Turning the setting off releases the pause; parked runs are then
 ordinary blocked runs and First Mate's recovery monitor picks them up. The
 probe is a real builder turn, as with `probe_on_start`. Plain `harbor doctor`
 prints `Capability faults: on` or `off`. Verified on macOS with the mock
-lifecycle (shim builder emitting Claude's `permission_denials` shape); not
-verified against a live Claude or Codex denial, or on Linux.
+lifecycle (the real `ClaudeRunner` argv and a shim builder emitting Claude's
+stream and `permission_denials` shapes); not verified against a live Claude
+denial, or on Linux.
 
 ### Editing mid-run
 
