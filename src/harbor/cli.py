@@ -1342,6 +1342,55 @@ async def _answer(escalation_id: str, text: str, *, project_name: str | None = N
         db.close()
 
 
+def _created_comment_id(result: Any) -> str | None:
+    """The id of the comment a ``commentCreate`` response describes, if it has one."""
+
+    comment = result.get("comment") if isinstance(result, Mapping) else None
+    value = comment.get("id") if isinstance(comment, Mapping) else None
+    if value is None:
+        return None
+    return str(value).strip() or None
+
+
+def _record_own_comment(issue: str, result: Any) -> str | None:
+    """Receipt the comment ``harbor linear comment`` just posted, so no wake treats it as human.
+
+    The wake decider looks receipts up by the Linear issue id it polled (the
+    ledger's ``tickets.linear_id``) and the comment id, while a builder usually
+    passes the ticket identifier (``ABC-123``).  Resolve the identifier through
+    the ledger, and key by what was given when the ledger has no such ticket
+    (it is then already an issue id, or a ticket Harbor does not supervise).
+
+    The comment is already on Linear, so this never raises: it returns why no
+    receipt was recorded, or None once one was.
+    """
+
+    comment_id = _created_comment_id(result)
+    if comment_id is None:
+        return "Linear returned no comment id"
+    path = _db_path()
+    if not path.is_file():
+        # No ledger means no Harbor supervises this ticket here; do not create one.
+        return f"no Harbor ledger at {path}"
+    try:
+        db = HarborDB(path)
+        try:
+            given = str(issue).strip()
+            row = db.connection.execute(
+                "SELECT linear_id FROM tickets WHERE identifier IN (?, ?) AND linear_id IS NOT NULL "
+                "AND linear_id != '' LIMIT 1",
+                (given, given.upper()),
+            ).fetchone()
+            # Keyed by comment id alone (no body), so a builder repeating the
+            # same words still gets a receipt for each comment it posts.
+            db.record_comment_receipt(str(row[0]) if row else given, comment_id)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 - the posted comment must not turn into a failure
+        return f"{type(exc).__name__}: the ledger could not be opened or written"
+    return None
+
+
 async def _linear_write(
     command: str,
     issue: str,
@@ -1374,8 +1423,12 @@ async def _linear_write(
             )
             return 2
         if command == "comment":
-            await client.create_comment(issue, body or "")
+            result = await client.create_comment(issue, body or "")
             print(f"Harbor: commented on {issue}")
+            problem = _record_own_comment(issue, result)
+            if problem:
+                print(f"Harbor: receipt not recorded in the Harbor ledger ({problem}); "
+                      "Harbor may treat this comment as a new human comment", file=sys.stderr)
             return 0
         if command == "state":
             if _is_terminal_linear_state(state):
