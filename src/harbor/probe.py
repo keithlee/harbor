@@ -384,7 +384,9 @@ def discard_worktree(repo: Path, root: Path, path: Path, branch: str) -> None:
 
 def _commands(config: Any, workflow: Any) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
     from harbor.worktree import _install_command
-    install = _install_command(getattr(config, "install_command", None))
+    # Unset, dispatch refuses before any default install runs (a set-up failure names install_command).
+    configured = getattr(config, "install_command", None)
+    install = _install_command(configured) if configured is not None else ()
     checks = {name: _argv(spec.get("command")) for name, spec in (workflow.config.get("checks") or {}).items()}
     return tuple(install), {name: argv for name, argv in checks.items() if argv}
 
