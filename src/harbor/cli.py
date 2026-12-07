@@ -47,6 +47,10 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("doctor", "start", "status", "facts"):
         command = commands.add_parser(name)
         command.add_argument("project")
+    commands.choices["doctor"].add_argument(
+        "--probe", action="store_true",
+        help="also launch the configured builder once in a throwaway worktree and check its environment",
+    )
     commands.choices["start"].add_argument("--once", action="store_true", help="poll once and print status")
     commands.choices["start"].add_argument(
         "--web", nargs="?", const=8765, type=int, metavar="PORT",
@@ -777,7 +781,7 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
     }
 
 
-async def _doctor(project_name: str) -> int:
+async def _doctor(project_name: str, *, probe: bool = False) -> int:
     try:
         config = get_project(project_name)
     except ValueError as exc:
@@ -885,6 +889,17 @@ async def _doctor(project_name: str) -> int:
     verdict = "ok" if free >= floor else "BELOW FLOOR; builder dispatch will be refused"
     print(f"Disk floor: {floor:.2f} GB · free {free:.2f} GB at {root} · {verdict}")
     await client.close()
+    from harbor import probe as builder_probe
+    from harbor.config.workflow import builder_probe_on_start
+    if builder_probe_on_start(workflow.config):
+        cached = builder_probe.cached_pass(_db_path(), config.name, builder_probe.config_digest(config, workflow))
+        print("Startup probe: on ([builder] probe_on_start = true) · "
+              + ("passed for this config (cached)" if cached else "harbor start will probe the builder before dispatching"))
+    else:
+        print("Startup probe: off (set [builder] probe_on_start = true to probe the builder at harbor start; "
+              f"run harbor doctor {config.name} --probe to probe now)")
+    if probe and not await builder_probe.probe_and_record(config, workflow, _db_path()):
+        scope_ok = False
     return 0 if healthy and scope_ok else 1
 
 
@@ -1035,6 +1050,10 @@ async def _start(
                 ticket_scope=invocation_scope,
                 quota_policy=quota_policy,
             )
+            if runner_factory is None:
+                # Opt-in ([builder] probe_on_start): a failing probe refuses here, before any dispatch.
+                from harbor.probe import startup_gate
+                await startup_gate(config, production_dispatcher.workflow, _db_path())
         except ValueError as exc:
             # Configuration errors are for the operator, not a traceback.
             print(f"Harbor: {exc}", file=sys.stderr)
@@ -1509,7 +1528,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         finally:
             db.close()
     if args.command == "doctor":
-        return await _doctor(args.project)
+        return await _doctor(args.project, probe=args.probe)
     if args.command == "start":
         web_options = {}
         if args.web is not None:
