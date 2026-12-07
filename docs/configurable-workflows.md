@@ -1361,14 +1361,20 @@ Harbor wrote. The script checks:
 | `harbor` | plain `harbor status PROJECT --json` runs in the builder's shell | the shell startup file that changes `PATH`, `HARBOR_PROJECTS_FILE` |
 | `github` | the builder's GitHub helper can `GET /repos/<github_repository>` (skipped without a repository) | `github_token_env`, `github_api_url`, the sandbox host list |
 | `edit` | the file tool and Bash can both write in the worktree | `worktree_root`, the permission mode or sandbox, macOS Full Disk Access |
-| `install` | the `install_command` executable is on Harbor's PATH and the builder's | `install_command` |
-| `check:<name>` | each `[checks.<name>] command` executable is on the builder's PATH | `[checks.<name>] command` |
+| `install` | the `install_command` executable is on Harbor's PATH, and the command starts in the builder | `install_command` |
+| `check:<name>` | each `[checks.<name>] command` starts in the builder | `[checks.<name>] command` |
+| `worktree` | Harbor can create the throwaway worktree | `git_remote`, `base_branch`, `disk_floor_gb`, `worktree_root` |
 | `domain:<host>` | `curl https://<host>/` connects, for each `[builder] allowed_domains` host | `[builder] allowed_domains`, DNS or proxy |
 | `device:<platform>` | for a Claude builder with `device_proof`: `adb devices` lists a device, a simulator is booted, or a local port can be bound | `[builder] device_proof` and the device to start |
 | `script` | the builder ran the script at all | `[builder] permission_mode` / `sandbox` (dontAsk refuses unsandboxed Bash) |
 
-"Starts" for install and test commands means their executable resolves; the
-probe does not run your install or test suite. The probe is read-only against
+"Starts" means the builder launches the full command in the throwaway
+worktree, with no input, and it does not fail to launch (not found, not
+executable, exit 126 or 127) within 3 seconds. A command that exits sooner
+with another status (a failing test run) still started. After 3 seconds its
+whole process group is stopped (SIGTERM, then SIGKILL), so the probe never
+runs your full install or test suite; what it did write is removed with the
+worktree. The probe is read-only against
 GitHub and Linear: its only GitHub request is that `GET`, through the same
 helper and token the builder uses, and it does not call Linear at all. Its
 run is recorded in a throwaway ledger, not the project's. The worktree and its
@@ -1388,8 +1394,10 @@ probe_on_start = true   # absent or false means off
 With it on, `harbor start` runs the probe before its first poll and refuses
 to start (exit 2, nothing dispatched) when any check fails. A pass is cached
 in `probe-cache.json` beside the ledger (`HARBOR_DB_PATH`'s directory), keyed
-by a digest of the project's configuration, the workflow package (including
-`config.toml`) and the resolved provider executable, plus Harbor's version. A
+by a digest of the resolved settings the probe uses (project config,
+pipeline file, GitHub API URL, repository and token variable name, registry,
+ledger and shim paths, base branch and remote, workflow package including
+`config.toml`, provider executable) and Harbor's version. A
 restart with none of those changed reuses the pass; a failure is never
 cached. Changes outside configuration (a token you exported, a shell startup
 file, an emulator you stopped) are not part of the digest: run

@@ -174,7 +174,7 @@ settings (never a token value) and checks that `harbor` resolves to the shim in
 plain, login and interactive shells.
 `harbor doctor SampleProject --probe` goes one step further: it launches the
 configured builder once in a throwaway worktree and checks that `harbor`, the
-GitHub helper (read-only), file edits, the install and test commands, and each
+GitHub helper (read-only), file edits, starting the install and test commands, and each
 allowed domain and device work from inside it, naming the config key or OS
 permission that fixes each failure. Set `[builder] probe_on_start = true` to
 have `start` run it (once per configuration, cached) and refuse to dispatch on
