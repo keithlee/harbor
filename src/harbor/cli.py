@@ -898,6 +898,14 @@ async def _doctor(project_name: str, *, probe: bool = False) -> int:
     else:
         print("Startup probe: off (set [builder] probe_on_start = true to probe the builder at harbor start; "
               f"run harbor doctor {config.name} --probe to probe now)")
+    from harbor.config.workflow import recovery_resume_on_setup_change
+    if recovery_resume_on_setup_change(workflow.config):
+        print("Resume on set-up change: on ([recovery] resume_on_setup_change = true) · a builder blocked on a "
+              "set-up fault is resumed once, in its retained session, when the project configuration or the "
+              "installed Harbor changes; it spends one builder turn per blocked ticket per change")
+    else:
+        print("Resume on set-up change: off (set [recovery] resume_on_setup_change = true to resume a builder "
+              "blocked on a set-up fault once the set-up changes; today it waits for an answer)")
     if probe and not await builder_probe.probe_and_record(config, workflow, _db_path()):
         scope_ok = False
     return 0 if healthy and scope_ok else 1
@@ -960,6 +968,26 @@ async def _check_project_scope(client: Any, config: Any) -> bool:
     for identifier,slug in zip(scope,canonical):
         print(f"Project scope: {identifier} -> {slug}")
     return True
+
+
+def _setup_state(config: Any) -> Any:
+    """This process's set-up for ``[recovery] resume_on_setup_change`` (``harbor.setup_change``).
+
+    The registry and pipeline are read once per start, so only a workflow edit
+    can change the answer inside one process: it is computed once per workflow digest.
+    """
+
+    cached: dict[str, Any] = {}
+
+    def state(workflow: Any) -> Any:
+        from harbor import setup_change
+        key = str(getattr(workflow, "digest", "") or "")
+        if key not in cached:
+            cached.clear()
+            cached[key] = setup_change.current(config, workflow)
+        return cached[key]
+
+    return state
 
 
 async def _start(
@@ -1090,6 +1118,7 @@ async def _start(
         pr_event_processor=event_processor,
         ticket_scope=invocation_scope,
         quota_fallback=quota_policy,
+        setup_state=_setup_state(config),
     )
     # Build and comment wakes name the exact full-ticket read command, as the
     # launch prompt does.
