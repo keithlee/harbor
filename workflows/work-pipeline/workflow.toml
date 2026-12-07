@@ -38,6 +38,9 @@ transport = "rest"
 enabled = true
 delays_seconds = [30, 120, 300]
 max_attempts = 3
+# Opt-in: resume a builder blocked on a set-up fault once the project configuration or the
+# installed Harbor changes (docs/configurable-workflows.md, "Resuming after a set-up change").
+# resume_on_setup_change = true
 
 [decisions]
 # How First Mate may answer blockers: human | cite_only | bounded.

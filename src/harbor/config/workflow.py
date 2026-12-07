@@ -20,7 +20,7 @@ MIGRATION_HINT = ("see docs/configurable-workflows.md#migrating: copy workflows/
                   "<repo>/.harbor/workflow and move role models into .harbor/workflow/config.toml")
 SECTIONS = {
     "delivery": {"merge_mode", "auto_merge_risks"},
-    "recovery": {"enabled", "delays_seconds", "max_attempts"},
+    "recovery": {"enabled", "delays_seconds", "max_attempts", "resume_on_setup_change"},
     "decisions": {"mode", "require_citation", "require_rationale", "auto_accept_first_option", "max_auto_accepts",
                   "max_auto_accepts_per_ticket", "risk"},
     "cleanup": {"mode", "delay_seconds"},
@@ -108,6 +108,15 @@ def builder_probe_on_start(data) -> bool:
     value = section.get("probe_on_start", False)
     if type(value) is not bool:
         raise ValueError("builder.probe_on_start must be true or false")
+    return value
+
+
+def recovery_resume_on_setup_change(data) -> bool:
+    """Whether a builder blocked on a set-up fault is resumed once the set-up changes (``harbor.setup_change``)."""
+    section = dict((data or {}).get("recovery") or {})
+    value = section.get("resume_on_setup_change", False)
+    if type(value) is not bool:
+        raise ValueError("recovery.resume_on_setup_change must be true or false")
     return value
 GITHUB_TRANSPORTS = {"rest", "mcp"}
 DEFAULT_GITHUB_MCP_URL = "https://api.githubcopilot.com/mcp/"
@@ -398,6 +407,7 @@ def load_workflow(path: Path) -> Workflow:
     builder_allowed_domains(data)
     builder_allow_tmp(data)
     builder_probe_on_start(data)
+    recovery_resume_on_setup_change(data)
     deadline = data.get("execution",{}).get("deadline_minutes",90)
     if isinstance(deadline,bool) or not isinstance(deadline,(int,float)) or not math.isfinite(deadline) or deadline <= 0:
         raise ValueError("deadline must be positive and finite")

@@ -150,7 +150,7 @@ model = "gpt-6-luna"
 | Section | Bundled default | Meaning |
 | --- | --- | --- |
 | `[delivery]` | `merge_mode = "human"` | `workflow_checked` allows merges for `auto_merge_risks` when `pre_merge` readiness passes |
-| `[recovery]` | enabled, 30/120/300 s, 3 attempts | crash retries after an unexpected builder exit |
+| `[recovery]` | enabled, 30/120/300 s, 3 attempts | crash retries after an unexpected builder exit, plus opt-in `resume_on_setup_change` |
 | `[decisions]` | `cite_only`, `auto_accept_first_option = true` | how First Mate answers blockers: `human`, `cite_only`, `bounded`; whether a recommended first option is accepted automatically |
 | `[evidence]` | `ci = "required"`, `feedback = "advisory"` | what readiness gates on |
 | `[cleanup]` | `after_merge` | worktree cleanup after an observed merge |
@@ -1632,6 +1632,109 @@ The watchdog is a separate process. It reads the supervisor heartbeat
 Flags are `events` rows with `event_type = 'watchdog.flag'`. First Mate handles
 them on the next poll. Stuck cleanups are retried deterministically, with no
 model call. The watchdog never touches worktrees, Linear or GitHub.
+
+### Resuming after a set-up change (`[recovery] resume_on_setup_change`)
+
+A builder that stops on a set-up fault (it cannot run a command, reach a host,
+use a device or reach GitHub) cannot continue until someone fixes the set-up.
+After the fix it still waits: someone has to answer its escalation before it
+tries again. This opt-in removes that second step.
+
+```toml
+[recovery]
+resume_on_setup_change = true   # absent or false means off
+```
+
+With it on, each poll compares the set-up Harbor runs with against the one it
+last recorded for the project. The set-up is two things:
+
+- **the project configuration**: every resolved setting the builder launches
+  with (the registry entry, `pipeline.md`, the workflow package, the GitHub
+  transport and token variable names, the builder environment and the builder
+  executable's path). It is the same digest the builder probe caches on, so a
+  token's value is never part of it;
+- **the installed Harbor**: a digest of Harbor's own source files, so an
+  upgrade counts even though the version number does not move.
+
+When either differs, Harbor resumes each ticket whose latest run:
+
+- is `blocked` with a blocker kind of `env_blocker`,
+  `missing_proof_capability` or `github_transport`;
+- blocked before the change. A change found by the first comparison after
+  `harbor start` is dated from that start, so a run that blocked afterwards
+  already ran under the current set-up and is left alone. A workflow edit made
+  while Harbor runs is dated when the next poll sees it, including an edit
+  that puts back the workflow Harbor started with;
+- is still parked on its open question. A question that already has an
+  answer is left to that answer, even when the answer could not be delivered
+  (answer it again once the set-up works);
+- has a retained session whose provider Harbor recorded, and its ticket is not
+  held, shelved or closed. A run with no recorded provider could only continue
+  in a fresh session, and this setting never starts one; and
+- has not already been resumed for this change.
+
+Harbor rebuilds the builder's handle for this resume, so `[builder]` settings
+edited while Harbor runs (sandbox, permission mode, allowed domains, device
+proof) apply to the re-test. Each attempt has its own Linear comment, which
+gives the time the change was seen, and its own notification.
+
+The builder is resumed in its retained session and worktree and told only that
+the set-up changed: to re-test the blocked step, continue if it now works, and
+otherwise report the same blocker again, word for word. Harbor answers no
+question, and no model decides whether to resume. A builder that reports the
+same blocker again pages nobody a second time, because its question is still
+open. Harbor posts a `[Harbor set-up change]` Linear comment once the
+builder process has started (never for an attempt that did not start one),
+notifies the operator of the result, and records the attempt in the
+`setup_resumes` ledger table. The recorded outcome is one of:
+
+- `resumed: the builder got past the blocked step`, when the turn ended
+  `waiting` or `completed` and its result carries no blocker. Harbor then closes the escalation that held that
+  question open (status `resolved`, with no answer recorded), so the ticket
+  stops showing as waiting on a human. A different question the builder
+  raised in the same turn stays open;
+- `resumed: the builder is blocked again`, when the turn ended `blocked` or
+  its result still carries a blocker. The escalation stays open and the ticket
+  waits as before;
+- `resumed, then failed: the builder's turn ended <status> (<reason>)`, when
+  the turn crashed, ran out of time or usage, or was stopped. Nothing is known
+  about the fault, so the escalation stays open;
+- `not resumed: <why>`, when the retained session could not be rebuilt, the
+  builder could not be started (no time left on the run, or its executable is
+  missing), or the ticket was held, shelved, closed or superseded first. When
+  the attempt itself ended the run, the notification says to `/retry` it;
+- `interrupted: Harbor stopped before the builder finished`.
+
+What it does not do:
+
+- It never resumes a decision (`product_decision`, `ambiguous_ac`), a
+  `conflicting_instruction`, a blocker with no kind, a blocker that mentions a
+  sensitive area (security, secrets, credentials, auth, billing, payment,
+  privacy, deletion, migrations, schemas, irreversible actions), or a run
+  parked for a human merge. Those wait for a human as before.
+- It does not test the fix itself. The resumed builder's retry is the test, so
+  each change costs one builder turn per ticket blocked on a set-up fault,
+  whether or not the change was related. Changing an unrelated setting (a poll
+  interval, a model) therefore also spends that turn.
+- It gives one attempt per change. A builder that reports the same blocker
+  again waits until the next change or an answer; a resume that could not
+  start (no retained session) is not retried, and the notification says to
+  answer the escalation instead.
+- It sees only what Harbor can read. A fix outside Harbor's configuration (an
+  OS permission, a booted simulator, a newly exported token value) is not a
+  change: answer the escalation, for example `harbor answer <id> "fixed, try
+  again"`.
+- The first poll after you turn it on for a project only records the current
+  set-up. A ticket that was already blocked is resumed at the next change, not
+  at once. If you turn it off and on again, the set-up recorded before still
+  stands, so a change made while it was off counts when it comes back on.
+
+The registry and `pipeline.md` are read once per `harbor start`, so a change to
+them takes effect at the restart they already need; a workflow edit is seen on
+the next poll. `harbor doctor` prints `Resume on set-up change: on|off`. The
+blocker kind is the one the builder reported; Harbor does not verify it. The
+behaviour does not depend on the platform (macOS or Linux), the builder
+provider (Codex or Claude) or the GitHub host.
 
 ## Recovery, handoff and cleanup
 

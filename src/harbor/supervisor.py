@@ -303,6 +303,17 @@ class WorktreeDispatcher:
 
         return self.ticket_scope.matches(value)
 
+    def forget_runner(self, identifier: str) -> None:
+        """Drop an idle builder's in-memory handle, so the next resume rebuilds it from the ledger.
+
+        A handle carries the builder settings the factory gave it when it was
+        built; the session and worktree are in the ledger and are not touched.
+        """
+
+        key = self._live_runner_key(identifier)
+        if key is not None and not self._run_is_running(identifier):
+            self.runners.pop(key, None)
+
     def _retained_runners(self) -> tuple[Any, ...]:
         """Return only builders owned by this invocation's ticket scope."""
 
@@ -1290,8 +1301,18 @@ class Supervisor:
         ticket_scope: str | TicketScope | None = None,
         ticket: str | None = None,
         quota_fallback: Any | None = None,
+        setup_state: Callable[[Any], Any] | None = None,
     ) -> None:
         self.quota_fallback = quota_fallback  # harbor.quota_fallback.FallbackPolicy, or None
+        # workflow -> harbor.setup_change.Setup for this process; None leaves
+        # [recovery] resume_on_setup_change without effect (embedders, tests).
+        self.setup_state = setup_state
+        # This process has run with one set-up since it was created, unless the
+        # workflow was edited since: a change first seen with the workflow it
+        # started with happened no later than this moment.
+        self._setup_since = datetime.now(timezone.utc)
+        self._setup_workflow_digest = getattr(getattr(dispatcher, "workflow", None), "digest", None)
+        self._setup_observed = False  # this process has compared its set-up with the ledger's
         self.poller = poller
         self.db = db if db is not None else getattr(poller, "db", None)
         self.project = poller.project_name
@@ -3949,6 +3970,9 @@ class Supervisor:
             await self._retry_stopped_builders()
             if not is_current():
                 return result  # a newer poll published while this one awaited
+            # Before First Mate: a set-up change resumes a set-up blocker
+            # deterministically, so no model is asked about that run.
+            await self._resume_after_setup_change(result)
             await self._monitor_blocked(result, flags_before=flags_before)
         if self.on_update:
             update = self.on_update(result)
@@ -4891,6 +4915,187 @@ class Supervisor:
             elif isinstance(decision.get("auto_accept"), Mapping):
                 recovery.audit_escalated(self.db, decision, "the ticket was no longer eligible for recovery "
                                          "(held, shelved, closed or superseded) before the builder started")
+
+    async def _resume_after_setup_change(self, observation: PollResult) -> None:
+        """Resume builders blocked on a set-up fault once the set-up they blocked under has changed.
+
+        Opt-in (``[recovery] resume_on_setup_change``). No model call: the
+        change is the trigger and the builder's own retry is the test. Each
+        run is resumed at most once per change.
+        """
+
+        provider = self.setup_state
+        workflow = getattr(self.dispatcher, "workflow", None)
+        connection = getattr(self.db, "connection", None) if self.db is not None else None
+        if provider is None or workflow is None or connection is None or self.shadow:
+            return
+        if not self.linear_healthy or self._dispatch_suspended:
+            return
+        from harbor import setup_change
+        from harbor.ticket_states import configured_stopped_names
+
+        try:
+            workflow = self.dispatcher.workflow = workflow.reload()
+            if not setup_change.enabled(workflow.config):
+                return
+            # The first comparison this process makes, with the workflow it
+            # started with, finds what changed while Harbor was down: that
+            # dates from the start, because a run that blocked since then (the
+            # start-up replay of a known adapter, for one) already ran under
+            # this set-up. Every later difference is a live workflow edit and
+            # is dated when it is seen, including one that restores the
+            # workflow this process started with.
+            at_start = (not self._setup_observed
+                        and getattr(workflow, "digest", None) == self._setup_workflow_digest)
+            change = setup_change.observe(connection, self.project, provider(workflow),
+                                          now=self._setup_since if at_start else None)
+            self._setup_observed = True
+            if change is None:
+                return
+            cases = setup_change.find_cases(
+                connection, self.project, change,
+                stopped_states=configured_stopped_names(workflow.config.get("states", {})),
+            )
+        except Exception as exc:  # an unreadable workflow or ledger resumes nothing
+            self.last_error = f"set-up change resume: {exc}"
+            return
+        observed_tickets = {self._ticket_key(ticket) for ticket in observation.tickets}
+        for case in cases:
+            if not self._in_scope(case.ticket) or case.ticket not in observed_tickets:
+                continue  # another supervisor's ticket, or one the current poll did not observe
+            if case.ticket in self._recovery_tickets:
+                continue  # one recovery at a time per ticket
+            active = self._dispatch_tasks.get(case.ticket)
+            if active is not None and not active.done():
+                continue
+            if not self._first_mate_can_recover(case):
+                continue  # held, shelved, closed or superseded since the poll
+            try:
+                if not setup_change.claim(connection, case, change):
+                    continue
+            except sqlite3.Error as exc:
+                self.last_error = f"set-up change resume: {exc}"
+                continue
+            self._schedule_setup_resume(case, change)
+
+    def _schedule_setup_resume(self, case: Any, change: Any) -> None:
+        from harbor import setup_change
+        from harbor.db import open_escalation_id
+        from harbor.runner.base import SPAWN_OBSERVER, SpawnObserver
+        connection = getattr(self.db, "connection", None)
+        self._recovery_tickets.add(case.ticket)
+        ineligible = "not resumed: the ticket was no longer eligible (held, shelved, closed or superseded)"
+
+        async def run() -> None:
+            announced: list[asyncio.Task[None]] = []
+            entered = False
+
+            def on_start() -> None:
+                # The builder process exists. Only now does the ticket say it was
+                # resumed, so nothing announces a resume that did not happen.
+                if not announced:
+                    announced.append(asyncio.get_running_loop().create_task(
+                        self._post_recovery_comment(case, {"comment": setup_change.comment(case, change)})))
+
+            def before_launch() -> None:
+                nonlocal entered
+                # A model fallback re-enters here for the attempt already under way.
+                if not self._first_mate_can_recover(case, reload_policy=not entered, attempted=entered):
+                    raise _RecoverySuperseded
+                entered = True
+
+            observer = SpawnObserver(on_start=on_start)
+            token = SPAWN_OBSERVER.set(observer)
+            # What a cancelled task (Harbor stopping) leaves behind.
+            outcome = "interrupted: Harbor stopped before the builder finished"
+            moved_on = False
+            status = "blocked"
+            try:
+                if not self._first_mate_can_recover(case):
+                    outcome = ineligible
+                    return
+                # The escalation that holds this blocker's question open, if any.
+                parked_on = open_escalation_id(connection, case.ticket, case.question)
+                # A handle kept from an earlier turn has that turn's builder
+                # settings: rebuild it, or the builder re-tests under the old set-up.
+                forget = getattr(self.dispatcher, "forget_runner", None)
+                if callable(forget):
+                    forget(case.ticket)
+                delivered = await self.resume_session(case.run_id, setup_change.instruction(case, change),
+                                                      before_launch=before_launch)
+                # A resume seam that never reached a Harbor runner can only report success.
+                started = observer.started or (bool(delivered) and not observer.attempted)
+                if started:
+                    on_start()
+                run = self._latest_run(case.ticket) or {}
+                status = str(run.get("status") or "").casefold() if run.get("id") == case.run_id else ""
+                why = " ".join(str(run.get("terminal_reason") or "").split()) if status else ""
+                try:
+                    final = json.loads(str(run.get("final_json") or "{}")) if status else {}
+                except ValueError:
+                    final = {}
+                if status in {"waiting", "completed"} and isinstance(final, Mapping) and isinstance(final.get("blocker"), Mapping):
+                    status = "blocked"  # a result that carries a blocker is a block, whatever its status says
+                if not delivered:
+                    reason = self.resume_failure_reason(case.run_id) or "the retained builder session is not available"
+                    outcome = f"not resumed: {reason}"
+                elif not started:
+                    outcome = "not resumed: the builder did not start" + (f" ({why})" if why else "")
+                elif status == "blocked":
+                    outcome = "resumed: the builder is blocked again"
+                elif status in {"waiting", "completed"}:
+                    moved_on = True
+                    outcome = "resumed: the builder got past the blocked step"
+                    if parked_on is not None and open_escalation_id(connection, case.ticket, case.question) == parked_on:
+                        # Nobody answered it and the builder no longer needs an
+                        # answer: an open row would keep paging for a question that is gone.
+                        self.db.update_escalation(parked_on, status="resolved")
+                elif status in _STOPPED_RUN_STATUSES:
+                    # The turn ended without a result (crash, deadline, usage
+                    # limit, operator stop): nothing is known about the blocker.
+                    outcome = f"resumed, then failed: the builder's turn ended {status}" + (f" ({why})" if why else "")
+                else:
+                    outcome = "resumed: " + (f"the run is {status}" if status else "a newer run now owns the ticket")
+            except _RecoverySuperseded:
+                outcome = ineligible
+            except Exception as exc:
+                outcome = f"{'resumed, then failed' if observer.started else 'not resumed'}: {exc}"
+            finally:
+                SPAWN_OBSERVER.reset(token)
+                self._recovery_tickets.discard(case.ticket)
+                try:
+                    setup_change.record_outcome(connection, case.run_id, outcome)
+                except sqlite3.Error as exc:
+                    self.last_error = f"set-up change resume: {exc}"
+            if announced:
+                await asyncio.gather(*announced, return_exceptions=True)
+            what = f"a set-up change ({change.what} changed)"
+            detail = outcome.split(": ", 1)[-1]
+            if moved_on:
+                message = f"Harbor resumed {case.ticket} after {what}; its builder got past the blocked step."
+            elif outcome == "resumed: the builder is blocked again":
+                message = (f"Harbor resumed {case.ticket} after {what}; its builder is blocked again and waits "
+                           "for an answer.")
+            elif outcome.startswith("resumed, then failed"):
+                message = (f"Harbor resumed {case.ticket} after {what}, but {detail}. Its escalation is still "
+                           "open.")
+            elif outcome.startswith("resumed:"):
+                message = f"Harbor resumed {case.ticket} after {what}; {detail}."
+            elif status == "blocked":
+                message = (f"Harbor could not resume {case.ticket} after {what}: {detail}. "
+                           "Answer its open escalation to resume it.")
+            else:
+                # The attempt itself ended the run (no time left, or the builder
+                # could not be started): the run needs a retry, not an answer.
+                message = (f"Harbor could not resume {case.ticket} after {what}: {detail}. "
+                           f"Fix the cause, then /retry {case.ticket}.")
+            # One notice per attempt: the change's time tells a set-up that recurs apart.
+            await self._notify_operator(f"setup-resume:{case.run_id}:{change.at.isoformat()}", message)
+
+        task = asyncio.create_task(run(), name=f"harbor-recovery-setup-{case.ticket}")
+        # Tracked like a delivery, so no second builder starts for this ticket.
+        self._dispatch_tasks[case.ticket] = task
+        task.add_done_callback(lambda finished, key=case.ticket: self._dispatch_finished(key, finished))
 
     def _parked_on_open_question(self, case: Any, decision: Mapping[str, Any]) -> Mapping[str, Any] | None:
         """The open escalation that keeps this blocked run parked, or ``None``.

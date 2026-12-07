@@ -545,6 +545,14 @@ in `first_mate_recoveries`. Settings live in `[first_mate]` in `config.toml`.
 
 #### Progress watchdog
 
+A builder blocked on a set-up fault (access, environment, proof capability or
+GitHub transport) normally waits for an answer even after you fix the set-up.
+`[recovery] resume_on_setup_change = true` (off by default) resumes it once, in
+its retained session, when the project configuration or the installed Harbor
+changes, and tells it to re-test the blocked step. It answers no question and
+never resumes a decision; see `docs/configurable-workflows.md`, "Resuming
+after a set-up change".
+
 `harbor watch SampleProject` runs separately from `harbor start`. It reads the
 supervisor heartbeat (`~/.harbor/heartbeat-<project>.json`) and the ledger,
 and flags runs with no new commit or receipt for `--minutes` (default 30), the
