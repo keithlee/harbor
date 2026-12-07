@@ -554,6 +554,13 @@ Flags become `watchdog.flag` events that First Mate handles on the next poll.
 Stuck cleanups are retried deterministically, with no model call. The watchdog
 never modifies worktrees, Linear or GitHub.
 
+`harbor escalations report [PROJECT] [--since 7d] [--json]` summarises what
+blocked builders asked: how many distinct questions reached a human and how
+many of those were decisions rather than set-up faults, how each question
+ended, how long answers took, and what is waiting now. It only reads the
+ledger and needs no configuration; see `docs/configurable-workflows.md`,
+"Escalation report".
+
 The isolated scenarios in `tests/test_blocker_recovery.py` use real killed
 subprocesses, Git worktrees and SQLite with mock Linear HTTP responses and
 scripted model outputs. They do not send production tickets to agents.

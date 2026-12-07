@@ -1,0 +1,274 @@
+"""``harbor escalations report``: what blocked builders asked, who settled it, and how long it waited.
+
+Read-only. It is built from the ``escalations`` ledger table, which holds one
+row per unblock-ladder result: a rung-0 or rung-1 row was settled by Harbor
+itself (a deterministic fix or a cited source), and a rung-2 row paged a
+human. The same question asked again writes another row, so the report groups
+rows into distinct questions (one ticket, one normalised question text).
+
+The ``kind`` of a blocker is the one the builder reported. Harbor does not
+verify it; the report says so.
+"""
+from __future__ import annotations
+
+import sqlite3
+import statistics
+from datetime import datetime, timezone
+from typing import Any, Iterable, Sequence
+
+from harbor.db import question_hash
+
+# The builder's blocker kinds (``schemas/run-result.json``), grouped by who can settle them.
+DECISION_KINDS = frozenset({"product_decision", "ambiguous_ac", "design_decision", "new_product_decision", "product"})
+SETUP_KINDS = frozenset({"env_blocker", "missing_proof_capability", "github_transport"})
+CONFLICT_KINDS = frozenset({"conflicting_instruction"})
+CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("decision", "a product or acceptance-criteria choice"),
+    ("set-up", "access, environment, proof capability or GitHub transport"),
+    ("conflict", "conflicting instructions"),
+    ("other", "any other kind"),
+)
+# How a question ended, in the order the summary lists them.
+OUTCOMES: tuple[tuple[str, str], ...] = (
+    ("answered", "Answered by a human"),
+    ("auto_accepted", "Auto-accepted first option"),
+    ("settled_by_harbor", "Settled by Harbor (its own fix or a cited source)"),
+    ("harbor_pending", "Harbor fix in progress"),
+    ("superseded", "Replaced by a different question before any answer"),
+    ("closed", "Closed without an answer"),
+    ("waiting", "Waiting on a human now"),
+)
+QUESTION_PREVIEW = 200
+
+
+def category(kind: Any) -> str:
+    """``decision``, ``set-up``, ``conflict`` or ``other`` for a blocker kind."""
+
+    name = "_".join(str(kind or "").casefold().replace("-", "_").split())
+    if name in DECISION_KINDS:
+        return "decision"
+    if name in SETUP_KINDS:
+        return "set-up"
+    if name in CONFLICT_KINDS:
+        return "conflict"
+    return "other"
+
+
+def _moment(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def _seconds(start: datetime | None, end: datetime | None) -> float | None:
+    if start is None or end is None:
+        return None
+    return max(0.0, (end - start).total_seconds())
+
+
+def duration(seconds: float | None) -> str:
+    """``2d 4h``, ``3h 20m``, ``12m`` or ``under a minute``; ``unknown`` without a value."""
+
+    if seconds is None:
+        return "unknown"
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "under a minute"
+    days, rest = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    return f"{minutes}m"
+
+
+def _tables(connection: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def _auto_accepted(connection: sqlite3.Connection, tables: set[str]) -> set[int]:
+    """Escalations whose recorded answer is Harbor's auto-accept (not handed back as undelivered)."""
+
+    if "auto_accepts" not in tables:
+        return set()
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(auto_accepts)")}
+    delivered = "COALESCE(delivered, 1) != 0" if "delivered" in columns else "1"
+    rows = connection.execute(f"SELECT DISTINCT escalation_id FROM auto_accepts WHERE {delivered}").fetchall()
+    return {int(row[0]) for row in rows if row[0] is not None}
+
+
+def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None, since: str | None) -> list[dict]:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(escalations)")}
+    # A ledger from before the escalation-state migration has no status or answered_at.
+    status = "status" if "status" in columns else "NULL"
+    answered_at = "answered_at" if "answered_at" in columns else "NULL"
+    where, args = [], []
+    if project:
+        if "tickets" not in tables:
+            return []
+        where.append("ticket IN (SELECT identifier FROM tickets WHERE lower(project) = lower(?))")
+        args.append(project)
+    if since:
+        where.append("created_at >= ?")
+        args.append(since)
+    sql = (f"SELECT id, ticket, kind, question, rung_resolved, {status}, created_at, {answered_at} FROM escalations"
+           + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id")
+    out = []
+    for row_id, ticket, kind, question, rung, row_status, created_at, row_answered_at in connection.execute(sql, args):
+        rung = int(rung or 0)
+        out.append({
+            "id": int(row_id), "ticket": str(ticket or ""), "kind": str(kind or ""), "question": str(question or ""),
+            "rung": rung,
+            # Same rule as the ledger: a legacy row with no status was a page (rung 2) or settled (rung 0/1).
+            "status": str(row_status or ("open" if rung >= 2 else "resolved")).casefold(),
+            "created_at": _moment(created_at), "answered_at": _moment(row_answered_at),
+        })
+    return out
+
+
+def _question(rows: Sequence[dict], auto_accepted: set[int], now: datetime) -> dict[str, Any]:
+    """One distinct question from its ledger rows, oldest first."""
+
+    latest = rows[-1]
+    paged_since: datetime | None = None  # when the page a human has not yet answered began
+    waited: float | None = None          # how long the most recent human answer took
+    human = harbor = False
+    for row in rows:
+        if row["rung"] >= 2 and paged_since is None:
+            paged_since = row["created_at"]
+        if row["rung"] >= 2 and row["status"] == "answered":
+            if row["id"] in auto_accepted:
+                harbor = True
+            else:
+                human = True
+                waited = _seconds(paged_since, row["answered_at"])
+            paged_since = None
+    if latest["rung"] >= 2 and latest["status"] == "open":
+        outcome = "waiting"
+    elif human:
+        outcome = "answered"
+    elif harbor:
+        outcome = "auto_accepted"
+    elif latest["status"] == "resume_pending":
+        outcome = "harbor_pending"
+    elif latest["status"] == "superseded":
+        # Also a Harbor fix that was still pending when the builder asked something else.
+        outcome = "superseded"
+    elif latest["rung"] < 2:
+        outcome = "settled_by_harbor"
+    else:
+        outcome = "closed"
+    waiting = _seconds(paged_since or latest["created_at"], now) if outcome == "waiting" else None
+    return {
+        "escalation": latest["id"], "ticket": latest["ticket"], "kind": latest["kind"],
+        "category": category(latest["kind"]), "question": latest["question"], "rows": len(rows),
+        "reached_human": any(row["rung"] >= 2 for row in rows), "outcome": outcome,
+        "answer_wait_seconds": waited if outcome == "answered" else None, "waiting_seconds": waiting,
+    }
+
+
+def collect(connection: sqlite3.Connection, *, project: str | None = None, since: str | None = None,
+            now: datetime | None = None) -> dict[str, Any]:
+    """The report as plain data. Never writes: it runs on a read-only connection.
+
+    ``since`` is an ISO UTC timestamp (see ``harbor.decision_risk.parse_since``);
+    only rows recorded at or after it are read. ``project`` keeps the tickets
+    the ledger observed in that project.
+    """
+
+    now = now or datetime.now(timezone.utc)
+    tables = _tables(connection)
+    rows = _rows(connection, tables, project, since) if "escalations" in tables else []
+    auto_accepted = _auto_accepted(connection, tables)
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for row in rows:
+        grouped.setdefault((row["ticket"], question_hash(row["question"])), []).append(row)
+    questions = [_question(group, auto_accepted, now) for group in grouped.values()]
+    reached = [item for item in questions if item["reached_human"]]
+    waits = [item["answer_wait_seconds"] for item in questions if item["answer_wait_seconds"] is not None]
+    waiting = sorted((item for item in questions if item["outcome"] == "waiting"),
+                     key=lambda item: -(item["waiting_seconds"] or 0.0))
+    kinds: dict[str, dict[str, Any]] = {}
+    for item in questions:
+        entry = kinds.setdefault(item["kind"], {
+            "kind": item["kind"], "category": item["category"], "rows": 0, "questions": 0, "reached_human": 0,
+            **{name: 0 for name, _ in OUTCOMES},
+        })
+        entry["rows"] += item["rows"]
+        entry["questions"] += 1
+        entry["reached_human"] += int(item["reached_human"])
+        entry[item["outcome"]] += 1
+    return {
+        "project": project, "since": since, "rows": len(rows), "questions": len(questions),
+        "reached_human": len(reached),
+        "reached_human_by_category": {name: sum(1 for item in reached if item["category"] == name)
+                                      for name, _ in CATEGORIES},
+        "settled_without_human": len(questions) - len(reached),
+        "outcomes": {name: sum(1 for item in questions if item["outcome"] == name) for name, _ in OUTCOMES},
+        "answer_wait_seconds": {"median": statistics.median(waits) if waits else None,
+                                "longest": max(waits) if waits else None, "answers": len(waits)},
+        "by_kind": sorted(kinds.values(), key=lambda entry: (-entry["reached_human"], -entry["questions"], entry["kind"])),
+        "waiting": waiting,
+    }
+
+
+def _table(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> list[str]:
+    cells = [[str(cell) for cell in row] for row in rows]
+    widths = [max(len(header[i]), *(len(row[i]) for row in cells)) for i in range(len(header))]
+
+    def line(row: Sequence[str]) -> str:
+        # Text columns (kind, category) align left; counts align right.
+        return "  ".join(cell.ljust(widths[i]) if i < 2 else cell.rjust(widths[i]) for i, cell in enumerate(row)).rstrip()
+
+    return [line(header), *(line(row) for row in cells)]
+
+
+def format_report(report: dict[str, Any]) -> str:
+    """Human-readable report."""
+
+    scope = ", ".join(filter(None, [report.get("project") or "all projects",
+                                    f"since {report['since']}" if report.get("since") else ""]))
+    if not report["questions"]:
+        return f"No escalations recorded ({scope})."
+    outcomes = report["outcomes"]
+    waits = report["answer_wait_seconds"]
+    lines = [
+        f"Escalations ({scope}): {report['rows']} recorded for {report['questions']} distinct questions",
+        f"Reached a human: {report['reached_human']} of {report['questions']} questions",
+    ]
+    for name, meaning in CATEGORIES:
+        lines.append(f"  {name:<9}{report['reached_human_by_category'][name]:>4}   {meaning}")
+    lines.append(f"Never reached a human: {report['settled_without_human']}")
+    lines.append("How the questions ended:")
+    for name, label in OUTCOMES:
+        text = f"  {label}: {outcomes[name]}"
+        if name == "answered" and waits["answers"]:
+            text += f" (median wait {duration(waits['median'])}, longest {duration(waits['longest'])})"
+        if name == "waiting" and report["waiting"]:
+            text += f" (oldest {duration(report['waiting'][0]['waiting_seconds'])})"
+        lines.append(text)
+    lines.append("")
+    lines += _table(
+        ("Kind", "Category", "Rows", "Questions", "Reached a human", "Answered", "Waiting"),
+        [(entry["kind"], entry["category"], entry["rows"], entry["questions"], entry["reached_human"],
+          entry["answered"], entry["waiting"]) for entry in report["by_kind"]],
+    )
+    if report["waiting"]:
+        lines += ["", "Waiting on a human now, oldest first:"]
+        for item in report["waiting"]:
+            question = " ".join(item["question"].split())
+            if len(question) > QUESTION_PREVIEW:
+                question = question[:QUESTION_PREVIEW - 1].rstrip() + "…"
+            lines.append(f"  #{item['escalation']} {item['ticket'] or '-'} {item['kind']} ({item['category']}) · "
+                         f"waiting {duration(item['waiting_seconds'])}")
+            lines.append(f"    {question}")
+    lines += ["", "The kind is the one the builder reported; Harbor does not verify it."]
+    return "\n".join(lines)
+
+
+__all__ = ["CATEGORIES", "OUTCOMES", "category", "collect", "duration", "format_report"]

@@ -1,0 +1,274 @@
+"""``harbor escalations report``: recorded escalations by kind, outcome and waiting time."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from harbor import escalation_report as report
+from harbor.db import HarborDB
+
+NOW = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+
+
+def at(**ago) -> str:
+    return (NOW - timedelta(**ago)).isoformat(timespec="seconds")
+
+
+class Ledger:
+    """A real ledger with explicit timestamps."""
+
+    def __init__(self, path):
+        self.db = HarborDB(path)
+        self.connection = self.db.connection
+
+    def ticket(self, identifier: str, project: str = "SampleProject") -> None:
+        self.connection.execute(
+            "INSERT INTO tickets(identifier, project, title, state, observed_at) VALUES (?, ?, 'Sample', 'In Progress', ?)",
+            (identifier, project, at()),
+        )
+        self.connection.commit()
+
+    def ask(self, ticket: str, kind: str, question: str, rung: int = 2, *, asked: str, **extra) -> int:
+        row = self.db.record_escalation(ticket, f"run-{ticket}", kind, question, rung, **extra)
+        self.connection.execute("UPDATE escalations SET created_at = ? WHERE id = ?", (asked, row["id"]))
+        self.connection.commit()
+        return int(row["id"])
+
+    def answer(self, escalation: int, *, answered: str) -> None:
+        self.db.update_escalation(escalation, status="answered")
+        self.connection.execute("UPDATE escalations SET answered_at = ? WHERE id = ?", (answered, escalation))
+        self.connection.commit()
+
+    def collect(self, **kwargs) -> dict:
+        return report.collect(self.connection, now=NOW, **kwargs)
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    value = Ledger(tmp_path / "harbor.db")
+    yield value
+    value.db.close()
+
+
+def populated(ledger: Ledger) -> None:
+    for name in ("SAMPLE-1", "SAMPLE-2", "SAMPLE-3", "SAMPLE-4"):
+        ledger.ticket(name)
+    ledger.ticket("OTHER-1", project="OtherProject")
+    # SAMPLE-1: the same set-up question asked three times; the last copy is still open.
+    for hours in (30, 29, 28):
+        ledger.ask("SAMPLE-1", "env_blocker", "May the builder run the harbor CLI?", asked=at(hours=hours))
+    # SAMPLE-2: a decision a human answered four hours after the page.
+    decision = ledger.ask("SAMPLE-2", "product_decision", "Should the export include drafts?", asked=at(hours=10))
+    ledger.answer(decision, answered=at(hours=6))
+    # SAMPLE-3: Harbor cited a source itself (rung 1), then a conflict a human answered in 30 minutes.
+    ledger.ask("SAMPLE-3", "ambiguous_ac", "Which date format?", 1, asked=at(hours=5), citation="README.md:3",
+               answer="ISO dates")
+    conflict = ledger.ask("SAMPLE-3", "conflicting_instruction", "The ticket and the skill disagree.", asked=at(hours=4))
+    ledger.answer(conflict, answered=at(hours=3, minutes=30))
+    # SAMPLE-4: a proof question replaced by a different one, which is then closed with no answer.
+    ledger.ask("SAMPLE-4", "missing_proof_capability", "No simulator is booted.", asked=at(hours=3))
+    ledger.ask("SAMPLE-4", "github_transport", "The GitHub helper cannot push.", asked=at(hours=2))
+    ledger.db.close_open_escalations("SAMPLE-4")
+    # Another project's question never appears in SampleProject's report.
+    ledger.ask("OTHER-1", "env_blocker", "May the builder use the network?", asked=at(hours=1))
+
+
+def test_rows_are_grouped_into_distinct_questions_and_outcomes(ledger):
+    populated(ledger)
+    result = ledger.collect(project="SampleProject")
+
+    assert (result["rows"], result["questions"]) == (8, 6)
+    assert result["reached_human"] == 5 and result["settled_without_human"] == 1
+    assert result["reached_human_by_category"] == {"decision": 1, "set-up": 3, "conflict": 1, "other": 0}
+    assert result["outcomes"] == {
+        "answered": 2, "auto_accepted": 0, "settled_by_harbor": 1, "harbor_pending": 0,
+        "superseded": 1, "closed": 1, "waiting": 1,
+    }
+    by_kind = {entry["kind"]: entry for entry in result["by_kind"]}
+    assert (by_kind["env_blocker"]["rows"], by_kind["env_blocker"]["questions"]) == (3, 1)
+    assert by_kind["env_blocker"]["waiting"] == 1 and by_kind["env_blocker"]["category"] == "set-up"
+    assert by_kind["ambiguous_ac"]["reached_human"] == 0 and by_kind["ambiguous_ac"]["settled_by_harbor"] == 1
+    assert by_kind["missing_proof_capability"]["superseded"] == 1 and by_kind["github_transport"]["closed"] == 1
+
+
+def test_waiting_time_is_measured_from_the_first_page(ledger):
+    populated(ledger)
+    result = ledger.collect(project="SampleProject")
+
+    # Answered: 4h and 30m after their pages; the median of two is their mean.
+    assert result["answer_wait_seconds"] == {"median": 8100.0, "longest": 14400.0, "answers": 2}
+    # Still open: asked three times, so it has waited since the first page, not the last copy.
+    [waiting] = result["waiting"]
+    assert waiting["ticket"] == "SAMPLE-1" and waiting["rows"] == 3
+    assert waiting["waiting_seconds"] == 30 * 3600
+
+
+def test_a_question_asked_again_after_its_answer_waits_from_the_new_page(ledger):
+    ledger.ticket("SAMPLE-1")
+    first = ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked=at(hours=20))
+    ledger.answer(first, answered=at(hours=19))
+    ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked=at(hours=2))
+
+    result = ledger.collect()
+    assert result["outcomes"]["waiting"] == 1 and result["outcomes"]["answered"] == 0
+    assert result["waiting"][0]["waiting_seconds"] == 2 * 3600
+
+
+def test_an_auto_accepted_answer_is_not_counted_as_a_human_answer(ledger):
+    from harbor import auto_accept
+
+    ledger.ticket("SAMPLE-1")
+    ledger.ticket("SAMPLE-2")
+    delivered = ledger.ask("SAMPLE-1", "product_decision", "Which copy?", asked=at(hours=3))
+    handed_back = ledger.ask("SAMPLE-2", "product_decision", "Which colour?", asked=at(hours=3))
+    auto_accept.initialize(ledger.connection)
+    for escalation, ticket, flag in ((delivered, "SAMPLE-1", 1), (handed_back, "SAMPLE-2", 0)):
+        ledger.connection.execute(
+            "INSERT INTO auto_accepts(escalation_id, ticket, run_id, source, kind, question, option, recommendation, "
+            "method, at, delivered) VALUES (?, ?, 'run', 'ladder', 'product_decision', 'q', 'o', 'r', 'm', ?, ?)",
+            (escalation, ticket, at(hours=2), flag),
+        )
+    ledger.answer(delivered, answered=at(hours=2))
+    # Option 1 never reached SAMPLE-2's builder, and a human answered afterwards.
+    ledger.answer(handed_back, answered=at(hours=1))
+
+    result = ledger.collect()
+    assert result["outcomes"]["auto_accepted"] == 1 and result["outcomes"]["answered"] == 1
+    assert result["answer_wait_seconds"] == {"median": 7200.0, "longest": 7200.0, "answers": 1}
+
+
+def test_a_pending_harbor_fix_and_one_replaced_before_it_finished(ledger):
+    ledger.ticket("SAMPLE-1")
+    ledger.ticket("SAMPLE-2")
+    ledger.ask("SAMPLE-1", "github_transport", "The push failed.", 0, asked=at(hours=2), status="resume_pending")
+    ledger.ask("SAMPLE-2", "github_transport", "The fetch failed.", 0, asked=at(hours=2), status="resume_pending")
+    ledger.ask("SAMPLE-2", "env_blocker", "May the builder write /tmp?", asked=at(hours=1))
+
+    result = ledger.collect()
+    assert result["reached_human"] == 1 and result["settled_without_human"] == 2
+    assert (result["outcomes"]["harbor_pending"], result["outcomes"]["superseded"], result["outcomes"]["waiting"]) == (1, 1, 1)
+    assert result["outcomes"]["settled_by_harbor"] == 0  # a fix that never finished is not counted as settled
+
+
+def test_an_unreadable_timestamp_gives_an_unknown_wait(ledger):
+    ledger.ticket("SAMPLE-1")
+    ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked="not a time")
+
+    result = ledger.collect()
+    assert result["waiting"][0]["waiting_seconds"] is None
+    assert "waiting unknown" in report.format_report(result)
+
+
+def test_since_and_project_filters(ledger):
+    populated(ledger)
+
+    assert ledger.collect()["questions"] == 7                       # every project
+    assert ledger.collect(project="sampleproject")["questions"] == 6  # the project name is not case sensitive
+    assert ledger.collect(project="OtherProject")["questions"] == 1
+    assert ledger.collect(project="NoSuchProject")["questions"] == 0
+    recent = ledger.collect(project="SampleProject", since=at(hours=4, minutes=30))
+    assert recent["questions"] == 3 and recent["rows"] == 3
+
+
+def test_a_ledger_without_the_newer_tables_or_columns_still_reports(tmp_path):
+    connection = sqlite3.connect(tmp_path / "old.db")
+    assert report.collect(connection, now=NOW)["questions"] == 0  # no escalations table at all
+    connection.execute(
+        "CREATE TABLE escalations (id INTEGER PRIMARY KEY, ticket TEXT, run_id TEXT, kind TEXT NOT NULL, "
+        "question TEXT NOT NULL, rung_resolved INTEGER NOT NULL, created_at TEXT NOT NULL)"
+    )
+    connection.executemany(
+        "INSERT INTO escalations(ticket, kind, question, rung_resolved, created_at) VALUES (?, ?, ?, ?, ?)",
+        [("SAMPLE-1", "env_blocker", "Paged?", 2, at(hours=2)), ("SAMPLE-1", "env_blocker", "Settled?", 1, at(hours=1))],
+    )
+    result = report.collect(connection, now=NOW)
+    # A legacy row has no status: rung 2 was a page that is still open, rung 0/1 was settled.
+    assert result["outcomes"]["waiting"] == 1 and result["outcomes"]["settled_by_harbor"] == 1
+    assert report.collect(connection, project="SampleProject", now=NOW)["questions"] == 0  # no tickets table
+    connection.close()
+
+
+@pytest.mark.parametrize("seconds, text", [
+    (None, "unknown"), (20, "under a minute"), (12 * 60, "12m"), (3 * 3600, "3h"), (3 * 3600 + 20 * 60, "3h 20m"),
+    (2 * 86400, "2d"), (2 * 86400 + 4 * 3600 + 59, "2d 4h"),
+])
+def test_duration(seconds, text):
+    assert report.duration(seconds) == text
+
+
+def test_category_normalises_the_kind():
+    assert report.category("Product-Decision") == "decision"
+    assert report.category("env blocker") == "set-up"
+    assert report.category("conflicting_instruction") == "conflict"
+    assert report.category("") == "other" and report.category(None) == "other"
+
+
+def test_text_report(ledger):
+    populated(ledger)
+    text = report.format_report(ledger.collect(project="SampleProject"))
+
+    assert "Escalations (SampleProject): 8 recorded for 6 distinct questions" in text
+    assert "Reached a human: 5 of 6 questions" in text
+    assert "  set-up      3   access, environment, proof capability or GitHub transport" in text
+    assert "  Answered by a human: 2 (median wait 2h 15m, longest 4h)" in text
+    assert "  Waiting on a human now: 1 (oldest 1d 6h)" in text
+    assert "Kind                      Category  Rows  Questions  Reached a human  Answered  Waiting" in text
+    assert "env_blocker               set-up       3          1                1         0        1" in text
+    assert "waiting 1d 6h" in text and "May the builder run the harbor CLI?" in text
+    assert text.endswith("The kind is the one the builder reported; Harbor does not verify it.")
+
+    empty = report.format_report(ledger.collect(project="NoSuchProject", since=at(hours=1)))
+    assert empty == f"No escalations recorded (NoSuchProject, since {at(hours=1)})."
+
+
+def test_a_long_question_is_shortened_in_the_text_report(ledger):
+    ledger.ticket("SAMPLE-1")
+    ledger.ask("SAMPLE-1", "env_blocker", "word " * 100, asked=at(minutes=5))
+    line = report.format_report(ledger.collect()).splitlines()[-3]
+    assert line.endswith("…") and len(line.strip()) == report.QUESTION_PREVIEW
+
+
+def test_cli_reads_the_ledger_read_only(tmp_path, monkeypatch, capsys):
+    from harbor.cli import main
+
+    path = tmp_path / "harbor.db"
+    monkeypatch.setenv("HARBOR_DB_PATH", str(path))
+    value = Ledger(path)
+    try:
+        populated(value)
+    finally:
+        value.db.close()
+    before = path.read_bytes()
+
+    assert main(["escalations", "report", "SampleProject", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["questions"] == 6 and data["project"] == "SampleProject"
+    assert main(["escalations", "report", "--since", "100000d"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Escalations (all projects, since ") and "9 recorded for 7 distinct questions" in out
+    assert main(["escalations", "report", "--since", "yesterday"]) == 2
+    assert "--since must be" in capsys.readouterr().err
+    assert path.read_bytes() == before  # nothing was written
+
+
+def test_cli_without_a_ledger_reports_nothing_and_creates_none(tmp_path, monkeypatch, capsys):
+    from harbor.cli import main
+
+    path = tmp_path / "missing" / "harbor.db"
+    monkeypatch.setenv("HARBOR_DB_PATH", str(path))
+    assert main(["escalations", "report"]) == 0
+    assert capsys.readouterr().out.strip() == "No escalations recorded (all projects)."
+    assert not path.exists() and not path.parent.exists()
+
+
+def test_cli_reports_an_unreadable_ledger(tmp_path, monkeypatch, capsys):
+    from harbor.cli import main
+
+    path = tmp_path / "harbor.db"
+    path.write_bytes(b"not a sqlite database at all, just some bytes" * 40)
+    monkeypatch.setenv("HARBOR_DB_PATH", str(path))
+    assert main(["escalations", "report"]) == 2
+    assert "cannot read the ledger" in capsys.readouterr().err

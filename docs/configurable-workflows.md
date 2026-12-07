@@ -1535,6 +1535,67 @@ operator and is stored in `first_mate_recoveries`. The cite-or-escalate ladder
 for ticket questions is unchanged. A verified merge resolves that run's open
 escalations, not those of newer runs on the same ticket.
 
+### Escalation report (`harbor escalations report`)
+
+```
+harbor escalations report [PROJECT] [--since 7d|12h|30m|ISO-DATE] [--json]
+```
+
+The report answers one question: how often does a blocked builder need a
+human, and for what? It reads the `escalations` table, which holds one row per
+unblock-ladder result, and groups the rows into distinct questions (the same
+ticket and the same question text, ignoring case and spacing). A question a
+builder asked five times is one question with five rows.
+
+```
+Escalations (SampleProject): 8 recorded for 6 distinct questions
+Reached a human: 5 of 6 questions
+  decision    1   a product or acceptance-criteria choice
+  set-up      3   access, environment, proof capability or GitHub transport
+  conflict    1   conflicting instructions
+  other       0   any other kind
+Never reached a human: 1
+How the questions ended:
+  Answered by a human: 2 (median wait 2h 15m, longest 4h)
+  Auto-accepted first option: 0
+  Settled by Harbor (its own fix or a cited source): 1
+  Harbor fix in progress: 0
+  Replaced by a different question before any answer: 1
+  Closed without an answer: 1
+  Waiting on a human now: 1 (oldest 1d 6h)
+```
+
+It then lists the same counts per blocker kind, and every question still
+waiting on a human with its escalation number (the one `harbor answer` takes)
+and how long it has waited.
+
+How to read it:
+
+- **Reached a human** counts questions that paged the operator at least once
+  (a rung-2 ladder result). The categories group the builder's blocker kinds:
+  `product_decision` and `ambiguous_ac` are decisions; `env_blocker`,
+  `missing_proof_capability` and `github_transport` are set-up faults;
+  `conflicting_instruction` is a conflict. A high set-up count means builders
+  are stopping on their environment, not on judgment calls: run
+  `harbor doctor PROJECT --probe` and fix what it names.
+- **The kind is self-reported.** It is the kind the builder put in its result,
+  and a blocker with no kind is recorded as `env_blocker`. Harbor does not
+  verify it, and the report says so.
+- **Waiting time** runs from the first page for a question to its human
+  answer, or to now for a question still open. Re-asking does not restart it.
+  A question asked again after its answer starts a new wait.
+- **Auto-accepted** answers are Harbor's own (see "Auto-accepting the
+  builder's first option"); one that never reached the builder and was then
+  answered by a human counts as a human answer.
+- `--since` keeps rows recorded at or after that time, so a question first
+  asked earlier shows only its later rows. `PROJECT` keeps tickets the ledger
+  observed in that project.
+
+The command opens the ledger read-only: it never creates, migrates or writes
+it, and it needs no token, registry or running supervisor. With no ledger it
+reports no escalations. It runs the same on macOS and Linux and does not
+depend on the builder provider or the GitHub host.
+
 ## Progress watchdog
 
 ```sh
