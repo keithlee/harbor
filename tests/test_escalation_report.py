@@ -159,6 +159,93 @@ def test_the_real_ladders_auto_accept_reaches_nobody(tmp_path):
     assert result["reached_human"] == 0 and result["settled_without_human"] == 1
 
 
+def _token_page(tmp_path, monkeypatch):
+    """The real ladder's GitHub-token page, with a notifier that fails (as it does where there is no desktop)."""
+
+    from harbor.unblock import UnblockLadder
+    from test_unblock_phase7 import _github_profile, run, ticket
+
+    monkeypatch.delenv("SAMPLE_GITHUB_TOKEN", raising=False)
+    db = HarborDB(tmp_path / "harbor.db")
+
+    async def notify(message):
+        raise FileNotFoundError("osascript")
+
+    result = run(UnblockLadder(db, notifier=notify, remediation_executor=lambda command: None,
+                               github_profile=_github_profile()).handle(
+        ticket(), {"id": "builder-session"},
+        {"blocker": {"kind": "github_transport", "question": "GitHub token missing"}}))
+    assert result.action == "escalate"
+    [page] = db.open_escalations()
+    assert (page["rung_resolved"], page["notified"]) == (0, 0)   # a page below rung 2 that nobody was notified of
+    return db, page
+
+
+def test_a_token_page_that_was_never_notified_still_reached_a_human_after_it_is_closed(tmp_path, monkeypatch):
+    db, page = _token_page(tmp_path, monkeypatch)
+    try:
+        assert report.collect(db.connection, now=NOW)["outcomes"]["waiting"] == 1
+        db.close_open_escalations(page["ticket"], status="resolved", run_id=page["run_id"])   # a verified merge
+        result = report.collect(db.connection, now=NOW)
+    finally:
+        db.close()
+    assert result["reached_human"] == 1 and result["settled_without_human"] == 0
+    assert result["outcomes"]["closed"] == 1 and result["outcomes"]["settled_by_harbor"] == 0
+
+
+def test_a_token_page_that_was_never_notified_still_reached_a_human_after_it_is_replaced(tmp_path, monkeypatch):
+    db, page = _token_page(tmp_path, monkeypatch)
+    try:
+        db.record_escalation(page["ticket"], page["run_id"], "env_blocker", "May the builder run adb?", 2)
+        result = report.collect(db.connection, now=NOW)
+    finally:
+        db.close()
+    assert result["reached_human"] == 2
+    assert result["outcomes"]["superseded"] == 1 and result["outcomes"]["waiting"] == 1
+
+
+def test_an_operator_answer_that_overrides_an_auto_accept_is_a_human_answer(tmp_path):
+    """``harbor answer`` accepts an already answered escalation and links a resolution to it."""
+
+    from test_auto_accept_first_option import Harness, blocker
+
+    harness = Harness(tmp_path)
+    try:
+        harness.block(blocker("Option 1"))
+        [row] = harness.db.escalations()
+        assert report.collect(harness.db.connection)["outcomes"]["auto_accepted"] == 1
+        resolution = harness.db.record_resolution(row["kind"], row["question"], "No: write the longer paragraph",
+                                                  f"operator:escalation-{row['id']}", source_ticket=row["ticket"],
+                                                  replace=True)
+        harness.db.update_escalation(row["id"], status="answered", resolution_id=resolution["id"])
+        result = report.collect(harness.db.connection)
+    finally:
+        harness.db.close()
+    assert result["outcomes"]["answered"] == 1 and result["outcomes"]["auto_accepted"] == 0
+    assert result["reached_human"] == 1 and result["answer_wait_seconds"]["answers"] == 1
+
+
+def test_a_page_first_mate_later_auto_accepted_still_reached_a_human(ledger):
+    """First Mate answers a question that was already parked for a human; only the ladder's own
+    auto-accept happens before anyone is paged."""
+
+    from harbor import auto_accept
+
+    ledger.ticket("SAMPLE-1")
+    page = ledger.ask("SAMPLE-1", "product_decision", "Which copy?", asked=at(hours=3))   # not notified
+    auto_accept.initialize(ledger.connection)
+    ledger.connection.execute(
+        "INSERT INTO auto_accepts(escalation_id, ticket, run_id, source, kind, question, option, recommendation, "
+        "method, at, delivered) VALUES (?, 'SAMPLE-1', 'run', 'first_mate', 'product_decision', 'q', 'o', 'r', 'm', ?, 1)",
+        (page, at(hours=2)),
+    )
+    ledger.answer(page, answered=at(hours=2))
+
+    result = ledger.collect()
+    assert result["outcomes"]["auto_accepted"] == 1 and result["outcomes"]["answered"] == 0
+    assert result["reached_human"] == 1
+
+
 def test_the_outcome_is_how_the_latest_ask_ended_not_an_earlier_answer(ledger):
     ledger.ticket("SAMPLE-1")
     first = ledger.ask("SAMPLE-1", "env_blocker", "May the builder run adb?", asked=at(hours=20))

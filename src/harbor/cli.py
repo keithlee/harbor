@@ -1318,7 +1318,7 @@ def _escalations_report(project: str | None, *, since: str | None, as_json: bool
     try:
         cutoff = parse_since(since)
     except OverflowError:
-        print(f"Harbor: --since is too far in the past to be a date: {since!r}", file=sys.stderr)
+        print(f"Harbor: --since is out of range for a date: {since!r}", file=sys.stderr)
         return 2
     except ValueError as exc:
         print(f"Harbor: {exc}", file=sys.stderr)

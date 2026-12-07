@@ -1573,12 +1573,17 @@ and how long it has waited.
 
 How to read it:
 
-- **Reached a human** counts questions that paged the operator at least once:
-  the operator was notified, the question is still open for them, or it is a
-  rung-2 ladder result or an answered row that Harbor did not auto-accept. A
-  missing project GitHub token is paged from rung 0 and counts; a first option
-  Harbor auto-accepted paged nobody and does not. The categories group the
-  builder's blocker kinds:
+- **Reached a human** counts questions that paged the operator at least once.
+  The ledger keeps each row's current status, not its history, so a page is
+  read from what the row still shows: the operator was notified, the question
+  is still open for them, it is a rung-2 ladder result or an answered row, or
+  it is the page for a missing project GitHub token (recorded at rung 0). The
+  one exception is a first option the unblock ladder auto-accepted as it
+  recorded the question: nobody was paged for that, unless an operator
+  answered it afterwards. A question First Mate auto-accepted later had
+  already been parked for a human and counts. None of this depends on whether
+  a desktop notification could be delivered, so the count is the same on
+  macOS and Linux. The categories group the builder's blocker kinds:
   `product_decision` and `ambiguous_ac` are decisions; `env_blocker`,
   `missing_proof_capability` and `github_transport` are set-up faults;
   `conflicting_instruction` is a conflict. A high set-up count means builders
@@ -1594,8 +1599,9 @@ How to read it:
   answer, or to now for a question still open. Re-asking does not restart it.
   A question asked again after its answer starts a new wait.
 - **Auto-accepted** answers are Harbor's own (see "Auto-accepting the
-  builder's first option"); one that never reached the builder and was then
-  answered by a human counts as a human answer.
+  builder's first option"). One that never reached the builder and was then
+  answered by a human counts as a human answer, and so does one an operator
+  overrode with `harbor answer`.
 - `--since` keeps rows recorded at or after that time, so a question first
   asked earlier shows only its later rows. `PROJECT` keeps tickets the ledger
   observed in that project.

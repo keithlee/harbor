@@ -1,15 +1,22 @@
 """``harbor escalations report``: what blocked builders asked, who settled it, and how long it waited.
 
 Read-only. It is built from the ``escalations`` ledger table, which holds one
-row per unblock-ladder result. A row paged a human when the operator was
-notified about it, when it is still open for an operator, or when it is a
-rung-2 result or an answered row that Harbor did not auto-accept. The ladder's
-GitHub-token path pages the operator from rung 0, and its auto-accept writes a
-rung-2 row that it answers itself without paging anyone. Any other row was
-settled by Harbor (a deterministic fix, a cited source or an auto-accept). The
-same question can have several rows, so the report groups rows into distinct
-questions (one ticket, one normalised question text) and reports how the
-latest ask of each ended.
+row per unblock-ladder result. The ledger keeps a row's current status, not
+its history, so whether a row paged a human is read from what it still shows:
+
+* the operator was notified about it, or it is still open for an operator;
+* it is a rung-2 result or an answered row, unless the ladder auto-accepted it
+  in the same call that recorded it (nobody is paged for that) and no operator
+  answered it afterwards. First Mate's auto-accept comes later, of a question
+  already parked for a human, so that row was a page;
+* it is the ladder's operator-fix page (the project's GitHub token), which is
+  recorded at rung 0 and recognised by how the ladder words its reason, so it
+  still counts after it is closed or replaced, notified or not.
+
+Any other row was settled by Harbor (a deterministic fix or a cited source).
+The same question can have several rows, so the report groups rows into
+distinct questions (one ticket, one normalised question text) and reports how
+the latest ask of each ended.
 
 The ``kind`` of a blocker is the one the builder reported. Harbor does not
 verify it; the report says so.
@@ -22,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
 from harbor.db import question_hash
+from harbor.unblock import OPERATOR_FIX_NEXT_STEP
 
 # The builder's blocker kinds (``schemas/run-result.json``), grouped by who can settle them.
 DECISION_KINDS = frozenset({"product_decision", "ambiguous_ac", "design_decision", "new_product_decision", "product"})
@@ -96,24 +104,33 @@ def _tables(connection: sqlite3.Connection) -> set[str]:
     return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def _auto_accepted(connection: sqlite3.Connection, tables: set[str]) -> set[int]:
-    """Escalations whose recorded answer is Harbor's auto-accept (not handed back as undelivered)."""
+def _auto_accepted(connection: sqlite3.Connection, tables: set[str]) -> dict[int, bool]:
+    """Escalations whose recorded answer is Harbor's auto-accept (not handed back as undelivered).
+
+    The value says whether the ladder itself accepted it, in the call that
+    recorded the row, so that nobody was paged for it.
+    """
 
     if "auto_accepts" not in tables:
-        return set()
+        return {}
     columns = {row[1] for row in connection.execute("PRAGMA table_info(auto_accepts)")}
     delivered = "COALESCE(delivered, 1) != 0" if "delivered" in columns else "1"
-    rows = connection.execute(f"SELECT DISTINCT escalation_id FROM auto_accepts WHERE {delivered}").fetchall()
-    return {int(row[0]) for row in rows if row[0] is not None}
+    found: dict[int, bool] = {}
+    for escalation_id, source in connection.execute(f"SELECT escalation_id, source FROM auto_accepts WHERE {delivered}"):
+        if escalation_id is not None:
+            found[int(escalation_id)] = found.get(int(escalation_id), False) or str(source or "") == "ladder"
+    return found
 
 
 def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None, since: str | None,
-          auto_accepted: set[int]) -> list[dict]:
+          auto_accepted: dict[int, bool]) -> list[dict]:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(escalations)")}
     # A ledger from before the escalation-state migration has no status or answered_at.
     status = "status" if "status" in columns else "NULL"
     answered_at = "answered_at" if "answered_at" in columns else "NULL"
     notified = "notified" if "notified" in columns else "0"
+    resolution = "resolution_id" if "resolution_id" in columns else "NULL"
+    reason = "reason" if "reason" in columns else "NULL"
     where, args = [], []
     if project:
         if "tickets" not in tables:
@@ -123,20 +140,27 @@ def _rows(connection: sqlite3.Connection, tables: set[str], project: str | None,
     if since:
         where.append("created_at >= ?")
         args.append(since)
-    sql = (f"SELECT id, ticket, kind, question, rung_resolved, {status}, created_at, {answered_at}, {notified} "
-           "FROM escalations" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id")
+    sql = (f"SELECT id, ticket, kind, question, rung_resolved, {status}, created_at, {answered_at}, {notified}, "
+           f"{resolution}, {reason} FROM escalations"
+           + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id")
     out = []
-    for row_id, ticket, kind, question, rung, row_status, created_at, row_answered_at, row_notified in connection.execute(sql, args):
+    for (row_id, ticket, kind, question, rung, row_status, created_at, row_answered_at, row_notified, resolution_id,
+         row_reason) in connection.execute(sql, args):
         rung = int(rung or 0)
         # Same rule as the ledger: a legacy row with no status was a page (rung 2) or settled (rung 0/1).
         row_status = str(row_status or ("open" if rung >= 2 else "resolved")).casefold()
-        auto = int(row_id) in auto_accepted
+        # An operator answer always links a resolution; an auto-accept never does. An operator who
+        # answers an auto-accepted escalation has overridden it: the answer on the row is theirs.
+        auto = int(row_id) in auto_accepted and resolution_id is None
+        unpaged = auto and auto_accepted[int(row_id)]
+        operator_fix = rung < 2 and str(row_reason or "").endswith(OPERATOR_FIX_NEXT_STEP)
         out.append({
             "id": int(row_id), "ticket": str(ticket or ""), "kind": str(kind or ""), "question": str(question or ""),
             "status": row_status, "auto_accepted": auto,
-            # The ledger's own test for "waiting on an operator" is the open status, whatever the rung.
-            # An auto-accepted row is rung 2 and answered, yet nobody was paged for it.
-            "paged": bool(row_notified) or row_status == "open" or (not auto and (rung >= 2 or row_status == "answered")),
+            # See the module docstring. The ledger's own test for "waiting on an operator" is the open
+            # status, whatever the rung.
+            "paged": (bool(row_notified) or row_status == "open" or operator_fix
+                      or (not unpaged and (rung >= 2 or row_status == "answered"))),
             "created_at": _moment(created_at), "answered_at": _moment(row_answered_at),
         })
     return out
