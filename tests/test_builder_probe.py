@@ -1,11 +1,5 @@
-"""``harbor doctor PROJECT --probe`` and the opt-in start-up probe (``[builder] probe_on_start``).
-
-The builder is launched for real through the production runner factory. Its
-model is a shim executable: it does what a model told to follow the probe
-instruction does (writes the edit file with its file tool, runs the probe
-script with its shell) and prints a schema-valid final result. Every check in
-the script therefore runs for real, in the builder's real environment.
-"""
+"""``harbor doctor --probe`` and ``[builder] probe_on_start``: the real runner factory, with a shim model
+that writes the edit file and runs the probe script, so every check runs for real in the builder's environment."""
 from __future__ import annotations
 
 import asyncio
@@ -40,8 +34,11 @@ if found:
         summary = f"Write refused: {{exc}}"
     done = subprocess.run(["sh", ".harbor-probe/probe.sh"], capture_output=True, text=True)
     summary = done.stdout + done.stderr + ("" if summary.startswith("worked") else summary)
+    if os.environ.get("PROBE_SHIM_END") == "exit":
+        sys.exit(1)
+status = "not-a-status" if os.environ.get("PROBE_SHIM_END") == "invalid" else "completed"
 print(json.dumps({{"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000001"}}), flush=True)
-print(json.dumps({{"type": "result", "result": {{"status": "completed", "outcome": "no_pr", "waiting_on": "none",
+print(json.dumps({{"type": "result", "result": {{"status": status, "outcome": "no_pr", "waiting_on": "none",
                   "pr_url": None, "summary": summary, "next_action": None, "blocker": None}}}}), flush=True)
 '''
 
@@ -728,6 +725,22 @@ def test_a_turn_that_ends_early_names_the_first_unreported_check(tmp_path) -> No
     result = SimpleNamespace(status="failed", error="deadline exceeded", summary="")
     checks = builder_probe._checks(tmp_path, result, "claude", (), {}, (), ("android",))
     assert [(c.name, c.ok) for c in checks] == [
-        ("launch", True), ("harbor", True), ("github", True), ("edit", False), ("device:android", False)]
+        ("launch", False), ("harbor", True), ("github", True), ("edit", False), ("device:android", False)]
     assert "deadline exceeded" in checks[3].detail and checks[3].fix == builder_probe.fix_for("edit", "claude")
     assert checks[4].detail == "not reached" and checks[4].fix.startswith("[builder] device_proof android")
+
+
+@pytest.mark.parametrize("end", ["exit", "invalid"])
+def test_a_turn_without_a_schema_valid_result_fails_launch_even_when_every_check_passed(tmp_path, monkeypatch, end) -> None:
+    project = Project(tmp_path, monkeypatch, workflow="[builder]\nprobe_on_start = true\n")
+    monkeypatch.setenv("PROBE_SHIM_END", end)
+    report = project.probe()
+    assert failed(report) == ["launch"] and not report.passed, report.lines()
+    assert "did not return a schema-valid result" in check(report, "launch").detail
+    assert check(report, "launch").fix == builder_probe.fix_for("launch", "codex")
+    from harbor.config.workflow import load_workflow
+    with pytest.raises(ValueError, match="the builder probe failed"):
+        _gate(project.config, load_workflow(Path(project.config.workflow_path)), project.db_path)
+    assert not builder_probe.cached_pass(project.db_path, PROJECT, builder_probe.config_digest(
+        project.config, load_workflow(Path(project.config.workflow_path))))
+    assert_clean(project)

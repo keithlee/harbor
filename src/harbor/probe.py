@@ -473,7 +473,9 @@ def _checks(path: Path, result: Any, provider: str, install: tuple[str, ...], ch
                 Check("script", False, "no probe result came back", fix_for("script", provider))]
     expected = ["harbor", "github", "edit", *(["install"] if install else []), *(f"check:{name}" for name in checks),
                 *(f"domain:{domain}" for domain in domains), *(f"device:{device}" for device in devices)]
-    items = [Check("launch", True, f"{provider} builder ran" + ("" if finished else f"; its turn ended early ({ended})"))]
+    items = [Check("launch", finished, f"{provider} builder ran" if finished else f"{provider} builder ran the "
+                   f"script, but its turn did not return a schema-valid result ({ended})",
+                   "" if finished else fix_for("launch", provider))]
     first = True
     for name in expected:
         missing = "not reported by the probe script"
