@@ -68,7 +68,7 @@ class Project:
     """A throwaway registry, pipeline, repository and ledger, and the shim builder."""
 
     def __init__(self, tmp_path: Path, monkeypatch, *, provider: str = "codex", pipeline: str = "",
-                 workflow: str = "", repository: str = "") -> None:
+                 workflow: str = "", repository: str = "", install_command: str | None = "none") -> None:
         self.tmp = tmp_path
         remote, checkout = tmp_path / "origin.git", tmp_path / "checkout"
         subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(remote)], check=True)
@@ -86,7 +86,8 @@ class Project:
         pipeline_path.write_text(
             f"# Pipeline\nlinear_project_slug: {SLUG}\nlinear_team: SAMPLE\nhold_all: false\n"
             f"builder_provider: {provider}\nlinear_api_url: https://linear.invalid/graphql\n"
-            f"worktree_root: {self.root}\n" + ("" if "install_command" in pipeline else "install_command: none\n")
+            f"worktree_root: {self.root}\n" + ("" if "install_command" in pipeline or install_command is None
+                                                  else f"install_command: {install_command}\n")
             + pipeline, encoding="utf-8")
         registry = tmp_path / "projects.md"
         registry.write_text(
@@ -591,3 +592,107 @@ def test_results_are_read_from_the_summary_when_the_file_is_missing(tmp_path) ->
     assert [(c.name, c.ok) for c in checks] == [("launch", True), ("harbor", True), ("github", True), ("edit", False)]
     none = builder_probe._checks(tmp_path, SimpleNamespace(status="completed", summary="refused"), "claude", "", {}, (), ())
     assert [(c.name, c.ok) for c in none] == [("launch", True), ("script", False)]
+
+
+# --- review fixes: install/test commands start, set-up and worktree failures, digest coverage ------------
+
+def test_start_command_stops_a_running_command_and_everything_it_spawned(tmp_path) -> None:
+    import time
+    pidfile = tmp_path / "child.pid"
+    began = time.monotonic()
+    ok, detail = builder_probe.start_command(
+        ["sh", "-c", f"sleep 60 & echo $! > {pidfile}; sleep 60"], window=1.0)
+    assert ok and "running after 1s; stopped" in detail, detail
+    assert time.monotonic() - began < 8
+    child = int(pidfile.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+def test_start_command_reports_launch_failures(tmp_path) -> None:
+    script = tmp_path / "not-executable.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    assert builder_probe.start_command([str(script)], window=1.0) == (False, f"{script} is not executable")
+    assert builder_probe.start_command(["no-such-command-xyz"], window=1.0) == (False, "no-such-command-xyz not found on PATH")
+    ok, detail = builder_probe.start_command(["sh", "-c", "exit 127"], window=1.0)
+    assert not ok and "exited 127 at launch" in detail
+    # A command that launched and failed on its own (a failing test run) still started.
+    assert builder_probe.start_command(["false"], window=1.0) == (True, "false started (exited 1 within 1s)")
+
+
+def test_the_probe_starts_each_test_command_in_the_builder_and_stops_it(tmp_path, monkeypatch) -> None:
+    pidfile = tmp_path / "check-child.pid"
+    project = Project(tmp_path, monkeypatch, workflow=(
+        f'[checks.tests]\ncommand = ["sh", "-c", "sleep 60 & echo $! > {pidfile}; sleep 60"]\n'))
+    report = project.probe()
+    assert report.passed, report.lines()
+    assert "sh started (running after 3s; stopped)" == check(report, "check:tests").detail
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+    assert_clean(project)
+
+
+def test_a_test_command_that_cannot_launch_fails_its_check(tmp_path, monkeypatch) -> None:
+    project = Project(tmp_path, monkeypatch, workflow='[checks.tests]\ncommand = ["sh", "-c", "exit 126"]\n')
+    report = project.probe()
+    assert failed(report) == ["check:tests"], report.lines()
+    assert "exited 126 at launch" in check(report, "check:tests").detail
+    assert_clean(project)
+
+
+def test_a_missing_github_token_names_github_token_env(tmp_path, monkeypatch) -> None:
+    project = Project(tmp_path, monkeypatch, repository="example/sample")
+    monkeypatch.delenv("GITHUB_TOKEN")
+    report = project.probe()
+    assert failed(report) == ["github"], report.lines()
+    assert "no GitHub token" in check(report, "github").detail
+    assert check(report, "github").fix.startswith("github_token_env: export the variable")
+    assert_clean(project)
+
+
+def test_an_mcp_transport_on_codex_names_the_transport_setting(tmp_path, monkeypatch) -> None:
+    project = Project(tmp_path, monkeypatch, workflow='[github]\ntransport = "mcp"\n')
+    report = project.probe()
+    assert failed(report) == ["github"], report.lines()
+    assert check(report, "github").fix.startswith('[github] transport = "rest"')
+
+
+def test_a_missing_install_command_setting_names_install_command(tmp_path, monkeypatch) -> None:
+    project = Project(tmp_path, monkeypatch, install_command=None)
+    report = project.probe()
+    assert failed(report) == ["install"], report.lines()
+    assert "install_command" in check(report, "install").fix and "explicitly" in check(report, "install").fix
+
+
+def test_an_unreachable_remote_is_a_worktree_failure_naming_git_remote(tmp_path, monkeypatch) -> None:
+    project = Project(tmp_path, monkeypatch)
+    git(project.repo, "remote", "set-url", "origin", str(tmp_path / "missing-remote.git"))
+    report = project.probe()
+    assert failed(report) == ["worktree"], report.lines()
+    assert "git fetch" in check(report, "worktree").detail
+    assert "git_remote" in check(report, "worktree").fix and "base_branch" in check(report, "worktree").fix
+    assert_clean(project)
+
+
+def test_a_disk_below_the_floor_is_a_worktree_failure_naming_disk_floor_gb(tmp_path, monkeypatch) -> None:
+    project = Project(tmp_path, monkeypatch, pipeline="disk_floor_gb: 1000000\n")
+    report = project.probe()
+    assert failed(report) == ["worktree"], report.lines()
+    assert check(report, "worktree").fix.startswith("disk_floor_gb")
+    assert_clean(project)
+
+
+@pytest.mark.parametrize("line", ["github_api_url: https://ghe.example.test/api/graphql",
+                                  "github_token_env: SAMPLE_GITHUB_TOKEN"])
+def test_the_cache_misses_when_a_pipeline_file_github_setting_changes(tmp_path, monkeypatch, counted, line) -> None:
+    from harbor.config.workflow import load_workflow
+    runs, _ = counted
+    project = Project(tmp_path, monkeypatch, repository="example/sample",
+                      workflow="[builder]\nprobe_on_start = true\n")
+    workflow = load_workflow(Path(project.config.workflow_path))
+    _gate(project.config, workflow, project.db_path)
+    assert "(cached)" in _gate(project.config, workflow, project.db_path)
+    pipeline = tmp_path / "pipeline.md"
+    pipeline.write_text(pipeline.read_text() + line + "\n")
+    assert "(cached)" not in _gate(project.config, workflow, project.db_path)
+    assert len(runs) == 2

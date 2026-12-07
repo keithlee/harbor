@@ -30,6 +30,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -41,6 +42,9 @@ PROBE_PREFIX = "HARBOR-PROBE-"
 PROBE_DIR = ".harbor-probe"
 PROBE_DEADLINE_SECONDS = 15 * 60
 RESULT_MARKER = "HARBOR-PROBE\t"
+# How long an install or test command must stay up to count as started; then its process group is stopped.
+START_WINDOW_SECONDS = 3.0
+LAUNCH_FAILURES = (126, 127)  # the shell's "not executable" and "not found"
 CACHE_FILE = "probe-cache.json"
 
 
@@ -97,10 +101,13 @@ def fix_for(name: str, provider: str) -> str:
         return ("worktree_root must be writable by the builder: Codex's workspace-write sandbox writes only the "
                 "worktree; on macOS grant your terminal Full Disk Access when worktree_root is under a protected folder")
     if name == "install":
-        return "install_command (registry or pipeline): its executable is not on the builder's PATH"
+        return ("install_command (registry or pipeline): its executable must be on Harbor's and the builder's PATH "
+                "and start")
+    if name == "worktree":
+        return "worktree_root, git_remote, base_branch and disk_floor_gb"
     if name.startswith("check:"):
-        return (f"[checks.{name.split(':', 1)[1]}] command in .harbor/workflow/workflow.toml: its executable is not "
-                "on the builder's PATH")
+        return (f"[checks.{name.split(':', 1)[1]}] command in .harbor/workflow/workflow.toml: its executable must be "
+                "on the builder's PATH and start")
     if name.startswith("domain:"):
         return (f"[builder] allowed_domains lists {name.split(':', 1)[1]}: check DNS, proxy and firewall; with "
                 "[builder] sandbox = true only listed hosts are reachable")
@@ -116,21 +123,134 @@ def fix_for(name: str, provider: str) -> str:
     return "see docs/configurable-workflows.md#builder-probe"
 
 
+# Harbor's own set-up errors before the builder can launch, matched by the text
+# of the messages Harbor raises (harbor.cli, harbor.builder_env,
+# harbor.github_token, harbor.runner.claude): (text, check, fix).
+SETUP_FAILURES: tuple[tuple[str, str, str], ...] = (
+    ("no GitHub token", "github",
+     "github_token_env: export the variable it names (without github_token_env, GITHUB_TOKEN or GH_TOKEN), "
+     "with read access to github_repository; or remove github_repository"),
+    ("github_token_env", "github", "github_token_env must name an environment variable, such as SAMPLE_GITHUB_TOKEN"),
+    ("HARBOR_GITHUB_TOKEN_ENV", "github", "github_token_env must name an environment variable, such as SAMPLE_GITHUB_TOKEN"),
+    ('github.transport = "mcp" requires', "github",
+     '[github] transport = "rest" in .harbor/workflow/workflow.toml, or builder_provider: claude'),
+    ("github.mcp_url", "github", "[github] mcp_url in .harbor/workflow/workflow.toml (required for GitHub Enterprise Server)"),
+    ("GitHub API URL", "github", "github_api_url must be an https URL with a plain host name"),
+    ("install_command", "install",
+     "install_command in the registry or .harbor/pipeline.md: set it explicitly (`none` for no installation)"),
+    ("project registry", "harbor", "HARBOR_PROJECTS_FILE must name the project registry file"),
+    ("harbor shim", "harbor",
+     "XDG_STATE_HOME: an absolute directory Harbor can write, outside the ledger directory, worktree_root, the "
+     "repository and system temporary directories"),
+    ("project-native browser", "launch", "playwright_browser_image: remove it for a Claude builder"),
+    ("HARBOR_CLAUDE_ATTRIBUTION", "launch", "HARBOR_CLAUDE_ATTRIBUTION must be off, on or unset"),
+    ("Claude Code model", "launch", "[controller] model in .harbor/workflow/config.toml must be a Claude model"),
+    ("Claude Code reasoning effort", "launch", "[controller] reasoning_effort in .harbor/workflow/config.toml"),
+)
+
+
+def setup_failure(message: str, provider: str) -> tuple[str, str]:
+    """The check and fix for an error Harbor raised while building the builder."""
+
+    for text, name, fix in SETUP_FAILURES:
+        if text in message:
+            return name, fix
+    return "launch", fix_for("launch", provider)
+
+
+def worktree_failure(exc: BaseException) -> str:
+    """The fix for a throwaway worktree Harbor could not create (what a ticket's dispatch would hit too)."""
+
+    from harbor.worktree import DiskFloor, WorktreeConfinementError
+    message = str(exc)
+    if isinstance(exc, DiskFloor):
+        return "disk_floor_gb: free space on the volume holding worktree_root, or lower disk_floor_gb"
+    if isinstance(exc, WorktreeConfinementError):
+        return "worktree_root must be a real directory (not a symlink) that holds Harbor's worktrees"
+    if "git fetch" in message:
+        return "git_remote (default origin) must be reachable from Harbor, and base_branch must exist on it"
+    if "git worktree add" in message:
+        return "base_branch must exist on git_remote, and worktree_root must be writable"
+    if "git executable" in message:
+        return "git must be on Harbor's PATH"
+    return "worktree_root must be a directory Harbor can create and write"
+
+
 # ---------------------------------------------------------------------------
 # The script the builder runs
 # ---------------------------------------------------------------------------
 
-def _first_word(command: Any) -> str:
+def _argv(command: Any) -> tuple[str, ...]:
     if isinstance(command, str):
-        parts = shlex.split(command)
-    else:
-        parts = [str(item) for item in command or ()]
-    return parts[0] if parts else ""
+        return tuple(shlex.split(command))
+    return tuple(str(item) for item in command or ())
+
+
+def start_command(argv: list[str], *, window: float = START_WINDOW_SECONDS, cwd: str | None = None) -> tuple[bool, str]:
+    """Start ``argv`` in its own process group and say whether it launched.
+
+    It counts as started when the process launches and does not die within
+    ``window`` seconds with a launch failure (not found, not executable, exit
+    126/127). It is then stopped: the whole process group gets SIGTERM, then
+    SIGKILL, so nothing it spawned outlives the probe. Uses the standard
+    library only, because the probe script runs it with ``python -I``.
+    """
+
+    import signal
+    import time
+    if not argv:
+        return False, "empty command"
+    try:
+        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+    except FileNotFoundError:
+        return False, f"{argv[0]} not found on PATH"
+    except PermissionError:
+        return False, f"{argv[0]} is not executable"
+    except OSError as exc:
+        return False, f"{argv[0]} could not start ({exc.strerror or exc})"
+    try:
+        try:
+            code = process.wait(timeout=window)
+        except subprocess.TimeoutExpired:
+            code = None
+    finally:
+        for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, sig)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(process.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                with contextlib.suppress(ChildProcessError):
+                    process.poll()
+                time.sleep(0.05)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=2.0)
+    if code is None:
+        return True, f"{argv[0]} started (running after {window:g}s; stopped)"
+    if code in LAUNCH_FAILURES:
+        return False, f"{argv[0]} exited {code} at launch (not found or not executable)"
+    return True, f"{argv[0]} started (exited {code} within {window:g}s)"
+
+
+def _main(args: list[str]) -> int:
+    """``python -I probe.py --start SECONDS -- ARGV...``: the probe script's command starter."""
+
+    if len(args) < 3 or args[0] != "--start" or args[2] != "--":
+        print("usage: probe.py --start SECONDS -- ARGV...")
+        return 2
+    ok, detail = start_command(args[3:], window=float(args[1]), cwd=os.getcwd())
+    print(detail)
+    return 0 if ok else 1
 
 
 def probe_script(*, project: str, edit_token: str, helper: str, repository: str,
-                 install: str, checks: dict[str, str], domains: tuple[str, ...],
-                 devices: tuple[str, ...]) -> str:
+                 install: tuple[str, ...], checks: dict[str, tuple[str, ...]], domains: tuple[str, ...],
+                 devices: tuple[str, ...], python: str | None = None,
+                 window: float = START_WINDOW_SECONDS) -> str:
     """A POSIX ``sh`` script: one ``HARBOR-PROBE<TAB>name<TAB>ok|fail<TAB>detail`` line per check.
 
     It writes the lines to ``.harbor-probe/result.tsv`` and to stdout (Harbor
@@ -171,11 +291,13 @@ def probe_script(*, project: str, edit_token: str, helper: str, repository: str,
         f'elif ! ( printf ok > {PROBE_DIR}/shell-write ) 2>/dev/null; then emit edit fail "Bash cannot write in the worktree";',
         'else emit edit ok "file tool and Bash wrote the worktree"; fi',
     ]
-    # (d) the install and test commands start (their executables resolve).
-    commands = ([("install", install)] if install else []) + [(f"check:{name}", word) for name, word in checks.items()]
-    for name, word in commands:
-        lines.append(f"if command -v {q(word)} >/dev/null 2>&1; then emit {q(name)} ok {q(word)}; "
-                     f"else emit {q(name)} fail {q(word + ' not found on PATH')}; fi")
+    # (d) the install and test commands start: each is launched in this throwaway
+    # worktree and stopped (its whole process group) after a short window.
+    starter = f"{q(python or sys.executable)} -I {q(str(Path(__file__).resolve()))} --start {window:g} --"
+    commands = ([("install", install)] if install else []) + [(f"check:{name}", argv) for name, argv in checks.items()]
+    for name, argv in commands:
+        lines.append(f"if out=$({starter} {' '.join(q(item) for item in argv)} 2>&1); "
+                     f'then emit {q(name)} ok "$out"; else emit {q(name)} fail "$out"; fi')
     # (e) each allowed domain and device is reachable.
     for domain in domains:
         name = f"domain:{domain}"
@@ -260,11 +382,11 @@ def discard_worktree(repo: Path, root: Path, path: Path, branch: str) -> None:
         _git(repo, "branch", "-D", branch)
 
 
-def _commands(config: Any, workflow: Any) -> tuple[str, dict[str, str]]:
+def _commands(config: Any, workflow: Any) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
     from harbor.worktree import _install_command
     install = _install_command(getattr(config, "install_command", None))
-    checks = {name: _first_word(spec.get("command")) for name, spec in (workflow.config.get("checks") or {}).items()}
-    return (install[0] if install else ""), {name: word for name, word in checks.items() if word}
+    checks = {name: _argv(spec.get("command")) for name, spec in (workflow.config.get("checks") or {}).items()}
+    return tuple(install), {name: argv for name, argv in checks.items() if argv}
 
 
 async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None = None) -> ProbeReport:
@@ -284,9 +406,10 @@ async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None 
     report = ProbeReport(provider)
     workflow = load_workflow(Path(config.workflow_path))
     install, checks = _commands(config, workflow)
-    if install and not shutil.which(install):
+    if install and not shutil.which(install[0]):
         # Harbor runs install_command itself when it creates a ticket worktree.
-        report.checks.append(Check("install", False, f"{install} not found on Harbor's PATH", fix_for("install", provider)))
+        report.checks.append(Check("install", False, f"{install[0]} not found on Harbor's PATH",
+                                   fix_for("install", provider)))
     root = _worktree_root(config)
     manager = WorktreeManager(
         config.repo_path, root=root, repo_name=config.name,
@@ -303,9 +426,15 @@ async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None 
             try:
                 _, _, factory = build_production_dispatcher(config, db, worktree_manager=manager)
             except ValueError as exc:
-                report.checks.append(Check("launch", False, str(exc), fix_for("launch", provider)))
+                name, fix = setup_failure(str(exc), provider)
+                report.checks.append(Check(name, False, str(exc), fix))
                 return report
-            worktree = manager.create(ticket)
+            from harbor.worktree import WorktreeError
+            try:
+                worktree = manager.create(ticket)
+            except (WorktreeError, OSError) as exc:
+                report.checks.append(Check("worktree", False, str(exc), worktree_failure(exc)))
+                return report
             path = Path(getattr(worktree, "path", worktree))
             runner = factory(worktree, SimpleNamespace(ticket={"identifier": ticket}, run_id=None, action="dispatch"))
             runner.deadline_seconds = min(float(runner.deadline_seconds), PROBE_DEADLINE_SECONDS)
@@ -332,7 +461,7 @@ async def run_probe(config: Any, *, before_launch: Callable[[Any], None] | None 
                 db.close()
 
 
-def _checks(path: Path, result: Any, provider: str, install: str, checks: dict[str, str],
+def _checks(path: Path, result: Any, provider: str, install: tuple[str, ...], checks: dict[str, tuple[str, ...]],
             domains: tuple[str, ...], devices: tuple[str, ...]) -> list[Check]:
     status = str(getattr(result, "status", "") or "")
     if status not in ("completed", "waiting", "blocked"):
@@ -373,13 +502,60 @@ def _plain(value: Any) -> Any:
     return str(value)
 
 
+def _resolved(compute: Callable[[], Any]) -> Any:
+    """A resolved setting for the digest; a configuration error is part of the state too."""
+
+    try:
+        return _plain(compute())
+    except (ValueError, OSError) as exc:
+        return {"error": str(exc)}
+
+
+def _file_digest(path: Any) -> str:
+    try:
+        return hashlib.sha256(Path(path).expanduser().read_bytes()).hexdigest() if path else ""
+    except OSError:
+        return ""
+
+
 def config_digest(config: Any, workflow: Any) -> str:
-    """What the probe result depends on: the project config, the workflow package and the builder executable."""
+    """What the probe result depends on: every resolved setting it launches or checks with.
+
+    The project config, the pipeline file (``PipelineProfile.from_project``
+    reads GitHub settings such as ``github_api_url`` and ``github_token_env``
+    from it, not from the config), the resolved GitHub transport (names and
+    URLs, never a token value), the builder environment's registry, ledger and
+    shim paths, the base branch and remote (they have environment fallbacks),
+    the workflow package and the provider executable.
+    """
+
+    from harbor.cli import _builder_environment, _pipeline_setting, builder_github
+    from harbor.config.profile import PipelineProfile
+    from harbor.runner.claude import ATTRIBUTION_ENV
 
     provider = getattr(config, "builder_provider", "codex")
     executable = os.environ.get(f"HARBOR_{provider.upper()}_EXECUTABLE", provider)
+
+    def github() -> dict[str, Any]:
+        resolved = dict(builder_github(config, workflow, provider))
+        resolved.pop("fact", None)  # prose built from the fields kept here
+        return resolved
+
+    def environment() -> dict[str, Any]:
+        builder = _builder_environment(config)
+        # Paths and variable names only: ``tokens`` holds values and stays out.
+        return {"registry": str(builder.registry), "ledger": str(builder.db_path), "shim": str(builder.bin_dir),
+                "token_env": builder.token_env, "configured_token_env": builder.configured_token_env}
+
     data = {
         "project": _plain(config),
+        "pipeline_file": _file_digest(getattr(config, "pipeline_path", None)),
+        "profile": _resolved(lambda: PipelineProfile.from_project(config)),
+        "github": _resolved(github),
+        "builder_environment": _resolved(environment),
+        "base_branch": _pipeline_setting(config, "base_branch", "main"),
+        "git_remote": _pipeline_setting(config, "git_remote", "origin"),
+        "attribution": os.environ.get(ATTRIBUTION_ENV, ""),
         "workflow": workflow.digest,
         "executable": shutil.which(executable) or executable,
     }
@@ -475,3 +651,7 @@ __all__ = [
     "Check", "ProbeReport", "cached_pass", "config_digest", "fix_for", "probe_and_record", "record_pass",
     "run_probe", "startup_gate",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv[1:]))
