@@ -19,7 +19,7 @@ from harbor.clients.github import GitHubClient, GitHubError
 from harbor.clients.linear import DEFAULT_LINEAR_API_URL, LinearClient, LinearClientError
 from harbor.builder_env import BuilderEnvironment
 from harbor.config.profile import PipelineProfile
-from harbor.wake import TICKET_READER_NOTE, github_transport_fact
+from harbor.wake import TICKET_READER_NOTE, github_transport_fact, linear_connector_fact
 from harbor.config.projects import get_project
 from harbor.console import Console
 from harbor.db import HarborDB
@@ -116,7 +116,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 # The builder prompt points here so a builder can read a ticket the launch
-# excerpt cut short: builders run with --strict-mcp-config and no Linear MCP.
+# excerpt cut short: builders run with --strict-mcp-config and, unless the project
+# turns on the read-only connector (``builder_linear``), no Linear MCP.
 LINEAR_SHOW_COMMAND = "linear show IDENTIFIER --project PROJECT"
 # Claude Code truncates long tool output (about 30,000 characters), and a
 # ticket with many comments can be far longer (HAN-94: 160 KB), so the text is
@@ -454,6 +455,7 @@ def build_production_dispatcher(
 
         builder_provider = getattr(config, "builder_provider", "codex")
         github = builder_github(config, workflow, builder_provider)
+        linear = builder_linear(config, workflow, builder_provider)
         if not github["token_env"] and github["repository"]:
             # Fail closed: builders on a GitHub project without the project's
             # token would only stall or report a blocker.
@@ -541,6 +543,7 @@ def build_production_dispatcher(
             runner.builder_env = builder.variables()
             runner.github_env = github["env"]
             runner.github_mcp = github["mcp"] if provider == "claude" else None
+            runner.linear_mcp = linear["mcp"] if provider == "claude" else None
             if provider == "claude":
                 from harbor.config.workflow import builder_allow_tmp, builder_allowed_domains, claude_builder_settings
                 runner.sandbox_enabled, runner.permission_mode = claude_builder_settings(current.config)
@@ -584,7 +587,8 @@ def build_production_dispatcher(
     )
     dispatcher.workflow = workflow
     if runner_factory is None:
-        dispatcher.github_fact = github["fact"]
+        # One environment note for the builder: the GitHub transport, then the Linear connector when it is on.
+        dispatcher.github_fact = "\n\n".join(fact for fact in (github["fact"], linear["fact"]) if fact)
     return dispatcher, manager, factory
 
 
@@ -791,6 +795,46 @@ def builder_github(config: Any, workflow: Any, provider: str, env: Any = None) -
     }
 
 
+# Where LinearClient finds its key (``harbor.clients.linear.resolve_token``), in the same order.
+LINEAR_TOKEN_ENVS = ("LINEAR_API_KEY", "HARBOR_LINEAR_API_KEY")
+
+
+def builder_linear(config: Any, workflow: Any, provider: str, env: Any = None) -> dict[str, Any]:
+    """Resolve how the builder reads Linear: ``harbor linear show`` by default, read-only MCP opt-in.
+
+    Fails closed on a combination Harbor cannot honour. Codex refuses MCP calls
+    that want approval, so the connector is Claude-only. The default server is
+    Linear's own hosted one, so a project whose Linear API is anything else
+    must name its server: Harbor never sends that key to a host nobody chose.
+    """
+
+    from harbor.config.workflow import linear_settings
+
+    environ = os.environ if env is None else env
+    settings = linear_settings(workflow.config)
+    token_names = " or ".join(LINEAR_TOKEN_ENVS)
+    if settings["transport"] != "mcp":
+        return {"transport": settings["transport"], "mcp_url": settings["mcp_url"], "token_env": None,
+                "token_names": token_names, "mcp": None, "fact": ""}
+    if provider != "claude":
+        raise ValueError("linear.transport = \"mcp\" requires builder_provider: claude (Codex refuses MCP calls that need approval)")
+    api_url = str(getattr(config, "linear_api_url", "") or DEFAULT_LINEAR_API_URL)
+    explicit_mcp_url = "mcp_url" in dict((workflow.config or {}).get("linear") or {})
+    if api_url != DEFAULT_LINEAR_API_URL and not explicit_mcp_url:
+        raise ValueError("linear.mcp_url is required when linear_api_url is not Linear's hosted API; "
+                         "the default MCP server serves linear.app only")
+    # The name only: Claude Code expands it from its own environment.
+    token_env = next((name for name in LINEAR_TOKEN_ENVS if str(environ.get(name) or "").strip()), None)
+    return {
+        "transport": "mcp",
+        "mcp_url": settings["mcp_url"],
+        "token_env": token_env,
+        "token_names": token_names,
+        "mcp": {"url": settings["mcp_url"], "token_env": token_env} if token_env else None,
+        "fact": linear_connector_fact(token_available=token_env is not None, token_names=token_names),
+    }
+
+
 async def _doctor(project_name: str, *, probe: bool = False) -> int:
     try:
         config = get_project(project_name)
@@ -874,6 +918,26 @@ async def _doctor(project_name: str, *, probe: bool = False) -> int:
                       f"GitHub helper invocation · read-only {workflow.package}")
         if github["linear_sandbox_warning"]:
             print(f"Linear sandbox access: not added ({github['linear_sandbox_warning']})")
+    try:
+        linear = builder_linear(config, workflow, provider)
+    except ValueError as exc:
+        print(f"Linear connector: invalid ({exc})")
+        scope_ok = False
+    else:
+        if linear["transport"] != "mcp":
+            print("Linear connector: off · builders read tickets with harbor linear show (text only)")
+        else:
+            from harbor.config.workflow import DEFAULT_LINEAR_MCP_URL
+            # Harbor pre-approves four read tools either way; only Linear's own read-only path is known to offer no writes.
+            kind = ("Linear's read-only server" if linear["mcp_url"] == DEFAULT_LINEAR_MCP_URL
+                    else "custom server (Harbor cannot confirm it is read-only)")
+            if linear["token_env"]:
+                print(f"Linear connector: MCP · {kind} · {linear['mcp_url']} · key from {linear['token_env']} · "
+                      "pre-approved: 4 read tools")
+            else:
+                print(f"Linear connector: MCP · {kind} · {linear['mcp_url']} · "
+                      f"not attached ({linear['token_names']} is not set)")
+                scope_ok = False
     if not _doctor_builder_environment(config):
         scope_ok = False
     for line in _device_proof_doctor(config, workflow):

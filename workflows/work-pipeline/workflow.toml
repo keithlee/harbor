@@ -15,6 +15,15 @@ auto_merge_risks = []
 # adds a GitHub MCP server; set mcp_url for GitHub Enterprise Server.
 transport = "rest"
 
+# How the builder reads Linear. "cli" (default) is `harbor linear show`, which
+# prints text only. "mcp" (Claude builders only) also attaches Linear's
+# read-only MCP server, so the builder can open images embedded in a ticket.
+# It sends the project's Linear API key (LINEAR_API_KEY or
+# HARBOR_LINEAR_API_KEY) to mcp_url; see docs/configurable-workflows.md.
+# [linear]
+# transport = "mcp"
+# mcp_url = "https://mcp.linear.app/mcp/readonly"   # only with transport = "mcp"
+
 # Claude builder launch settings. If omitted, Harbor requests auto mode and
 # turns off Claude's Bash sandbox: the builder then runs with the operator
 # account's access (it can write the main checkout, this .harbor/ directory,

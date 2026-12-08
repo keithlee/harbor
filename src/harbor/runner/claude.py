@@ -55,6 +55,45 @@ def github_mcp_config(github_mcp: dict | None) -> dict | None:
     }}}
 
 
+def linear_mcp_config(linear_mcp: dict | None) -> dict | None:
+    """The opt-in read-only Linear MCP server, or None for the default CLI reads.
+
+    As with GitHub, the header holds a ``${VAR}`` reference that Claude Code
+    expands from its own environment, so the key is never written into the
+    command. Linear's MCP server takes an API key as a bearer token.
+    """
+
+    if not linear_mcp:
+        return None
+    url, token_env = str(linear_mcp.get("url") or ""), str(linear_mcp.get("token_env") or "")
+    if not url.startswith("https://") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
+        raise RunnerError("Linear MCP needs an https URL and a token environment variable name")
+    return {"mcpServers": {"linear": {
+        "type": "http", "url": url, "headers": {"Authorization": f"Bearer ${{{token_env}}}"},
+    }}}
+
+
+# The only Linear tools Harbor pre-approves: reads of one ticket and what it embeds. Harbor cannot
+# confirm that a server exposes no write tools, so it never approves the whole server; under dontAsk
+# any other Linear tool is refused, and under auto it goes to Claude's classifier.
+LINEAR_MCP_READ_TOOLS = ("extract_images", "get_issue", "list_comments", "get_attachment")
+
+
+def builder_mcp_config(github_mcp: dict | None, linear_mcp: dict | None) -> tuple[dict | None, list[str]]:
+    """The builder's whole MCP configuration and the permission rules for the configured servers."""
+
+    servers: dict = {}
+    allow: list[str] = []
+    github, linear = github_mcp_config(github_mcp), linear_mcp_config(linear_mcp)
+    if github:
+        servers.update(github["mcpServers"])
+        allow.append("mcp__github")
+    if linear:
+        servers.update(linear["mcpServers"])
+        allow.extend(f"mcp__linear__{tool}" for tool in LINEAR_MCP_READ_TOOLS)
+    return ({"mcpServers": servers} if servers else None), allow
+
+
 ATTRIBUTION_ENV = "HARBOR_CLAUDE_ATTRIBUTION"
 
 
@@ -406,10 +445,9 @@ class ClaudeRunner(CodexRunner):
         del instruction
         settings = {"sandbox": self._sandbox_settings()}
         allow = self._workflow_permissions()
-        mcp = github_mcp_config(getattr(self, "github_mcp", None))
-        if mcp:
-            # Pre-approve only the GitHub server's tools; dontAsk refuses everything else (auto asks its classifier).
-            allow.append("mcp__github")
+        # Pre-approve only the configured servers' tools; dontAsk refuses everything else (auto asks its classifier).
+        mcp, mcp_allow = builder_mcp_config(getattr(self, "github_mcp", None), getattr(self, "linear_mcp", None))
+        allow.extend(mcp_allow)
         if allow:
             settings["permissions"] = {"allow": allow}
         if attribution_off():

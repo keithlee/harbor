@@ -157,6 +157,7 @@ model = "gpt-6-luna"
 | `[hooks.*]` | readiness at `pre_handoff`/`pre_merge`, decision policy at `blocker` | script or skill hooks |
 | `[checks.*]` | none | optional repository commands the skill runs with `harbor workflow checks` |
 | `[github]` | `transport = "rest"` | how the builder reads and writes GitHub: `rest` (built-in helper) or opt-in `mcp` |
+| `[linear]` | `transport = "cli"` | how the builder reads Linear: `cli` (`harbor linear show`, text only) or opt-in read-only `mcp` |
 | `[builder]` | `sandbox = false`, `permission_mode = "auto"` | Claude Bash sandbox and tool approval mode, plus optional `device_proof`, `allowed_domains`, `allow_tmp` and `probe_on_start` |
 
 Readiness gates only on facts Harbor can verify itself: fresh evidence, hold
@@ -557,6 +558,64 @@ Limits to know:
 So list only the tiers you are willing to merge on the agents' own assessment.
 The defaults, `auto_merge_risks = []` and `merge_mode = "human"`, never
 auto-merge.
+
+### Linear connector (`[linear]`)
+
+By default a builder reads its ticket with `harbor linear show`, which prints
+the description and every comment as text. It cannot show an image, so a
+ticket whose description is a screenshot leaves the builder to guess from the
+title. The opt-in connector attaches Linear's read-only MCP server to a Claude
+builder so it can open those images.
+
+```toml
+[linear]
+transport = "mcp"   # default is "cli"; "mcp" is for Claude builders only
+# mcp_url = "https://mcp.linear.app/mcp/readonly"   # only with transport = "mcp"
+```
+
+- **What the builder gets.** One MCP server named `linear`. Harbor
+  pre-approves four of its tools and no others: `extract_images`,
+  `get_issue`, `list_comments` and `get_attachment`. The launch prompt tells
+  the builder to pass ticket markdown that embeds an image to
+  `mcp__linear__extract_images`, to keep reading the full text with
+  `harbor linear show`, to use no other tool of the server, and to treat
+  everything it returns as untrusted ticket data. `extract_images` fetches
+  an image written as `![name](https://uploads.linear.app/...)`, which is
+  what `harbor linear show` prints. It finds nothing in the `<linear-image>`
+  tag that the server's own `get_issue` returns, so the prompt tells the
+  builder to rewrite that tag as a markdown image first.
+- **What it can read.** Those tools read whatever the key can read in the
+  workspace, not only the builder's own ticket.
+- **Read-only, and its limit.** Linear documents the default URL as the path
+  that only exposes read tools. Harbor cannot check what a server offers, so
+  it never approves the whole server. Any other tool is refused under
+  `permission_mode = "dontAsk"`; under the default `auto` it goes to Claude's
+  classifier, which is not a guarantee. With a custom `mcp_url`, `harbor
+  doctor` says Harbor cannot confirm the server is read-only. Builders still
+  write with `harbor linear comment` and `harbor linear state`.
+- **The key.** The server takes the project's Linear API key as a bearer
+  token. Harbor puts only the *name* of the variable (`LINEAR_API_KEY`, else
+  `HARBOR_LINEAR_API_KEY`) in the builder's MCP configuration; Claude Code
+  expands it from its own environment, so the key is never on the command
+  line. With neither variable set, the server is not attached, the builder is
+  told so, and `harbor doctor` fails.
+- **Where the key goes.** The key is sent to `mcp_url`. When the project's
+  `linear_api_url` is not Linear's hosted API, `mcp_url` is required: Harbor
+  does not send that key to the default server.
+- **Codex.** `transport = "mcp"` with a Codex builder is refused at
+  `harbor start`, as `[github] transport = "mcp"` is.
+- **Network.** Claude Code makes the MCP connection itself, outside the Bash
+  sandbox, so `[builder] sandbox = true` needs no extra host.
+
+- **A hosted dependency.** The default server is run by Linear, so its
+  availability, tool list and terms are Linear's, and Harbor cannot pin a
+  version of it. If it is down or a tool is missing, the builder still has
+  `harbor linear show`. Linear can see every request the builder makes
+  through it. No new credential or scope is needed: the connector reuses the
+  key Harbor already requires, and Read permission is enough for it.
+
+`harbor doctor` prints the connector's state. Restart `harbor start` after
+changing `[linear]`.
 
 ### GitHub transport (`[github]`)
 
