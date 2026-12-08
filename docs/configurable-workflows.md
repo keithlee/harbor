@@ -558,6 +558,28 @@ So list only the tiers you are willing to merge on the agents' own assessment.
 The defaults, `auto_merge_risks = []` and `merge_mode = "human"`, never
 auto-merge.
 
+### What the builder's risk tier rates (`skills/risk`)
+
+The builder's tier answers seven questions about the current diff:
+
+| Question | What it covers |
+| --- | --- |
+| Security | Sign-in and access checks, secrets, untrusted input, personal data and logs, security headers, dependencies, CI and deploy configuration |
+| Payments and money | Anything that decides what a user is charged or gets without paying |
+| Data changes | Schema changes, migrations and backfills, how stored records are written or deleted, stored file and cache formats |
+| Paid third-party services | How often and how expensively the product calls a service billed by use, such as an AI model API |
+| Contract changes | APIs, events, config keys, CLI flags and file formats that other code or released apps depend on |
+| Blast radius and reversibility | Who is affected, and whether a revert undoes it |
+| Protected paths | The project's `protected_paths` |
+
+The reviewer rates on the same criteria.
+
+The number of files a change touches is not a risk factor. The skill tells the
+builder not to raise a tier for a file-count budget such as
+`risk_budget.max_files` in a pipeline profile, and not to lower one because a
+change is small. Edit `.harbor/workflow/skills/risk/SKILL.md` to change the
+criteria for one project.
+
 ### GitHub transport (`[github]`)
 
 The builder needs GitHub to open, update, comment on, check and (when the
