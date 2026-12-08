@@ -55,6 +55,36 @@ def github_mcp_config(github_mcp: dict | None) -> dict | None:
     }}}
 
 
+def linear_mcp_config(linear_mcp: dict | None) -> dict | None:
+    """The opt-in read-only Linear MCP server, or None for the default CLI reads.
+
+    As with GitHub, the header holds a ``${VAR}`` reference that Claude Code
+    expands from its own environment, so the key is never written into the
+    command. Linear's MCP server takes an API key as a bearer token.
+    """
+
+    if not linear_mcp:
+        return None
+    url, token_env = str(linear_mcp.get("url") or ""), str(linear_mcp.get("token_env") or "")
+    if not url.startswith("https://") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
+        raise RunnerError("Linear MCP needs an https URL and a token environment variable name")
+    return {"mcpServers": {"linear": {
+        "type": "http", "url": url, "headers": {"Authorization": f"Bearer ${{{token_env}}}"},
+    }}}
+
+
+def builder_mcp_config(github_mcp: dict | None, linear_mcp: dict | None) -> tuple[dict | None, list[str]]:
+    """The builder's whole MCP configuration and the permission rule for each configured server."""
+
+    servers: dict = {}
+    allow: list[str] = []
+    for name, config in (("github", github_mcp_config(github_mcp)), ("linear", linear_mcp_config(linear_mcp))):
+        if config:
+            servers.update(config["mcpServers"])
+            allow.append(f"mcp__{name}")
+    return ({"mcpServers": servers} if servers else None), allow
+
+
 ATTRIBUTION_ENV = "HARBOR_CLAUDE_ATTRIBUTION"
 
 
@@ -406,10 +436,9 @@ class ClaudeRunner(CodexRunner):
         del instruction
         settings = {"sandbox": self._sandbox_settings()}
         allow = self._workflow_permissions()
-        mcp = github_mcp_config(getattr(self, "github_mcp", None))
-        if mcp:
-            # Pre-approve only the GitHub server's tools; dontAsk refuses everything else (auto asks its classifier).
-            allow.append("mcp__github")
+        # Pre-approve only the configured servers' tools; dontAsk refuses everything else (auto asks its classifier).
+        mcp, mcp_allow = builder_mcp_config(getattr(self, "github_mcp", None), getattr(self, "linear_mcp", None))
+        allow.extend(mcp_allow)
         if allow:
             settings["permissions"] = {"allow": allow}
         if attribution_off():

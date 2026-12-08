@@ -28,6 +28,7 @@ SECTIONS = {
     "evidence": {"feedback", "ci"},
     "states": {"ready", "paused", "terminal"},
     "github": {"transport", "mcp_url"},
+    "linear": {"transport", "mcp_url"},
     "builder": {"sandbox", "permission_mode", "device_proof", "allowed_domains", "allow_tmp", "probe_on_start"},
 }
 DEVICE_PROOF_PLATFORMS = ("android", "ios", "web")
@@ -133,6 +134,27 @@ def github_settings(data) -> dict:
         raise ValueError("github.mcp_url must be an https URL")
     if "mcp_url" in section and transport != "mcp":
         raise ValueError("github.mcp_url is only used with transport = \"mcp\"")
+    return {"transport": transport, "mcp_url": url}
+LINEAR_TRANSPORTS = {"cli", "mcp"}
+# Linear's hosted MCP server, on the path that only ever exposes read tools.
+DEFAULT_LINEAR_MCP_URL = "https://mcp.linear.app/mcp/readonly"
+
+
+def linear_settings(data) -> dict:
+    """How the builder reads Linear. ``cli`` (default, ``harbor linear show``) or opt-in ``mcp``.
+
+    ``mcp`` adds Linear's read-only MCP server to a Claude builder, so it can
+    open what the CLI cannot print, such as images embedded in a ticket.
+    """
+    section = dict((data or {}).get("linear") or {})
+    transport = section.get("transport", "cli")
+    if transport not in LINEAR_TRANSPORTS:
+        raise ValueError("linear.transport must be \"cli\" or \"mcp\"")
+    url = section.get("mcp_url", DEFAULT_LINEAR_MCP_URL)
+    if not isinstance(url, str) or not url.startswith("https://") or any(c.isspace() for c in url):
+        raise ValueError("linear.mcp_url must be an https URL")
+    if "mcp_url" in section and transport != "mcp":
+        raise ValueError("linear.mcp_url is only used with transport = \"mcp\"")
     return {"transport": transport, "mcp_url": url}
 ENTRY_FIELDS = {
     "skills": {"ref", "enabled"},
@@ -402,6 +424,7 @@ def load_workflow(path: Path) -> Workflow:
     if any(state_groups[i] & state_groups[j] for i in range(3) for j in range(i+1,3)):
         raise ValueError("ready, paused and terminal states must not overlap")
     github_settings(data)
+    linear_settings(data)
     claude_builder_settings(data)
     device_proof_settings(data)
     builder_allowed_domains(data)
