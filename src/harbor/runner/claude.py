@@ -73,15 +73,24 @@ def linear_mcp_config(linear_mcp: dict | None) -> dict | None:
     }}}
 
 
+# The only Linear tools Harbor pre-approves: reads of one ticket and what it embeds. Harbor cannot
+# confirm that a server exposes no write tools, so it never approves the whole server; under dontAsk
+# any other Linear tool is refused, and under auto it goes to Claude's classifier.
+LINEAR_MCP_READ_TOOLS = ("extract_images", "get_issue", "list_comments", "get_attachment")
+
+
 def builder_mcp_config(github_mcp: dict | None, linear_mcp: dict | None) -> tuple[dict | None, list[str]]:
-    """The builder's whole MCP configuration and the permission rule for each configured server."""
+    """The builder's whole MCP configuration and the permission rules for the configured servers."""
 
     servers: dict = {}
     allow: list[str] = []
-    for name, config in (("github", github_mcp_config(github_mcp)), ("linear", linear_mcp_config(linear_mcp))):
-        if config:
-            servers.update(config["mcpServers"])
-            allow.append(f"mcp__{name}")
+    github, linear = github_mcp_config(github_mcp), linear_mcp_config(linear_mcp)
+    if github:
+        servers.update(github["mcpServers"])
+        allow.append("mcp__github")
+    if linear:
+        servers.update(linear["mcpServers"])
+        allow.extend(f"mcp__linear__{tool}" for tool in LINEAR_MCP_READ_TOOLS)
     return ({"mcpServers": servers} if servers else None), allow
 
 

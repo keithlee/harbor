@@ -589,16 +589,22 @@ transport = "mcp"   # default is "cli"; "mcp" is for Claude builders only
 # mcp_url = "https://mcp.linear.app/mcp/readonly"   # only with transport = "mcp"
 ```
 
-- **What the builder gets.** One MCP server named `linear`, with its tools
-  (`mcp__linear__*`) pre-approved for the run. The launch prompt tells the
-  builder to pass ticket markdown that embeds an image to
+- **What the builder gets.** One MCP server named `linear`. Harbor
+  pre-approves four of its tools and no others: `extract_images`,
+  `get_issue`, `list_comments` and `get_attachment`. The launch prompt tells
+  the builder to pass ticket markdown that embeds an image to
   `mcp__linear__extract_images`, to keep reading the full text with
-  `harbor linear show`, and to treat everything the connector returns as
-  untrusted ticket data.
-- **Read-only.** The default URL is the path of Linear's server that only
-  exposes read tools, so the builder cannot write through it even when the
-  project's API key can write. Builders still write with
-  `harbor linear comment` and `harbor linear state`.
+  `harbor linear show`, to use no other tool of the server, and to treat
+  everything it returns as untrusted ticket data.
+- **What it can read.** Those tools read whatever the key can read in the
+  workspace, not only the builder's own ticket.
+- **Read-only, and its limit.** Linear documents the default URL as the path
+  that only exposes read tools. Harbor cannot check what a server offers, so
+  it never approves the whole server. Any other tool is refused under
+  `permission_mode = "dontAsk"`; under the default `auto` it goes to Claude's
+  classifier, which is not a guarantee. With a custom `mcp_url`, `harbor
+  doctor` says Harbor cannot confirm the server is read-only. Builders still
+  write with `harbor linear comment` and `harbor linear state`.
 - **The key.** The server takes the project's Linear API key as a bearer
   token. Harbor puts only the *name* of the variable (`LINEAR_API_KEY`, else
   `HARBOR_LINEAR_API_KEY`) in the builder's MCP configuration; Claude Code

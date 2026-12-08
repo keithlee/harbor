@@ -926,11 +926,18 @@ async def _doctor(project_name: str, *, probe: bool = False) -> int:
     else:
         if linear["transport"] != "mcp":
             print("Linear connector: off · builders read tickets with harbor linear show (text only)")
-        elif linear["token_env"]:
-            print(f"Linear connector: read-only MCP · {linear['mcp_url']} · key from {linear['token_env']}")
         else:
-            print(f"Linear connector: read-only MCP · {linear['mcp_url']} · not attached ({linear['token_names']} is not set)")
-            scope_ok = False
+            from harbor.config.workflow import DEFAULT_LINEAR_MCP_URL
+            # Harbor pre-approves four read tools either way; only Linear's own read-only path is known to offer no writes.
+            kind = ("Linear's read-only server" if linear["mcp_url"] == DEFAULT_LINEAR_MCP_URL
+                    else "custom server (Harbor cannot confirm it is read-only)")
+            if linear["token_env"]:
+                print(f"Linear connector: MCP · {kind} · {linear['mcp_url']} · key from {linear['token_env']} · "
+                      "pre-approved: 4 read tools")
+            else:
+                print(f"Linear connector: MCP · {kind} · {linear['mcp_url']} · "
+                      f"not attached ({linear['token_names']} is not set)")
+                scope_ok = False
     if not _doctor_builder_environment(config):
         scope_ok = False
     for line in _device_proof_doctor(config, workflow):
