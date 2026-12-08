@@ -18,17 +18,32 @@ the changed path behind each answer (write "not touched" when that is the answer
 2. **Payments and money.** Does it touch checkout, prices, billing, subscriptions,
    entitlements, free allowances, credits or quotas, refunds, payment-provider calls or
    webhooks, or anything else that decides what a user is charged or gets without paying?
-3. **Blast radius and reversibility.** Who is affected if it is wrong, and does reverting
+3. **Data changes.** Does it change a database schema, run a migration or backfill, change
+   how stored records are written, read or deleted, or change a stored file or cache format?
+   Say whether data written by the old code still reads correctly, and whether data written
+   by the new code survives a revert.
+4. **Paid third-party services.** Does it change how often, with what input size, or with
+   which model or plan the product calls a service billed by use (AI model APIs, SMS, email,
+   maps, cloud compute or storage)? Look for a new call site, a call moved inside a loop or a
+   retry, a removed cache, limit or cap, a larger prompt or output limit, or a costlier model.
+5. **Contract changes.** Does it change something other code or other people depend on: an
+   API route, request or response shape, an event or queue message, a config key or
+   environment variable, a CLI flag, a file format, or a shared type or generated client?
+   Name the consumers (other services, released mobile or desktop apps that cannot be
+   updated at once, integrations) and say whether old and new sides work together.
+6. **Blast radius and reversibility.** Who is affected if it is wrong, and does reverting
    the commit fully undo it? A revert does not undo a data migration, a deleted or
-   rewritten record, a sent message or a charge.
-4. **Protected paths.** Any path the project's pipeline profile lists under `protected_paths`.
+   rewritten record, a sent message, a charge or money already spent on a paid service.
+7. **Protected paths.** Any path the project's pipeline profile lists under `protected_paths`.
 
 ## Tiers
 - `high`: if wrong, the change can expose data or credentials, weaken an access check,
-  charge, refund or grant the wrong amount, or lose or corrupt stored data; or a revert
-  would not undo it.
-- `medium`: it changes behavior in a security or payment area with no failure of that
-  kind in view; or it touches a protected path; or it changes behavior the proof does not show.
+  charge, refund or grant the wrong amount, lose or corrupt stored data, run up
+  paid-service spend with no limit, or break a consumer that cannot be updated together
+  with it; or a revert would not undo it.
+- `medium`: it changes behavior in a security, payment, stored-data, paid-service or
+  contract area with no failure of that kind in view; or it touches a protected path; or it
+  changes behavior the proof does not show.
 - `low`: none of the above. A revert fully undoes it, and the proof shows the changed
   behavior working.
 

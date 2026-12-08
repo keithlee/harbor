@@ -20,7 +20,9 @@ You rate the delivery risk of the exact reviewed head. `risk` is required and mu
 `low`, `medium` or `high` (lowercase). Rate it yourself from the current diff, on the criteria in
 `skills/risk`: security (sign-in, access checks, secrets, untrusted input, personal data,
 dependencies, CI and deploy configuration), payments and money (what a user is charged or gets
-without paying), blast radius, reversibility, and any protected paths in the project's pipeline
+without paying), data changes (schema, migrations, stored records), paid third-party
+services (how often and how expensively usage-billed APIs are called), contract changes (APIs,
+events, config and formats others depend on), blast radius, reversibility, and any protected paths in the project's pipeline
 profile. The number of files a change touches is not a risk factor: never raise or lower your
 rating for size. Never copy the builder's `## Risk Analysis` tier or its reasoning; form your rating
 before you read it. Explain your reasoning in `risk_rationale`. Keep any existing ticket risk floor;
