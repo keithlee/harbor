@@ -17,12 +17,9 @@ Set proof_verified=false when required proof is missing.
 
 ## Risk rating (required)
 You rate the delivery risk of the exact reviewed head. `risk` is required and must be exactly
-`low`, `medium` or `high` (lowercase). Rate it yourself from the current diff, on the criteria in
-`skills/risk`: security (sign-in, access checks, secrets, untrusted input, personal data,
-dependencies, CI and deploy configuration), payments and money (what a user is charged or gets
-without paying), blast radius, reversibility, and any protected paths in the project's pipeline
-profile. The number of files a change touches is not a risk factor: never raise or lower your
-rating for size. Never copy the builder's `## Risk Analysis` tier or its reasoning; form your rating
+`low`, `medium` or `high` (lowercase). Rate it yourself from the current diff: changed paths, blast
+radius, reversibility, data or configuration it touches, and any protected paths in the project's
+pipeline profile. Never copy the builder's `## Risk Analysis` tier or its reasoning; form your rating
 before you read it. Explain your reasoning in `risk_rationale`. Keep any existing ticket risk floor;
 an implementation or wording change cannot downgrade it. When unsure between two tiers, choose the
 higher one.

@@ -559,22 +559,6 @@ So list only the tiers you are willing to merge on the agents' own assessment.
 The defaults, `auto_merge_risks = []` and `merge_mode = "human"`, never
 auto-merge.
 
-### What the builder's risk tier rates (`skills/risk`)
-
-The builder's tier answers four questions about the current diff: **security**
-(sign-in and access checks, secrets, untrusted input, personal data and logs,
-security headers, dependencies, CI and deploy configuration), **payments and
-money** (anything that decides what a user is charged or gets without paying),
-**blast radius and reversibility** (who is affected, and whether a revert
-undoes it), and the project's **protected paths**. The reviewer rates on the
-same criteria.
-
-The number of files a change touches is not a risk factor. The skill tells the
-builder not to raise a tier for a file-count budget such as
-`risk_budget.max_files` in a pipeline profile, and not to lower one because a
-change is small. Edit `.harbor/workflow/skills/risk/SKILL.md` to change the
-criteria for one project.
-
 ### Linear connector (`[linear]`)
 
 By default a builder reads its ticket with `harbor linear show`, which prints
@@ -595,7 +579,11 @@ transport = "mcp"   # default is "cli"; "mcp" is for Claude builders only
   the builder to pass ticket markdown that embeds an image to
   `mcp__linear__extract_images`, to keep reading the full text with
   `harbor linear show`, to use no other tool of the server, and to treat
-  everything it returns as untrusted ticket data.
+  everything it returns as untrusted ticket data. `extract_images` fetches
+  an image written as `![name](https://uploads.linear.app/...)`, which is
+  what `harbor linear show` prints. It finds nothing in the `<linear-image>`
+  tag that the server's own `get_issue` returns, so the prompt tells the
+  builder to rewrite that tag as a markdown image first.
 - **What it can read.** Those tools read whatever the key can read in the
   workspace, not only the builder's own ticket.
 - **Read-only, and its limit.** Linear documents the default URL as the path

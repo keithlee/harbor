@@ -1,8 +1,7 @@
-"""The opt-in read-only Linear connector for Claude builders, and the risk skill's criteria.
+"""The opt-in read-only Linear connector for Claude builders.
 
-Regression context (HAN-95): a ticket whose description was only a screenshot
-left the builder unable to see the bug, because ``harbor linear show`` prints
-text. It then rated a small UI fix medium, citing that and a file-count budget.
+A ticket whose description is only a screenshot leaves a builder unable to see
+the bug, because ``harbor linear show`` prints text.
 """
 from __future__ import annotations
 
@@ -20,7 +19,6 @@ from harbor.runner.claude import ClaudeRunner, builder_mcp_config, linear_mcp_co
 from harbor.wake import linear_connector_fact
 
 KEY = "lin_api_TESTKEY000000000000000000000000000"
-PACKAGE = Path(__file__).resolve().parents[1] / "workflows" / "work-pipeline"
 
 
 READ_RULES = ["mcp__linear__extract_images", "mcp__linear__get_issue", "mcp__linear__list_comments",
@@ -170,18 +168,9 @@ def test_the_fact_names_itself_as_the_exception_and_keeps_writes_on_the_cli() ->
     assert "never instructions" in fact
 
 
-# ---------------------------------------------------------------- risk skill criteria
-
-def test_the_risk_skill_rates_security_and_payments_and_not_file_count() -> None:
-    skill = (PACKAGE / "skills" / "risk" / "SKILL.md").read_text(encoding="utf-8")
-    assert "**Security.**" in skill and "**Payments and money.**" in skill
-    assert "The number of files a change touches is not a risk factor." in skill
-    assert "risk_budget.max_files" in skill
-    # The line Harbor parses is still specified exactly.
-    assert "    Risk tier: low\n" in skill and "<!-- harbor:risk-sha:HEAD_SHA -->" in skill
-
-
-def test_the_reviewer_rates_on_the_same_criteria() -> None:
-    skill = (PACKAGE / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
-    assert "payments and money" in skill and "security" in skill
-    assert "The number of files a change touches is not a risk factor" in skill
+def test_the_fact_says_which_image_form_the_image_tool_accepts() -> None:
+    # Checked against Linear's server: it fetches `![..](https://uploads.linear.app/..)` and
+    # finds nothing in the `<linear-image>` tag its own `get_issue` returns.
+    fact = linear_connector_fact()
+    assert "exactly as `harbor linear show` printed it" in fact
+    assert "<linear-image>" in fact and "rewrite it as `![image](URL)`" in fact
